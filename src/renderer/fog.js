@@ -1,3 +1,4 @@
+import {processPresetField,resolveProcessPreset} from '../gpu/resource-policy.js';
 import {number as numberField,choice,color,freezeSchema} from '../core/settings-schema.js';
 // Native fog, shared between geometry and sky. Distances for the distance mode
 // are fractions of the active camera far plane, not fixed world distances.
@@ -8,10 +9,26 @@ export const CAMERA_TYPE=`struct WindZoneGPU { centerRadius:vec4f, velocity:vec4
 struct Camera { vp:mat4x4f, eye:vec4f, planes:array<vec4f,6>, sun:vec4f, sunColor:vec4f, ambient:vec4f, options:vec4u, fog:vec4f, fogParams:vec4f, timing:vec4f, windVelocity:vec4f, windPhase:vec4f, windOptions:vec4f, windZones:array<WindZoneGPU,${MAX_WIND_ZONES}>, weatherFog:vec4f, weatherFogParams:vec4f }`;
 export const FOG_MODES=Object.freeze({global:1,distance:2,dense:3});
 const number=(v,fallback)=>Number.isFinite(v)?v:fallback;
-export function fogPreset(mode='global',preset='balanced'){
-    if(!Object.hasOwn(FOG_MODES,mode)||!['performance','balanced','realistic','manual'].includes(preset))throw Error('Invalid fog mode/preset');
-    const i=['performance','balanced','realistic'].indexOf(preset),j=Math.max(0,i);
-    return {mode,preset,color:mode==='dense'?[.48,.49,.47]:[.38,.46,.53],density:mode==='dense'?[.035,.055,.075][j]:[.002,.004,.006][j],start:[.5,.65,.75][j],end:.97,intensity:1};
+// A preset seeds the optical controls. Changing the project budget never
+// changes an authored horizon or the independent climate layer.
+const fogProfiles = {
+    performance:{density:.002, dense:.035, start:.5},
+    balanced:{density:.004, dense:.055, start:.65},
+    realistic:{density:.006, dense:.075, start:.75}
+};
+export function fogPreset(mode='global', processPreset='global', policy) {
+    if (!Object.hasOwn(FOG_MODES, mode)) throw Error('Invalid fog mode');
+    // A scene can be normalized without a device, including on the server.
+    const inherited = processPreset === 'global' || processPreset === 'auto';
+    const resolved = inherited && !policy ? 'balanced' : resolveProcessPreset(processPreset, policy);
+    const profile = resolved === 'manual' ? fogProfiles.balanced : fogProfiles[resolved];
+    const dense = mode === 'dense';
+    return {
+        mode, processPreset,
+        color: dense ? [.48,.49,.47] : [.38,.46,.53],
+        density: dense ? profile.dense : profile.density,
+        start: profile.start, end:.97, intensity:1
+    };
 }
 export function fogUniform(fog,far,clear,sky){
     const mode=fog.mode==='atmosphere'?4:FOG_MODES[fog.mode??'global']??1, intensity=fog.enabled?clamp(number(fog.intensity,1),0,1):0;
@@ -47,10 +64,11 @@ fn fogAmount(distance:f32,depth:f32,color:vec4f,params:vec4f)->f32 {
  return amount*params.w;
 }`;
 
-const fog=fogPreset();
+const fog=fogPreset('global','balanced');
 export const fogFields=freezeSchema({
     enabled:{value:false},
     mode:choice(fog.mode,Object.keys(FOG_MODES)),
+    processPreset:processPresetField,
     color:color(fog.color),
     density:numberField(fog.density,0,10),
     start:numberField(fog.start,0,.98),

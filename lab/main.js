@@ -87,7 +87,30 @@ async function auditEditorEdits(){
    await step();row.projectQualityInitial=r.resourcePolicy.plan.profile==='balanced'&&game.engine.presentationFPS===30&&canvas.width===480&&canvas.height===270&&r.width===480&&r.height===270&&!game.engine.quality.enabled;row.before=pixel();const next=structuredClone(original);next.settings.environment.background.color=[0,0,1,1];
    const plan=planSceneEdit(original,next);row.route=plan.kind;game.engine.applySceneGraphics(plan.before,plan.after);await step();row.after=pixel();
    const edit=await game.editActant('audit-viewport-cursor',{position:[2,1,3]});row.cursor=edit.actant.transform.position;row.sameSession=game.engine._workerScene===session;const pose={position:[2,3,-6],rotation:[.25,-.5,0]};await game.editActant('audit-viewport',pose);row.viewportPose=await readViewportPose(game,'audit-viewport');row.viewportPosePassed=JSON.stringify(pose)===JSON.stringify(row.viewportPose)&&game.engine._workerScene===session;row.captures=captures;
-   const scaled=structuredClone(next);applyViewportQuality(game.engine,canvas,{...projectSettings,quality:'performance',fps:60,resolution:[640,360],resolutionScale:.5,minResolutionScale:.25,adaptiveQuality:true,adaptResolution:false,adaptShadows:false,adaptLOD:false,adaptPost:false});scaled.settings.rendering.aa={enabled:true,mode:'temporal'};game.engine.applySceneGraphics(next.settings,scaled.settings);await step();row.sceneGraphics={render:[r.width,r.height],output:[canvas.width,canvas.height],aa:r.postprocessing.aa.mode,enabled:r.postprocessing.aa.enabled};row.sceneGraphicsPassed=r.width===Math.round(canvas.width*.5)&&r.height===Math.round(canvas.height*.5)&&r.postprocessing.aa.mode==='temporal'&&r.postprocessing.aa.enabled;game.engine.applySceneGraphics(scaled.settings,next.settings);row.projectQualityLive=r.resourcePolicy.plan.profile==='performance'&&game.engine.presentationFPS===60&&canvas.width===640&&canvas.height===360&&game.engine.quality.enabled&&game.engine.quality.targetFPS===60&&!game.engine.quality.adaptResolution&&!game.engine.quality.adaptShadows&&!game.engine.quality.adaptLOD&&!game.engine.quality.adaptPost&&game.engine._workerScene===session;applyViewportQuality(game.engine,canvas,projectSettings);await step();row.sceneGraphicsRestored=r.width===canvas.width&&r.height===canvas.height&&!r.postprocessing.aa.enabled;
+   const scaled = structuredClone(next);
+   applyViewportQuality(game.engine, canvas, {
+    ...projectSettings, quality:'performance', fps:60, resolution:[640,360], resolutionScale:.5, minResolutionScale:.25,
+    adaptiveQuality:true, adaptResolution:false, adaptShadows:false, adaptLOD:false, adaptPost:false
+   });
+   Object.assign(scaled.settings.rendering.aa, {enabled:true, mode:'temporal', processPreset:'realistic'});
+   game.engine.applySceneGraphics(next.settings, scaled.settings);
+   await step();
+   const {aa} = r.postprocessing;
+   row.sceneGraphics = {
+    render:[r.width,r.height], output:[canvas.width,canvas.height],
+    aa:aa.mode, enabled:aa.enabled, processPreset:aa.processPreset
+   };
+   row.sceneGraphicsPassed = r.width === Math.round(canvas.width*.5) && r.height === Math.round(canvas.height*.5) &&
+    aa.mode === 'temporal' && aa.enabled && aa.processPreset === 'realistic' && aa.quality === 'high';
+   game.engine.applySceneGraphics(scaled.settings, next.settings);
+   const quality = game.engine.quality;
+   row.projectQualityLive = r.resourcePolicy.plan.profile === 'performance' && game.engine.presentationFPS === 60 &&
+    canvas.width === 640 && canvas.height === 360 && quality.enabled && quality.targetFPS === 60 &&
+    !quality.adaptResolution && !quality.adaptShadows && !quality.adaptLOD && !quality.adaptPost && game.engine._workerScene === session;
+   applyViewportQuality(game.engine, canvas, projectSettings);
+   await step();
+   row.sceneGraphicsRestored = r.width === canvas.width && r.height === canvas.height &&
+    !r.postprocessing.aa.enabled && r.postprocessing.aa.processPreset === 'global';
    row.passed=row.projectQualityInitial&&row.projectQualityLive&&row.sceneGraphicsPassed&&row.sceneGraphicsRestored&&row.viewportPosePassed&&row.route==='graphics'&&row.sameSession&&row.before[0]>200&&row.before[2]<30&&row.after[2]>200&&row.after[0]<30&&row.cursor.join(',')==='2,1,3'&&captures>=3;
   }finally{if(own)r.render=render;else delete r.render;}
   // Real structural commit, with the same placement and insertion as the editor.

@@ -1,0 +1,1647 @@
+=== src/physics/parallel-contacts.js ===
+// The authoritative Worker owns the world, broad phase and joints. The helper
+// only evaluates disconnected contact components using the same iteration kernel.
+import {Physics} from './physics.js';
+
+export const contactBodyStride=12,contactPairStride=8,motionHeader=16,motionStride=15;
+const MIN_CONTACT_PAIRS=256;
+const MAX_PARALLEL_BODIES=5000;
+const MAX_CONTACT_PAIRS=8192;
+const MIN_MOTION_BODIES=1000;
+const HELPER_IDLE_STEPS=120;
+const HELPER_READY_TIMEOUT_MS=2000;
+const CALIBRATION_SAMPLES=8;
+const CALIBRATION_WARMUP_STEPS=4;
+const HELPER_WAIT_TIMEOUT_MS=8;
+const CALIBRATION_MEDIAN_INDEX=4;
+const CALIBRATION_TAIL_RATIO=1.05;
+const READY=1,BUSY=2,DONE=3,FAILED=4;
+export const contactTimingFloats=4;
+// Compare against the actual shared record (including helper output), not a
+// second authoritative copy. Object.is preserves signed zero.
+function writeShared(data,index,value){if(Object.is(data[index],value))return 0;data[index]=value;return 8;}
+function writeShared3(data,index,value){return writeShared(data,index,value[0])+writeShared(data,index+1,value[1])+writeShared(data,index+2,value[2]);}
+const primitive=type=>type==='box'||type==='sphere';
+export const contactLaneStatus={READY,BUSY,DONE,FAILED};
+
+// Rebuild from the current ordered constraint roster: contacts may merge or
+// separate islands every step. Joint edges are conservative (even slack ropes).
+export function partitionContacts(entries,pairs,joints,parent,counts,lane,jointEdges=null,jointEnd=0){
+    const n=entries.length;
+    for(let i=0;i<n;i++){parent[i]=i;counts[i]=0;lane[i]=-1;}
+    const root=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
+    const union=(a,b)=>{a=root(a);b=root(b);if(a!==b)parent[b]=a;};
+    for(const p of pairs)union(p.aIndex,p.bIndex);
+    if(jointEdges){for(let i=pairs.length*2;i<jointEnd;i+=2)union(jointEdges[i],jointEdges[i+1]);}
+    else if(joints?.length){
+        const byActor=new Map();for(let i=0;i<n;i++)byActor.set(entries[i].c.actant,i);
+        for(const j of joints){const a=byActor.get(j.actant),b=byActor.get(j.connected);if(a!==undefined&&b!==undefined)union(a,b);}
+    }
+    for(let i=0;i<n;i++)parent[i]=root(i);
+    for(const p of pairs)counts[parent[p.aIndex]]++;
+    let a=0,b=0,islands=0;
+    // Greedy allocation by ordered component. Preserve the pair ordering in
+    // each lane; the iteration loop never crosses components.
+    for(let i=0;i<n;i++)if(counts[i]){islands++;if(a<=b){lane[i]=0;a+=counts[i];}else{lane[i]=1;b+=counts[i];}}
+    return {localPairs:a,remotePairs:b,islands};
+}
+
+export class ParallelContacts {
+    constructor(admission,createWorker){
+        if(!(admission instanceof Int32Array)||admission.length!==1||!(admission.buffer instanceof SharedArrayBuffer))throw Error('Invalid physics admission');
+        this.admission=admission;this.createWorker=createWorker;
+        this.local=[];this.remote=[];this.parent=null;this.counts=null;this.lane=null;this.remoteIndex=null;this.remoteRoster=null;this.edges=null;this.partition=null;this.edgeLength=0;this.actorIndices=new Map();this.velocities=new Set();
+        this.worker=null;this.control=null;this.data=null;this.disabled=false;this.contactDisabled=false;this.motionDisabled=false;this.serialSamples=[];this.parallelSamples=[];this.motionSerial=[];this.motionParallel=[];this.idleSteps=0;this.warm=null;this.warmCounts={motion:0,contacts:0};this.lastContacts=0;
+        this.stats={partitionHits:0,partitionBuilds:0,partitionMisses:{capacity:0,bodyCount:0,pairCount:0,contactEdges:0,jointEdges:0,edgeCount:0,cold:0},jointMappingHits:0,packedWrittenBytes:0,packedComparedBytes:0,consolidatedWrites:0,consolidatedCompared:0,helperEndpointReuses:0,phaseMs:{contactValidate:0,contactPartition:0,contactPack:0,contactLocalCompute:0,contactHelperPack:0,contactHelperCompute:0,contactHelperCommit:0,contactConsolidate:0,motionValidate:0,motionPack:0,motionHelperCompute:0,motionLocalCompute:0,motionConsolidate:0},motionWarmups:0,contactWarmups:0,binaryTransferBytes:0,coordinatorScratchBytes:0,attempts:0,parallelSteps:0,serialSteps:0,fallbacks:0,islands:0,remotePairs:0,remoteBodies:0,sharedBytes:0,packedBytes:0,waitMs:0,parallelMs:0,motionAttempts:0,motionSteps:0,motionFallbacks:0,motionSerialSteps:0,motionMs:0,motionWaitMs:0,motionReason:'idle',reason:'idle'};
+    }
+    report(){return {...this.stats,phaseMs:{...this.stats.phaseMs},partitionMisses:{...this.stats.partitionMisses}};}
+    scratchBytes(){return (this.parent?.byteLength??0)*5+(this.edges?.byteLength??0);}
+    recordPacked(written,compared){this.stats.packedWrittenBytes+=written;this.stats.packedComparedBytes+=compared;}
+    close(){this.worker?.terminate();this.worker=null;this.control=null;this.data=null;this.parent=this.counts=this.lane=this.remoteIndex=this.remoteRoster=this.edges=null;this.partition=null;this.edgeLength=0;this.actorIndices.clear();this.velocities.clear();this.local.length=this.remote.length=0;this.stats.sharedBytes=0;this.stats.coordinatorScratchBytes=0;this.warm=null;this.warmCounts.motion=this.warmCounts.contacts=0;}
+    maintain(previousContacts=0){
+        this.lastContacts=previousContacts;
+        // A rejected motion-only lane must not keep shared buffers or a
+        // helper alive merely to wait out the idle timeout. Contacts may
+        // reopen the existing lane if a qualifying workload appears later.
+        const unusedMotion=this.motionDisabled&&previousContacts<MIN_CONTACT_PAIRS&&this.stats.contactWarmups===0&&this.stats.attempts===0;
+        if(this.worker&&(unusedMotion||this.contactDisabled&&this.motionDisabled||Atomics.load(this.admission,0)<this.scratchBytes()+(this.data?.byteLength??0)+4||++this.idleSteps>HELPER_IDLE_STEPS))this.close();
+    }
+    ready(){
+        const status=Atomics.load(this.control,0);
+        if(status===FAILED||status!==READY&&status!==DONE&&performance.now()-this.startedAt>HELPER_READY_TIMEOUT_MS){this.close();this.disabled=true;return false;}
+        if(status===DONE&&this.warm){this.warmCounts[this.warm]++;this.warm=null;}
+        return status===READY||status===DONE;
+    }
+    deny(reason){this.stats.reason=reason;return false;}
+    start(){
+        this.control=new Int32Array(new SharedArrayBuffer(4));
+        try{
+            this.worker=this.createWorker();const control=this.control;
+            this.worker.onerror=()=>{Atomics.store(control,0,FAILED);Atomics.notify(control,0);};
+            this.worker.postMessage({kind:'init',control});this.startedAt=performance.now();this.idleSteps=0;
+        }
+        catch(error){this.close();this.disabled=true;this.stats.reason='worker-start-failed';return false;}
+        return true;
+    }
+    contactCandidate(entries,pairs){
+        if(this.disabled||this.contactDisabled)return this.deny('disabled');
+        if(pairs.length<MIN_CONTACT_PAIRS||entries.length>MAX_PARALLEL_BODIES||pairs.length>MAX_CONTACT_PAIRS)return this.deny('workload');
+        if(Atomics.load(this.admission,0)<=0){if(this.worker)this.close();return this.deny('admission');}
+        return true;
+    }
+    eligible(physics,entries,pairs){
+        // A correction may query the static world or invoke arbitrary transform
+        // observers. Do not duplicate these resources or publish partial state.
+        if(physics.grid.entries.length||physics.streaming.enabled||physics.world.transformObservers?.size||physics.correctDynamic!==Physics.prototype.correctDynamic||physics.wake!==Physics.prototype.wake)return this.deny('world-dependency');
+        const velocities=this.velocities;
+        try{for(const e of entries){
+            const a=e.c.actant,t=a.transform,v=e.rb.velocity,s=e.s;
+            if(a.children.size||t.matrixOverride||!(t.position instanceof Float32Array)||e.rb.sleeping||e.blocked||s.parts||!primitive(e.c.type)||!Array.isArray(v)||v.length!==3||velocities.has(v))return this.deny('body-dependency');
+            for(let i=0;i<3;i++)if(!Object.is(s.center[i],t.position[i])||!Number.isFinite(v[i])||!Number.isFinite(s.half[i])||!Number.isFinite(s.center[i]))return this.deny('body-state');
+            if(s.radius!=null&&(!Number.isFinite(s.radius)||s.radius<0))return this.deny('body-state');
+            velocities.add(v);
+        }}finally{velocities.clear();}
+        return true;
+    }
+    serial(physics,solver,pairs,iterations,reason){
+        const start=performance.now();solver.iterate(physics,pairs,iterations);this.stats.serialSteps++;this.stats.reason=reason;
+        if(this.stats.serialSteps>CALIBRATION_WARMUP_STEPS&&this.serialSamples.length<CALIBRATION_SAMPLES)this.serialSamples.push((performance.now()-start)/pairs.length);
+        return true;
+    }
+    // The existing integration phase only queries static colliders. With no
+    // streaming/observers and simple independent bodies, compute a contiguous
+    // suffix while the authority integrates the prefix in the original order.
+    motionCandidate(n){
+        if(this.disabled||this.motionDisabled)return false;
+        // Cheap roster test before any shared-memory access or closure allocation.
+        if(n<MIN_MOTION_BODIES||n>MAX_PARALLEL_BODIES||Atomics.load(this.admission,0)<=0){this.stats.motionReason='admission-or-workload';return false;}
+        return true;
+    }
+    beginMotion(physics,bodies,dt,shapeFor){
+        const begin=performance.now(),n=bodies.length;
+        const deny=reason=>{this.stats.motionReason=reason;return null;};
+        const statics=physics.grid.entries,staticEntry=statics[0];
+        if(!statics.length&&this.lastContacts>=MIN_CONTACT_PAIRS)return deny('contact-priority');
+        if(physics.streaming.enabled||physics.world.transformObservers?.size||physics.sweepBody!==Physics.prototype.sweepBody||physics.candidates!==Physics.prototype.candidates||physics.accepts!==Physics.prototype.accepts||statics.length>1||staticEntry&&(staticEntry.c.trigger||!primitive(staticEntry.c.type)||staticEntry.s.parts||staticEntry.s.obb||staticEntry.s.heightfield||staticEntry.s.trimesh||staticEntry.s.convex))return deny('world-dependency');
+        // Baseline collection and pending warmups execute the original serial
+        // step. Revalidate the complete live roster only before a dispatch.
+        if(this.worker){
+            this.idleSteps=0;
+            if(!this.ready()||this.motionSerial.length<CALIBRATION_SAMPLES){this.stats.motionReason='baseline';return {begin:performance.now(),n,start:Infinity,remoteReady:false};}
+        }
+        const seen=this.velocities,standardParent=physics.supportsMotion===Physics.prototype.supportsMotion&&physics.supportsMotionParent===Physics.prototype.supportsMotionParent;
+        let previousParent=null,parentValid=false;
+        for(let k=0;k<3;k++)if(!Number.isFinite(physics.gravity[k]))return deny('body-state');
+        try{for(const rb of bodies){
+            const a=rb.actant,c=a.components.get('collider'),t=a.transform,v=rb.velocity;
+            if(standardParent&&a.parent!==previousParent){previousParent=a.parent;parentValid=!!previousParent&&physics.supportsMotionParent(previousParent);}
+            if(!c?.enabled||c.trigger||!primitive(c.type)||a.children.size||!(standardParent?parentValid&&!t.matrixOverride:physics.supportsMotion(a))||a.components.get('character')?.enabled||rb.sleeping||rb.allowSleep===true||physics.autoSleep&&rb.allowSleep!==false||rb.angular===true||!(t.position instanceof Float32Array)||!Array.isArray(v)||v.length!==3||seen.has(v)||!Number.isFinite(rb.gravityScale??1)||!Number.isFinite(rb.restitution??0))return deny('body-dependency');
+            for(let k=0;k<3;k++)if(!Number.isFinite(v[k])||!Number.isFinite(t.position[k]))return deny('body-state');
+            seen.add(v);
+        }}finally{seen.clear();this.stats.phaseMs.motionValidate+=performance.now()-begin;}
+        if(!this.worker&&!this.start())return null;
+        this.idleSteps=0;
+        const batch={begin,n,start:Infinity,remoteReady:false};
+        if(!this.ready()||this.motionSerial.length<CALIBRATION_SAMPLES){this.stats.motionReason='baseline';batch.begin=performance.now();return batch;}
+        const start=Math.ceil(n/2),floats=motionHeader+(n-start)*motionStride,bytes=floats*8,budget=Atomics.load(this.admission,0),partitionBytes=this.scratchBytes();
+        if(bytes+partitionBytes+4>budget)return deny('explicit-byte-budget');
+        if(!this.data||this.data.length<floats||this.data.byteLength+partitionBytes+4>budget)this.data=new Float64Array(new SharedArrayBuffer(bytes));
+        const data=this.data;
+        if(staticEntry&&(!staticEntry.s.center.every(Number.isFinite)||!staticEntry.s.half.every(Number.isFinite)||staticEntry.s.radius!=null&&(!Number.isFinite(staticEntry.s.radius)||staticEntry.s.radius<0)))return deny('static-state');
+        const packStart=performance.now();let written=0,compared=0;
+        written+=writeShared(data,0,dt)+writeShared3(data,1,physics.gravity)+writeShared(data,4,Number(!!staticEntry));compared+=40;
+        if(staticEntry){const {s,c}=staticEntry;written+=writeShared3(data,5,s.center)+writeShared3(data,8,s.half)+writeShared(data,11,c.layer??1)+writeShared(data,12,c.mask??0xffffffff)+writeShared(data,13,s.radius??-1);compared+=72;}
+        written+=writeShared(data,14,0);compared+=8;
+        for(let i=start;i<n;i++){
+            const rb=bodies[i],c=rb.actant.components.get('collider'),p=rb.actant.transform.position,s=shapeFor(rb,i),o=motionHeader+(i-start)*motionStride;
+            if(!s.half.every(Number.isFinite)||s.radius!=null&&(!Number.isFinite(s.radius)||s.radius<0))return deny('shape-state');
+            written+=writeShared3(data,o,p)+writeShared3(data,o+3,rb.velocity)+writeShared3(data,o+6,s.half);
+            written+=writeShared(data,o+9,s.radius??-1)+writeShared(data,o+10,rb.gravityScale??1)+writeShared(data,o+11,rb.restitution??0)+writeShared(data,o+12,c.layer??1)+writeShared(data,o+13,c.mask??0xffffffff)+writeShared(data,o+14,0);compared+=motionStride*8;
+        }
+        this.recordPacked(written,compared);this.stats.phaseMs.motionPack+=performance.now()-packStart;
+        // No authoritative position/velocity has changed. A dispatch failure
+        // simply takes the unchanged serial path for the entire step.
+        this.startedAt=performance.now();Atomics.store(this.control,0,BUSY);
+        try{this.worker.postMessage({kind:'motion',data,bodies:n-start});}
+        catch(error){this.close();this.disabled=true;return deny('dispatch-failed');}
+        this.stats.sharedBytes=data.byteLength+4;this.stats.coordinatorScratchBytes=partitionBytes;this.stats.packedBytes+=bytes;
+        if(this.warmCounts.motion<2){this.warm='motion';this.stats.motionWarmups++;return null;}
+        batch.start=start;batch.data=data;batch.localStart=performance.now();this.stats.motionAttempts++;
+        return batch;
+    }
+    finishMotion(physics,batch){
+        const start=performance.now(),data=batch.data;this.stats.phaseMs.motionLocalCompute+=start-batch.localStart;
+        Atomics.wait(this.control,0,BUSY,HELPER_WAIT_TIMEOUT_MS);this.stats.motionWaitMs+=performance.now()-start;
+        let valid=Atomics.load(this.control,0)===DONE&&Number.isSafeInteger(data[14])&&data[14]>=0&&Number.isFinite(data[15])&&data[15]>=0;
+        for(let i=batch.start;i<batch.n&&valid;i++){
+            const o=motionHeader+(i-batch.start)*motionStride;
+            for(let k=0;k<6;k++)if(!Number.isFinite(data[o+k])||k<3&&!Number.isFinite(Math.fround(data[o+k])))valid=false;
+            if(data[o+14]!==0&&data[o+14]!==1)valid=false;
+        }
+        if(!valid){this.stats.motionFallbacks++;this.stats.motionReason='barrier-fallback';this.disabled=true;this.close();return;}
+        this.stats.phaseMs.motionHelperCompute+=data[15];physics.stats.narrowTests+=data[14];batch.remoteReady=true;batch.commitStart=performance.now();
+    }
+    readMotion(batch,index,p,v){
+        const o=motionHeader+(index-batch.start)*motionStride,data=batch.data;
+        for(let k=0;k<3;k++){p[k]=data[o+k];v[k]=data[o+3+k];}
+        return data[o+14]===1;
+    }
+    // P95 of eight trials is their maximum. Require a median improvement as
+    // well; the complete candidate timing includes packing and the barrier.
+    worthwhile(serial,parallel){
+        const a=serial.slice().sort((x,y)=>x-y),b=parallel.slice().sort((x,y)=>x-y);
+        return b[CALIBRATION_MEDIAN_INDEX]<a[CALIBRATION_MEDIAN_INDEX]&&b[CALIBRATION_SAMPLES-1]<=a[CALIBRATION_SAMPLES-1]*CALIBRATION_TAIL_RATIO;
+    }
+    // Continue checking after calibration: an initially profitable helper can
+    // regress when render work, scheduling or scene state changes. Keep only
+    // the most recent eight trials and retain the original median/tail limits.
+    rejectSample(serial,parallel,sample){
+        if(parallel.length===CALIBRATION_SAMPLES)parallel.shift();
+        parallel.push(sample);
+        return sample>Math.max(...serial)*CALIBRATION_TAIL_RATIO||parallel.length===CALIBRATION_SAMPLES&&!this.worthwhile(serial,parallel);
+    }
+    recordMotion(batch){
+        const elapsed=performance.now()-batch.begin;
+        if(batch.remoteReady){
+            this.stats.phaseMs.motionConsolidate+=performance.now()-batch.commitStart;this.stats.motionSteps++;this.stats.motionMs+=elapsed;this.stats.motionReason='parallel';
+            if(this.rejectSample(this.motionSerial,this.motionParallel,elapsed/batch.n)){this.motionDisabled=true;this.stats.motionReason='latency-regression';}
+        }else if(batch.start===Infinity){this.stats.motionSerialSteps++;if(this.stats.motionSerialSteps>CALIBRATION_WARMUP_STEPS&&this.motionSerial.length<CALIBRATION_SAMPLES)this.motionSerial.push(elapsed/batch.n);}
+        batch.data=null;
+    }
+    contactPartition(entries,pairs,joints,budget){
+        const n=entries.length,maxEdges=(pairs.length+(joints?.length??0))*2;
+        if(Math.max(n,this.parent?.length??0)*20+Math.max(maxEdges,this.edges?.length??0)*4+(this.data?.byteLength??0)+4>budget)return null;
+        let resized=false;
+        if(!this.parent||this.parent.length<n){resized=true;this.parent=new Int32Array(n);this.counts=new Int32Array(n);this.lane=new Int32Array(n);this.remoteIndex=new Int32Array(n);this.remoteRoster=new Int32Array(n);this.partition=null;}
+        if(!this.edges||this.edges.length<maxEdges){resized=true;this.edges=new Int32Array(maxEdges);this.partition=null;}
+        if(this.scratchBytes()+4>budget)return null;
+        const previous=this.partition;
+        let miss=resized?'capacity':!previous?'cold':previous.n!==n?'bodyCount':previous.pairCount!==pairs.length?'pairCount':null,length=0;
+        const edges=this.edges;
+        for(const p of pairs){if(edges[length]!==p.aIndex||edges[length+1]!==p.bIndex){miss??='contactEdges';edges[length]=p.aIndex;edges[length+1]=p.bIndex;}length+=2;}
+        const jointCount=joints?.length??0;
+        if(jointCount){
+            // Revalidate only the known joint endpoints against the live roster.
+            // This is exact, not a revision/hash assumption. Unmapped joints
+            // or changed roster indices require the full map again.
+            let mapped=this.partition?.pairCount===pairs.length&&this.partition.jointCount===jointCount&&this.partition.allJointsMapped;
+            if(mapped)for(let i=0;i<jointCount;i++){
+                const o=length+i*2,j=joints[i];
+                if(entries[edges[o]]?.c.actant!==j.actant||entries[edges[o+1]]?.c.actant!==j.connected){mapped=false;break;}
+            }
+            if(mapped){length+=jointCount*2;this.stats.jointMappingHits++;}
+            else{
+                const byActor=this.actorIndices;
+                try{
+                    for(let i=0;i<n;i++)byActor.set(entries[i].c.actant,i);
+                    for(const j of joints){const a=byActor.get(j.actant),b=byActor.get(j.connected);if(a===undefined||b===undefined)continue;if(edges[length]!==a||edges[length+1]!==b){miss??='jointEdges';edges[length]=a;edges[length+1]=b;}length+=2;}
+                }finally{byActor.clear();}
+            }
+        }
+        if(length!==this.edgeLength)miss??='edgeCount';this.edgeLength=length;
+        const allJointsMapped=length===(pairs.length+jointCount)*2;
+        if(!miss){this.stats.partitionHits++;this.partition.jointCount=jointCount;this.partition.allJointsMapped=allJointsMapped;return this.partition;}
+        this.stats.partitionMisses[miss]++;
+        const plan=partitionContacts(entries,pairs,null,this.parent,this.counts,this.lane,edges,length);
+        this.remoteIndex.fill(-1,0,n);let bodies=0;
+        for(const p of pairs)if(this.lane[this.parent[p.aIndex]]===1){this.remoteIndex[p.aIndex]=0;this.remoteIndex[p.bIndex]=0;}
+        // Preserve authoritative roster order during consolidation; each lane
+        // still iterates the original ordered constraints.
+        for(let i=0;i<n;i++)if(this.remoteIndex[i]>=0){this.remoteIndex[i]=bodies;this.remoteRoster[bodies++]=i;}
+        this.stats.partitionBuilds++;return this.partition={...plan,n,pairCount:pairs.length,jointCount,allJointsMapped,bodies};
+    }
+    solve(physics,solver,entries,pairs,iterations,joints){
+        if(!this.contactCandidate(entries,pairs))return false;
+        // No remote calculation is published while collecting baseline samples.
+        // Avoid repeating per-body validation on a known serial step.
+        if(this.worker){
+            this.idleSteps=0;
+            if(!this.ready())return this.serial(physics,solver,pairs,iterations,'warming');
+            if(this.serialSamples.length<CALIBRATION_SAMPLES)return this.serial(physics,solver,pairs,iterations,'baseline');
+        }
+        const begin=performance.now(),eligible=this.eligible(physics,entries,pairs);
+        this.stats.phaseMs.contactValidate+=performance.now()-begin;
+        if(!eligible)return false;
+        if(!this.worker&&!this.start())return false;
+        this.idleSteps=0;
+        if(!this.ready())return this.serial(physics,solver,pairs,iterations,'warming');
+        if(this.serialSamples.length<CALIBRATION_SAMPLES)return this.serial(physics,solver,pairs,iterations,'baseline');
+        const partitionStart=performance.now(),plan=this.contactPartition(entries,pairs,joints,Atomics.load(this.admission,0));
+        this.stats.coordinatorScratchBytes=this.scratchBytes();
+        if(!plan){this.stats.phaseMs.contactPartition+=performance.now()-partitionStart;this.close();return this.deny('explicit-byte-budget');}
+        const {localPairs,remotePairs,islands,bodies}=plan;
+        this.stats.islands=islands;
+        if(!localPairs||!remotePairs||Math.min(localPairs,remotePairs)<pairs.length/4){this.stats.phaseMs.contactPartition+=performance.now()-partitionStart;return this.deny('unbalanced-islands');}
+        this.local.length=this.remote.length=0;
+        for(const p of pairs)(this.lane[this.parent[p.aIndex]]===0?this.local:this.remote).push(p);
+        this.stats.phaseMs.contactPartition+=performance.now()-partitionStart;
+        const bodyFloats=bodies*contactBodyStride,pairFloats=remotePairs*contactPairStride,bytes=(bodyFloats+pairFloats+contactTimingFloats)*8;
+        const budget=Atomics.load(this.admission,0);
+        // Partition/edge arrays + explicitly shared scratch are charged. JS
+        // object/engine overhead is not a physical RAM measurement.
+        const reserved=bytes+this.scratchBytes()+4;
+        try{
+            if(reserved>budget){this.close();return this.deny('explicit-byte-budget');}
+            if(!this.data||this.data.byteLength<bytes||this.data.byteLength+this.scratchBytes()+4>budget)this.data=new Float64Array(new SharedArrayBuffer(bytes));
+            const data=this.data;
+            this.stats.sharedBytes=data.byteLength+4;this.stats.coordinatorScratchBytes=this.scratchBytes();this.stats.remotePairs=remotePairs;this.stats.remoteBodies=bodies;this.stats.packedBytes+=bytes;
+            const packStart=performance.now();let written=0;
+            for(let index=0;index<bodies;index++){
+                const e=entries[this.remoteRoster[index]],o=index*contactBodyStride;
+                written+=writeShared3(data,o,e.s.center)+writeShared3(data,o+3,e.s.half)+writeShared3(data,o+6,e.rb.velocity);
+                written+=writeShared(data,o+9,e.inv)+writeShared(data,o+10,e.s.radius??-1)+writeShared(data,o+11,Number(e.grounded));
+            }
+            for(let i=0;i<remotePairs;i++){
+                const p=this.remote[i],o=bodyFloats+i*contactPairStride;
+                written+=writeShared(data,o,this.remoteIndex[p.aIndex])+writeShared(data,o+1,this.remoteIndex[p.bIndex])+writeShared3(data,o+2,p.normal);
+                written+=writeShared(data,o+5,p.depth)+writeShared(data,o+6,p.mu)+writeShared(data,o+7,p.target);
+            }
+            this.recordPacked(written,(bodyFloats+pairFloats)*8);this.stats.phaseMs.contactPack+=performance.now()-packStart;
+            this.startedAt=performance.now();Atomics.store(this.control,0,BUSY);
+            try{this.worker.postMessage({kind:'solve',data,bodies,pairs:remotePairs,iterations});}
+            catch(error){this.close();this.disabled=true;return this.deny('dispatch-failed');}
+            if(this.warmCounts.contacts<2){this.warm='contacts';this.stats.contactWarmups++;return this.serial(physics,solver,pairs,iterations,'warming');}
+            this.stats.attempts++;
+            // The two lanes have disjoint writable bodies. The original solver
+            // remains available for the untouched remote subset on failure.
+            const localStart=performance.now();try{solver.iterate(physics,this.local,iterations);}catch(error){this.close();this.disabled=true;throw error;}
+            this.stats.phaseMs.contactLocalCompute+=performance.now()-localStart;
+            const waitStart=performance.now();
+            // Never wait on Main; this object is installed only by the simulation
+            // Worker entry. Bound the barrier rather than queue additional steps.
+            Atomics.wait(this.control,0,BUSY,HELPER_WAIT_TIMEOUT_MS);
+            this.stats.waitMs+=performance.now()-waitStart;
+            const mergeStart=performance.now();let valid=Atomics.load(this.control,0)===DONE;
+            if(valid)for(let i=0;i<bodies&&valid;i++){
+                const o=i*contactBodyStride;
+                for(let k=0;k<3;k++)if(!Number.isFinite(data[o+k])||!Number.isFinite(data[o+6+k]))valid=false;
+                if(!Number.isSafeInteger(data[o+11])||data[o+11]<0)valid=false;
+            }
+            const timingOffset=bodyFloats+pairFloats;
+            if(valid){for(let i=0;i<contactTimingFloats-1;i++)if(!Number.isFinite(data[timingOffset+i])||data[timingOffset+i]<0)valid=false;const hits=data[timingOffset+3];if(!Number.isSafeInteger(hits)||hits<0||hits>remotePairs)valid=false;}
+            if(!valid){
+                // The helper never mutates authoritative state. Complete the
+                // untouched remote subset locally; do not repeat the local lane.
+                this.worker.terminate();this.worker=null;this.disabled=true;
+                this.stats.fallbacks++;this.stats.reason='barrier-fallback';
+                try{solver.iterate(physics,this.remote,iterations);}finally{this.close();}
+                return true;
+            }
+            this.stats.phaseMs.contactHelperPack+=data[timingOffset];this.stats.phaseMs.contactHelperCompute+=data[timingOffset+1];this.stats.phaseMs.contactHelperCommit+=data[timingOffset+2];this.stats.helperEndpointReuses+=data[timingOffset+3];
+            let changed=0;
+            for(let index=0;index<bodies;index++){
+                const e=entries[this.remoteRoster[index]],o=index*contactBodyStride,t=e.c.actant.transform;
+                if(data[o+11]){t.setPosition(data[o],data[o+1],data[o+2]);t.markDirty(true);}
+                for(let k=0;k<3;k++){
+                    if(!Object.is(e.s.center[k],data[o+k])){e.s.center[k]=data[o+k];changed++;}
+                    if(!Object.is(e.rb.velocity[k],data[o+6+k])){e.rb.velocity[k]=data[o+6+k];changed++;}
+                }
+                e.motionVersion=data[o+11];
+            }
+            this.stats.consolidatedWrites+=changed;this.stats.consolidatedCompared+=bodies*6;
+            this.stats.phaseMs.contactConsolidate+=performance.now()-mergeStart;
+            const elapsed=performance.now()-begin;this.stats.parallelSteps++;this.stats.parallelMs+=elapsed;this.stats.reason='parallel';
+            if(this.rejectSample(this.serialSamples,this.parallelSamples,elapsed/pairs.length)){this.contactDisabled=true;this.stats.reason='latency-regression';}
+            return true;
+        }finally{this.local.length=this.remote.length=0;}
+    }
+}
+
+=== src/physics/physics.js ===
+import {vector,freezeSchema} from '../core/settings-schema.js';
+// CPU physics, independent of render visibility; static-world collision and queries.
+// All gameplay queries are CPU-side, independent of renderer visibility.
+import { SpatialGrid,bounds,overlaps } from './spatial.js';
+import {sweepBox,sweepCapsule,capsuleDistance} from './casts.js';
+import {normalize,add3 as add,dot,cross3,finite3 as validVector,maxAxisScale,lengthExceeds} from '../core/math.js';
+import { stepCharacter,characterConfig } from './character.js';
+import {rayHeightfield,heightfieldDistance,sweepHeightfieldCapsule,sweepHeightfieldBox} from './heightfield.js';
+import {cookTriangleMesh,meshShape} from './triangle-mesh.js';
+import { compoundShape,partShapes } from './compound.js';
+import { DynamicSolver,primitiveContact } from './dynamic-solver.js';
+import { convexShape,rayConvex } from './convex.js';
+import { orientedBoxShape,rayOBB,overlapBoxOBB } from './oriented-box.js';
+import { JointSolver } from './joints.js';
+import {SphereAngular} from './angular.js';
+import { PhysicsStreaming } from './streaming.js';
+export { CollisionFlags } from './character.js';
+export {cookTriangleMesh};
+export function physicsGridRangeBytes(physics){
+    return (physics?.grid?.orderedRanges?.byteLength??0)+(physics?.solver?.grid?.orderedRanges?.byteLength??0)+(physics?.rayGrid?.orderedRanges?.byteLength??0);
+}
+const triangleSurface=s=>s.heightfield||s.trimesh;
+const staticOnlyCollider=type=>type==='obb'||type==='trimesh'||type==='convex';
+const SLEEP_LINEAR_SPEED_THRESHOLD=.03;
+const SLEEP_ANGULAR_SPEED_THRESHOLD=.01;
+const WAKE_LINEAR_SPEED_THRESHOLD=.01;
+const WAKE_ANGULAR_SPEED_THRESHOLD=.01;
+const WAKE_DISPLACEMENT_THRESHOLD=.001;
+const SLEEP_DELAY_SECONDS=.5;
+const defaultHalf=Object.freeze([.5,.5,.5]);
+function sleepSupportChanged(guard,collider,support,half){
+    return guard.collider!==collider||guard.support!==support
+        ||half[0]!==guard.x||half[1]!==guard.y||half[2]!==guard.z;
+}
+function shape(c,out=null,m=c.actant.transform.updateSimulation()) {
+    const center=out?out.center:[0,0,0];
+    center[0]=m[12];center[1]=m[13];center[2]=m[14];
+    if(c.type==='obb'){
+        const rb=c.actant.getComponent('rigidbody');if(rb?.enabled&&rb.type!=='static'||c.actant.getComponent('character')?.enabled)throw Error('OBB collider must be static');
+        return orientedBoxShape(m,c.halfExtents);
+    }
+    if(c.type==='compound')return compoundShape(c.asset,m);
+    if(c.type==='trimesh'||c.type==='convex'){
+        const rb=c.actant.getComponent('rigidbody');
+        if(rb?.enabled&&rb.type!=='static'||c.actant.getComponent('character')?.enabled||c.trigger)throw Error('Triangle mesh colliders must be static and solid');
+        if([0,1,2,4,5,6,8,9,10].some((k,i)=>Math.abs(m[k]-([0,4,8].includes(i)?1:0))>1e-6))throw Error('Triangle mesh collider requires translation only; bake rotation/scale into geometry');
+        return c.type==='convex'?convexShape(c.asset,center):meshShape(c.asset,center);
+    }
+    if (c.type === 'sphere') {
+        const radius = (c.radius ?? .5) * maxAxisScale(m);
+        if(out){out.radius=radius;out.half.fill(radius);return out;}
+        return { center, radius, half: [radius, radius, radius] };
+    }
+    const h = c.halfExtents || defaultHalf,half=out?out.half:[0,0,0],x=h[0],y=h[1],z=h[2];
+    half[0]=Math.abs(m[0])*x+Math.abs(m[4])*y+Math.abs(m[8])*z;
+    half[1]=Math.abs(m[1])*x+Math.abs(m[5])*y+Math.abs(m[9])*z;
+    half[2]=Math.abs(m[2])*x+Math.abs(m[6])*y+Math.abs(m[10])*z;
+    if(out){out.radius=undefined;return out;}
+    return {center,half};
+}
+function bodyTriggerOverlap(s,p,other){
+    if(other.obb){
+        if(!s.parts)return s.radius!=null?capsuleDistance(p,s.radius,0,other).distance<=0:overlapBoxOBB(p,s.half,other);
+        return partShapes(s,p).some(part=>part.radius!=null?capsuleDistance(part.center,part.radius,0,other).distance<=0:overlapBoxOBB(part.center,part.half,other));
+    }
+    return !s.parts||partShapes(s,p).some(part=>!!primitiveContact(part,other));
+}
+function intersectBox(o, d, s, max) {
+    let lo = 0, hi = max, axis = -1, sign = 0;
+    for (let i = 0; i < 3; i++) {
+        const a = s.center[i] - s.half[i], b = s.center[i] + s.half[i];
+        if (Math.abs(d[i]) < 1e-9) {
+            if (o[i] < a || o[i] > b)
+                return null;
+            continue;
+        }
+        let t1 = (a - o[i]) / d[i], t2 = (b - o[i]) / d[i], n = -1;
+        if (t1 > t2) {
+            [t1, t2] = [t2, t1];
+            n = 1;
+        }
+        if (t1 > lo) {
+            lo = t1;
+            axis = i;
+            sign = n;
+        }
+        hi = Math.min(hi, t2);
+        if (lo > hi)
+            return null;
+    }
+    const normal = [0, 0, 0];
+    if (axis >= 0)
+        normal[axis] = sign;
+    return { distance: lo, normal };
+}
+function intersectSphere(o, d, s, max) {
+    const q = o.map((v, i) => v - s.center[i]);
+    const b = q[0] * d[0] + q[1] * d[1] + q[2] * d[2], c = q.reduce((a, v) => a + v * v, 0) - s.radius * s.radius, disc = b * b - c;
+    if (disc < 0)
+        return null;
+    const distance = c <= 0 ? 0 : -b - Math.sqrt(disc);
+    if (distance < 0 || distance > max)
+        return null;
+    const normal = Array.from(normalize(q.map((v, i) => v + d[i] * distance)));
+    return { distance, normal };
+}
+// Shared by authored codec and Play preflight; runtime callers can still use
+// the existing lower-level solver API directly.
+export function physicsComponentError(rb,character,collider){
+    if(rb?.enabled&&character?.enabled)return 'rigidbody and character cannot both be enabled';
+    const dynamic=rb?.enabled&&rb.type==='dynamic';
+    if((dynamic||character?.enabled)&&collider?.enabled&&staticOnlyCollider(collider.type))return 'Collider must be static';
+    if(dynamic&&rb.angular===true&&(!collider?.enabled||collider.type!=='sphere'||collider.trigger))return 'Angular motion requires a solid sphere collider';
+    return null;
+}
+// Shared by the authoritative step and the bounded compute lane. The
+// caller retains the original typed velocity/position rounding semantics.
+export function accelerateBody(v,gravity,gravityScale,dt,scratch){
+    for(let i=0;i<3;i++)v[i]+=gravity[i]*gravityScale*dt;
+    const remain=scratch??v.map(x=>x*dt);
+    if(scratch)for(let i=0;i<3;i++)remain[i]=v[i]*dt;
+    return remain;
+}
+export function advanceBody(physics,c,bodyShape,p,v,remain,canSweep,rb,profile=null){
+    let grounded=false;
+    for(let i=0;i<4&&lengthExceeds(remain,1e-8);i++){
+        if(profile&&canSweep)profile.sweepCalls++;
+        const best=canSweep?physics.sweepBody(c,bodyShape,p,remain,physics.bestSweep):null;
+        if(!best){for(let j=0;j<3;j++)p[j]+=remain[j]*1;break;}
+        for(let j=0;j<3;j++)p[j]+=remain[j]*best.fraction;
+        const n=best.normal,inward=dot(v,n);if(n[1]>.5)grounded=true;
+        if(inward<0){const bounce=Math.abs(inward)<.15?0:Math.max(0,Math.min(1,rb.restitution??0));for(let j=0;j<3;j++)v[j]-=(1+bounce)*inward*n[j];}
+        for(let j=0;j<3;j++)remain[j]*=1-best.fraction;
+        const into=dot(remain,n);if(into<0)for(let j=0;j<3;j++)remain[j]+=n[j]*-into;
+    }
+    return grounded;
+}
+export class Physics {
+    constructor(world,{autoSleep=false}={}) {
+        this.world = world;
+        this.autoSleep=!!autoSleep;this.autoSleepState=this.autoSleep?new WeakMap():null;
+        this.gravity = physicsFields.gravity.value.slice();
+        this.grid=new SpatialGrid();
+        this.staticCache=new Map();this.staticTriggerCount=0;
+        this.dynamicQueryColliders=[];
+        this.queryStats={staticCandidates:0,dynamicCandidates:0,streamedCandidates:0};
+        this.indexRevision=-1;
+        this.indexGeneration=0;
+        this.lastStepIndexGeneration=-1;
+        this.streaming=new PhysicsStreaming(world);this.solver=new DynamicSolver();this.jointSolver=new JointSolver();this.angular=new SphereAngular();
+        this.triggerPairs=new Map();this.triggerEvents=[];this.stats={};
+        // Step-owned scratch; public queries and trigger events retain independent results.
+        this.stepBodies=[];this.stepCharacters=[];this.stepJoints=[];this.characterAnchors=[];
+        this.dynamicEntries=[];this.entryPool=[];
+        this.stepPosition=[0,0,0];this.stepRemain=[0,0,0];
+        this.stepFloat32=new Float32Array(3);this.stepFloat64=new Float64Array(3);
+        this.candidateScratch=new Set();this.streamCandidates=new Set();
+        this.candidateBounds={min:[0,0,0],max:[0,0,0]};this.motionBounds={min:[0,0,0],max:[0,0,0]};
+        this.sweepHit={normal:[0,0,0],fraction:0};this.bestSweep={normal:[0,0,0],fraction:0};
+        this.indexScratch=new Map();this.rayGrid=null;this.rayRoster=[];this.rayRevision=-1;this.raySource=null;this.profileSteps=false;
+    }
+    // The existing solver integrates local TRS as world-space coordinates. An
+    // identity authored container is safe; moving/transformed ancestors are not.
+    supportsMotion(actant){
+        const parent=actant.parent;
+        return !!parent&&!actant.transform.matrixOverride&&this.supportsMotionParent(parent);
+    }
+    supportsMotionParent(parent){
+        if(parent===this.world.root)return true;
+        for(let p=parent;p&&p!==this.world.root;p=p.parent){
+            const rb=p.components.get('rigidbody');
+            if(rb?.enabled&&rb.type==='dynamic'||p.components.get('character')?.enabled)return false;
+        }
+        const t=parent.transform,m=t.dirty?t.updateSimulation():t.world;
+        return m[0]===1&&m[1]===0&&m[2]===0&&m[3]===0&&
+            m[4]===0&&m[5]===1&&m[6]===0&&m[7]===0&&
+            m[8]===0&&m[9]===0&&m[10]===1&&m[11]===0&&
+            m[12]===0&&m[13]===0&&m[14]===0&&m[15]===1;
+    }
+    // Preflight for authored gameplay: a valid document can still have a
+    // transformed parent unsupported by this solver. Fail before the first tick.
+    validateGameplay(root){
+        for(const type of ['rigidbody','character'])for(const c of this.world.query(type)){
+            const e=c.actant;let p=e;while(p&&p!==root)p=p.parent;if(!p)continue;
+            const rb=e.getComponent('rigidbody'),character=e.getComponent('character'),collider=e.getComponent('collider');
+            const error=physicsComponentError(rb,character,collider);if(error)throw Error(e.name+': '+error);
+            if((type==='character'||c.type==='dynamic')&&!this.supportsMotion(e))throw Error(e.name+': Physics requires local TRS and an identity, non-moving parent');
+        }
+    }
+    // Scene replacement is not a simulation tick. Release dead references without
+    // emitting gameplay exit events or rebuilding collision shapes in edit mode.
+    releaseDestroyed(){
+        this.clearRayIndex();
+        const dead=p=>p.actant.destroyed||p.trigger.destroyed;
+        for(const [key,p] of this.triggerPairs)if(dead(p))this.triggerPairs.delete(key);
+        if(this.nextPairs&&this.nextPairs!==this.triggerPairs)for(const [key,p] of this.nextPairs)if(dead(p))this.nextPairs.delete(key);
+        this.triggerEvents=this.triggerEvents.filter(p=>!dead(p));
+        let invalid=this.dynamicQueryColliders.some(c=>c.actant.destroyed);
+        if(!invalid)for(const c of this.staticCache.keys())if(c.actant.destroyed){invalid=true;break;}
+        if(invalid){
+            this.grid.clear();this.staticCache.clear();this.staticTriggerCount=0;this.dynamicQueryColliders.length=0;this.indexRevision=-1;
+            if(!this.dynamicEntries.length){this.entryPool.length=0;this.solver.releaseScratch();}
+        }
+    }
+    refreshIndex(){
+        const structural=this.indexRevision!==this.world.revision;
+        let changed=structural,dynamicCount=0;
+        const next=this.indexScratch,previous=this.dynamicQueryColliders;
+        let dynamic=previous;
+        next.clear();
+        try{
+            // Native registry traversal avoids a generator round trip for each collider.
+            for(const c of this.world.components.get('collider')??[]){
+                const a=c.actant;
+                if(!c.enabled||!a.active)continue;
+                const rb=a.components.get('rigidbody');
+                if(rb?.enabled&&rb.type!=='static'||a.components.get('character')?.enabled){
+                    if(staticOnlyCollider(c.type))throw Error('Collider must be static: '+c.type);
+                    if(dynamic[dynamicCount]!==c){
+                        if(dynamic===previous)dynamic=previous.slice(0,dynamicCount);
+                        dynamic[dynamicCount]=c;
+                    }
+                    dynamicCount++;continue;
+                }
+                const t=a.transform,m=t.dirty?t.updateSimulation():t.world,version=t.simulationVersion,old=this.staticCache.get(c);
+                // Component edits should use updateComponent; transform edits use setters.
+                if(!structural&&old?.version===version){if(old.trigger!==!!c.trigger){old.trigger=!!c.trigger;changed=true;}next.set(c,old);continue;}
+                const s=shape(c,null,m);next.set(c,{c,s,version,trigger:!!c.trigger,bounds:bounds(s.center,s.half)});changed=true;
+            }
+            // Public query iterators can survive nested queries; replace only on change.
+            this.dynamicQueryColliders=dynamicCount===dynamic.length?dynamic:dynamic.slice(0,dynamicCount);
+            if(next.size!==this.staticCache.size)changed=true;
+            if(changed){
+                this.grid.clear();this.staticTriggerCount=0;
+                for(const e of next.values()){
+                    if(e.c.trigger)this.staticTriggerCount++;
+                    if(e.s.parts)for(const s of partShapes(e.s))this.grid.insert({c:e.c,s,bounds:bounds(s.center,s.half)});
+                    else this.grid.insert(e);
+                }
+                this.indexScratch=this.staticCache;this.staticCache=next;
+                this.indexRevision=this.world.revision;this.indexGeneration++;
+            }
+            return changed;
+        }finally{this.indexScratch.clear();}
+    }
+    candidates(p,h,d,reuse=false){
+        const stream=this.streaming;
+        if(stream.origin!==this.world.origin)stream.syncOrigin();
+        const b=bounds(p,h,d,reuse?this.candidateBounds:null),list=this.grid.query(b,reuse?this.candidateScratch:null,-1,reuse&&!stream.enabled);
+        if(!stream.enabled)return list;
+        if(!reuse)return [...list,...this.streaming.grid.query(b)];
+        for(const e of this.streaming.grid.query(b,this.streamCandidates))list.add(e);
+        this.streamCandidates.clear();return list;
+    }
+    accepts(c,other){return other.actant!==c.actant&&!!((c.mask??0xffffffff)&(other.layer??1))&&!!((other.mask??0xffffffff)&(c.layer??1));}
+    castCharacter(c,cfg,p,d){let best=null;const h=[cfg.radius+cfg.skin,cfg.height/2+cfg.skin,cfg.radius+cfg.skin];
+        for(const e of this.candidates(p,h,d)){
+            if(e.c.trigger||!this.accepts(c,e.c))continue;
+            this.stats.narrowTests++;
+            const hit=(triangleSurface(e.s)?sweepHeightfieldCapsule:sweepCapsule)(p,cfg.radius,cfg.segment,d,e.s,cfg.skin);
+            if(hit&&(!best||hit.fraction<best.fraction))best=hit;
+        }
+        return best;
+    }
+    characterOverlap(c,cfg,p){let best=null;const h=[cfg.radius+cfg.skin,cfg.height/2+cfg.skin,cfg.radius+cfg.skin];
+        for(const e of this.candidates(p,h,[0,0,0])){
+            if(e.c.trigger||!this.accepts(c,e.c))continue;
+            const hit=(triangleSurface(e.s)?heightfieldDistance:capsuleDistance)(p,cfg.radius,cfg.segment,e.s,cfg.skin);
+            if(hit.distance<cfg.skin-1e-6&&(!best||hit.distance<best.distance))best=hit;
+        }
+        return best;
+    }
+    setCharacterMove(actant,x,z){
+        const c=actant.getComponent('character');
+        if(!c)throw Error('Missing character component');
+        if(!Number.isFinite(x)||!Number.isFinite(z))throw Error('Invalid movement');
+        c.moveInput=[x,z];
+    }
+    jump(actant){const c=actant.getComponent('character');if(!c)throw Error('Missing character component');c.jumpRequested=true;}
+    wake(actant){const rb=actant.getComponent('rigidbody');if(rb){rb.sleeping=false;rb.sleepTime=0;this.autoSleepState?.delete(rb);}}
+    preserveTriggers(actant){for(const [key,pair] of this.triggerPairs)if(pair.actant===actant)this.nextPairs.set(key,pair);}
+    trackTriggers(c,p,h,precise=null,bodyShape=null){
+        const candidates=bodyShape?this.candidates(p,h,undefined,true):this.candidates(p,h,[0,0,0]);
+        try{for(const e of candidates){
+        if(!e.c.trigger||!this.accepts(c,e.c)||precise&&!precise(e.s)||bodyShape&&!bodyTriggerOverlap(bodyShape,p,e.s))continue;
+        const key=`${c.actant.id}:${e.c.actant.id}`,pair={actant:c.actant,trigger:e.c.actant};if(this.nextPairs.has(key))continue;this.nextPairs.set(key,pair);
+        this.triggerEvents.push({...pair,type:this.triggerPairs.has(key)?'stay':'enter'});
+        }}finally{if(bodyShape)this.candidateScratch.clear();}
+    }
+    clearRayIndex(){this.rayGrid?.clear();this.rayRoster.length=0;this.rayRevision=-1;this.raySource=null;}
+    boundedRayCandidates(b){
+        const roster=this.dynamicQueryColliders,previous=this.rayRoster;
+        // refreshIndex replaces the roster only when identities or order change.
+        const structural=this.rayRevision!==this.world.revision||this.raySource!==roster;
+        if(structural)this.clearRayIndex();
+        const grid=this.rayGrid??(this.rayGrid=new SpatialGrid(this.grid.cellSize,16));
+        let rebuild=structural;
+        for(let i=0;i<roster.length;i++){
+            const c=roster[i],t=c.actant.transform,p=previous[i],h=c.halfExtents??defaultHalf;
+            if(p&&!t.dirty&&p.version===t.simulationVersion&&p.type===c.type&&p.radius===c.radius&&p.asset===c.asset&&p.x===h[0]&&p.y===h[1]&&p.z===h[2])continue;
+            const s=shape(c),parts=[];
+            for(const part of partShapes(s))parts.push({c,s:part,bounds:bounds(part.center,part.half)});
+            if(!p||parts.length!==p.parts.length)rebuild=true;
+            if(!rebuild)for(let j=0;j<parts.length;j++){
+                const part=parts[j],index=p.parts[j].index;part.index=index;grid.updateOrdered(index,part);
+            }
+            previous[i]={version:t.simulationVersion,type:c.type,radius:c.radius,asset:c.asset,x:h[0],y:h[1],z:h[2],parts};
+        }
+        if(rebuild){
+            const entries=[];
+            // Structural changes already emptied the index above; a changed part
+            // count also needs a fresh ordered layout.
+            if(!structural)grid.clear();
+            for(const p of previous)for(const part of p.parts){part.index=entries.length;entries.push(part);}
+            grid.syncOrdered(entries);this.rayRevision=this.world.revision;this.raySource=roster;
+        }
+        if(grid.freeCells.length>grid.cells.size)grid.freeCells.length=grid.cells.size;
+        const hits=[...grid.query(b)];
+        if(hits.length>1)hits.sort((a,b)=>a.index-b.index);
+        return hits;
+    }
+    *queryShapes(b=null,indexedRay=false){
+        // Refresh before public queries so moving/disabling colliders between ticks is safe.
+        this.streaming.syncOrigin();this.refreshIndex();const stat=this.queryStats={staticCandidates:0,dynamicCandidates:0,streamedCandidates:0};
+        for(const entry of b?this.grid.query(b):this.grid.entries){stat.staticCandidates++;yield entry;}
+        // Reuse one candidate record for rejected primitive shapes. A yielded
+        // shape owns its storage, so nested/retained public queries remain safe.
+        if(indexedRay&&b){for(const entry of this.boundedRayCandidates(b)){stat.dynamicCandidates++;yield entry;}}
+        else {
+        let scratch={center:[0,0,0],half:[0,0,0]};const queryBounds={min:[0,0,0],max:[0,0,0]};
+        for(const c of this.dynamicQueryColliders){
+            const s=shape(c,scratch);if(b&&!overlaps(b,bounds(s.center,s.half,undefined,queryBounds)))continue;
+            if(s===scratch){if(s.radius===undefined)delete s.radius;scratch={center:[0,0,0],half:[0,0,0]};}
+            for(const part of partShapes(s)){if(b&&s.parts&&!overlaps(b,bounds(part.center,part.half)))continue;stat.dynamicCandidates++;yield {c,s:part};}
+        }
+        }
+        if(this.streaming.enabled)for(const entry of b?this.streaming.grid.query(b):this.streaming.grid.entries){stat.streamedCandidates++;yield entry;}
+    }
+    *#sphereHits(origin,radius,direction,{maxDistance=1000,layerMask=0xffffffff,exclude=null,includeTriggers=false,filter=null}={}){
+        if(!Number.isFinite(radius)||radius<0||!Number.isFinite(maxDistance)||maxDistance<0||Math.hypot(...direction)<1e-9)return;
+        const d=Array.from(normalize(direction)),delta=d.map(v=>v*maxDistance);
+        for(const {c,s} of this.queryShapes(bounds(origin,[radius,radius,radius],delta))){
+            if(c.actant===exclude||(!includeTriggers&&c.trigger)||!((c.layer??1)&layerMask)||filter&&!filter(c.actant))continue;
+            const initial=(triangleSurface(s)?heightfieldDistance:capsuleDistance)(origin,radius,0,s);
+            const h=initial.distance<=0?{fraction:0,normal:initial.normal}:(triangleSurface(s)?sweepHeightfieldCapsule:sweepCapsule)(origin,radius,0,delta,s);
+            if(h){
+                const distance=h.fraction*maxDistance,center=add(origin,d,distance);
+                yield {distance,normal:h.normal,point:add(center,h.normal,-radius),center,actant:c.actant,collider:c,...(s.partIndex!==undefined?{partIndex:s.partIndex}:{})};
+            }
+        }
+    }
+    sphereCastAll(origin,radius,direction,options){return [...this.#sphereHits(origin,radius,direction,options)].sort((a,b)=>a.distance-b.distance);}
+    sphereCast(origin,radius,direction,options){
+        let nearest=null;
+        for(const hit of this.#sphereHits(origin,radius,direction,options)){if(!nearest||hit.distance<nearest.distance)nearest=hit;if(nearest.distance===0)break;}
+        return nearest;
+    }
+    *#rayHits(origin, direction, { maxDistance = Infinity, layerMask = 0xffffffff, exclude = null, includeTriggers = false } = {}) {
+        if (Math.hypot(...direction) < 1e-9 || maxDistance < 0)
+            return;
+        const d = normalize(direction);
+        for (const {c,s} of this.queryShapes(Number.isFinite(maxDistance)?bounds(Array.from(origin),[0,0,0],Array.from(d,v=>v*maxDistance)):null,true)) {
+            if (c.actant === exclude || (!includeTriggers && c.trigger) || !((c.layer ?? 1) & layerMask))
+                continue;
+            const h = s.convex ? rayConvex(origin,d,s,maxDistance) : triangleSurface(s) ? rayHeightfield(origin,d,s,maxDistance) : s.obb ? rayOBB(origin,d,s,maxDistance) : s.radius!=null ? intersectSphere(origin, d, s, maxDistance) : intersectBox(origin, d, s, maxDistance);
+            if (h)
+                yield { ...h, actant: c.actant, collider: c, ...(s.partIndex!==undefined?{partIndex:s.partIndex}:{}), point: Array.from(origin, (v, i) => v + d[i] * h.distance) };
+        }
+    }
+    raycastAll(origin,direction,options){return [...this.#rayHits(origin,direction,options)].sort((a,b)=>a.distance-b.distance);}
+    raycast(origin, direction, options) {
+        let nearest=null;
+        for(const hit of this.#rayHits(origin,direction,options))if(!nearest||hit.distance<nearest.distance)nearest=hit;
+        return nearest;
+    }
+    sweepBody(c,s,p,delta,out=null){
+        let best=null;
+        const candidates=this.candidates(p,s.half,delta,true);
+        try{
+            if(candidates.size===0||candidates.length===0)return null;
+            const parts=s.parts?partShapes(s,p).map(part=>({part,b:bounds(part.center,part.half,delta)})):null;
+            for(const other of candidates){
+            if(other.c.trigger||!this.accepts(c,other.c))continue;
+            if(!parts){
+                this.stats.narrowTests++;
+                const hit=other.s.obb&&s.radius!=null?sweepCapsule(p,s.radius,0,delta,other.s):other.s.convex&&s.radius!=null?sweepHeightfieldCapsule(p,s.radius,0,delta,other.s):triangleSurface(other.s)?sweepHeightfieldBox(p,s.half,delta,other.s):sweepBox(p,s.half,delta,other.s,out?(best?this.sweepHit:out):null);
+                if(hit&&(!best||hit.fraction<best.fraction)){
+                    if(out&&hit!==out){out.fraction=hit.fraction;for(let i=0;i<3;i++)out.normal[i]=hit.normal[i];best=out;}
+                    else best=hit;
+                }
+                continue;
+            }
+            for(const {part,b} of parts){
+                if(!overlaps(b,other.bounds))continue;
+                // Compound sphere children use rounded sweeps; box children retain the engine's AABB convention.
+                this.stats.narrowTests++;
+                const hit=part.radius!=null?(triangleSurface(other.s)?sweepHeightfieldCapsule:sweepCapsule)(part.center,part.radius,0,delta,other.s):(triangleSurface(other.s)?sweepHeightfieldBox:sweepBox)(part.center,part.half,delta,other.s);
+                if(hit&&(!best||hit.fraction<best.fraction))best=hit;
+            }
+        }return best;}finally{if(candidates===this.candidateScratch)this.candidateScratch.clear();}
+    }
+    trackBodyTriggers(c,s,p){
+        this.trackTriggers(c,p,s.half,null,s);
+    }
+    // Clamp solver corrections against static geometry and missing streamed regions.
+    correctDynamic(entry,delta){
+        const {c,s}=entry,p=s.center,half=s.half;
+        if(this.streaming.enabled&&!this.streaming.ready(bounds(p,half,delta,this.motionBounds)))return;
+        const fraction=(this.grid.entries.length||this.streaming.enabled?this.sweepBody(c,s,p,delta,this.bestSweep)?.fraction:undefined)??1;
+        if(fraction<=0)return;
+        c.actant.transform.setPosition(p[0]+delta[0]*fraction,p[1]+delta[1]*fraction,p[2]+delta[2]*fraction);
+        const position=c.actant.transform.position;
+        if(s.center[0]!==position[0]||s.center[1]!==position[1]||s.center[2]!==position[2])entry.motionVersion++;
+        for(let i=0;i<3;i++)s.center[i]=position[i];
+        if(entry.rb.sleeping&&Math.hypot(...delta)*fraction>WAKE_DISPLACEMENT_THRESHOLD)this.wake(c.actant);
+    }
+    angularBody(actant){
+        const rb=actant.getComponent('rigidbody'),c=actant.getComponent('collider');
+        if(actant.world!==this.world||!actant.active||!this.supportsMotion(actant)||!rb?.enabled||rb.type!=='dynamic'||rb.angular!==true||!c?.enabled||c.type!=='sphere'||c.trigger||actant.getComponent('character')?.enabled)throw Error('Angular motion requires an opted-in dynamic sphere');
+        const radius=shape(c).radius;
+        if(!(radius>0&&Number.isFinite(radius)))throw Error('Invalid sphere radius');
+        return {rb,radius};
+    }
+    applyTorque(actant,torque){const {rb,radius}=this.angularBody(actant);this.angular.apply(rb,radius,torque,false);this.wake(actant);}
+    applyAngularImpulse(actant,impulse){const {rb,radius}=this.angularBody(actant);this.angular.apply(rb,radius,impulse,true);this.wake(actant);}
+    // Apply a world-space impulse to an opted-in sphere at a world-space point.
+    applyImpulseAtPoint(actant,impulse,point){
+        if(!validVector(impulse)||!validVector(point))throw Error('Invalid point impulse');
+        const {rb,radius}=this.angularBody(actant),mass=Number.isFinite(rb.mass)?Math.max(.0001,rb.mass):1,center=actant.transform.position;
+        const v=rb.velocity??(rb.velocity=[0,0,0]);for(let i=0;i<3;i++)v[i]+=impulse[i]/mass;
+        this.angular.apply(rb,radius,cross3(Array.from(point,(x,i)=>x-center[i]),impulse),true);this.wake(actant);
+    }
+    stepCharactersWithInput(chars,stream,dt,readPlayerInput,cameraRelativeMove){
+        let controls,relativeControls;
+        for(const c of chars){if(!this.supportsMotion(c.actant)||c.actant.getComponent('rigidbody')?.enabled)continue;this.stats.characters++;
+            const player=c.playerInput===true&&!c.actant.getComponent('npc')?.enabled&&readPlayerInput;
+            if(player)controls??=readPlayerInput();
+            if(stream.enabled){const cfg=characterConfig(c),p=Array.from(c.actant.transform.position),pad=cfg.radius+cfg.skin+cfg.radius*4+Math.abs(c.speed??4)*dt*4;
+                if(!stream.ready(bounds(p,[pad,cfg.height,pad]))){stream.blockedActors++;this.preserveTriggers(c.actant);continue;}}
+            if(player){
+                const move=c.cameraRelative===true&&cameraRelativeMove
+                    ? (relativeControls??=cameraRelativeMove(controls.x,controls.z)) : controls;
+                this.setCharacterMove(c.actant,move.x,move.z);if(controls.jump)this.jump(c.actant);
+            }
+            stepCharacter(this,c,dt);}
+    }
+    canAutoSleep(rb,c,entry,autoSupport){
+        return !!autoSupport&&rb.allowSleep===undefined&&!!entry&&!rb.angular
+            &&(c.type==='box'||c.type==='sphere')&&(rb.gravityScale??1)>0
+            &&(rb.restitution??0)===0&&this.accepts(c,autoSupport);
+    }
+    step(dt, readPlayerInput, cameraRelativeMove, presentation=null, frame=-1) {
+        if(!Number.isFinite(dt)||dt<=0)return;
+        if(this.rayRevision!==this.world.revision)this.clearRayIndex();
+        this.parallelContacts?.maintain(this.stats.dynamicContacts);
+        const start=performance.now();
+        this.stats={
+            staticColliders:0,
+            gridCells:0,
+            largeColliders:0,
+            dynamicBodies:0,
+            sleepingBodies:0,
+            characters:0,
+            narrowTests:0,
+            indexRebuilt:false,
+            stepMs:0,
+            dynamicPairs:0,
+            dynamicContacts:0,
+            dynamicIterations:0,
+            dynamicCandidateTests:0,
+            joints:0,
+            jointIterations:0,
+            jointMaxError:0,
+            jointsSkipped:0,
+            angularBodies:0
+        };
+        this.triggerEvents=[];this.nextPairs=new Map();
+        const detailed=this.profileSteps&&this.profileSteps!=='coarse';
+        const profile=this.profileSteps?{
+            indexMs:0,
+            integrateMs:0,
+            ...(detailed?{integrateSetupMs:0,integrateSweepMs:0,integrateCommitMs:0,integrateOtherMs:0,sweepCalls:0}:{}),
+            broadPhaseMs:0,
+            contactBuildMs:0,
+            solveMs:0,
+            jointMs:0,
+            finishMs:0,
+            gridUpdates:0,
+            gridCells:0,
+            gridRangeBytes:0,
+            reusedPairs:0,
+            reusedBroadPhase:0,
+            phaseStart:start
+        }:null;
+        const bodies=this.stepBodies,chars=this.stepCharacters,joints=this.stepJoints,anchors=this.characterAnchors,dynamic=this.dynamicEntries;
+        let used=0,captureMs=0,motion=null;
+        try{
+            for(const c of this.world.query('rigidbody'))if(c.type==='dynamic')bodies.push(c);
+            for(const c of this.world.query('character')){chars.push(c);anchors.push(c.actant);}
+            if(this.world.components.get('joint')?.size)for(const c of this.world.query('joint'))joints.push(c);
+            // Capture all endpoints before any actor moves, using the same roster.
+            // Keep the historical isolated step timing exclusive of capture.
+            if(presentation){const before=performance.now();presentation.capture(this,frame,bodies,chars);captureMs=performance.now()-before;}
+            const stream=this.streaming,oldStream=stream.revision;stream.update(anchors);
+            if(bodies.length||chars.length){
+                this.refreshIndex();
+                const rebuilt=this.indexGeneration!==this.lastStepIndexGeneration;
+                this.lastStepIndexGeneration=this.indexGeneration;
+                this.stats.indexRebuilt=rebuilt;
+                this.stats.staticColliders=this.grid.entries.length+stream.grid.entries.length;
+                this.stats.gridCells=this.grid.cells.size;
+                this.stats.largeColliders=this.grid.large.length;
+                if(this.rayRoster.length&&this.raySource!==this.dynamicQueryColliders)this.clearRayIndex();
+                if(profile){profile.indexMs=performance.now()-start-captureMs;profile.phaseStart=performance.now();}
+                motion=!profile&&this.parallelContacts?.motionCandidate(bodies.length)?this.parallelContacts.beginMotion(this,bodies,dt,(rb,index)=>{
+                    const slot=this.entryPool[index]??(this.entryPool[index]={primitive:{center:[0,0,0],half:[0,0,0]},bounds:{min:[0,0,0],max:[0,0,0]}});
+                    const t=rb.actant.transform;return shape(rb.actant.components.get('collider'),slot.primitive,t.dirty?t.updateSimulation():t.world);
+                }):null;
+                // Implicit sleep only on a single, solid static box support with
+                // vertical gravity and no joints/streaming. Other authored bodies
+                // retain the original explicit allowSleep contract.
+                const support=this.autoSleep&&!joints.length&&!stream.enabled&&this.grid.entries.length===1&&this.gravity[0]===0&&this.gravity[1]<0&&this.gravity[2]===0?this.grid.entries[0].c:null;
+                const autoSupport=support?.type==='box'&&!support.trigger?support:null;
+                let bodyIndex=-1;
+                for(const rb of bodies){
+                    bodyIndex++;
+                    if(motion&&bodyIndex===motion.start)this.parallelContacts.finishMotion(this,motion);
+                    let bodyStart=detailed?performance.now():0;
+                    const e=rb.actant;if(!this.supportsMotion(e)||e.components.get('character')?.enabled)continue;
+                    const t=e.transform,c=e.components.get('collider'),position=t.position;
+                    this.stats.dynamicBodies++;const v=rb.velocity??(rb.velocity=[0,0,0]),p=this.stepPosition;
+                    p[0]=position[0];p[1]=position[1];p[2]=position[2];
+                    let slot=null;
+                    if(c?.enabled){slot=this.entryPool[used]??(this.entryPool[used]={primitive:{center:[0,0,0],half:[0,0,0]},bounds:{min:[0,0,0],max:[0,0,0]}});used++;}
+                    const bodyShape=slot?(motion?.remoteReady&&bodyIndex>=motion.start?slot.primitive:shape(c,slot.primitive,t.dirty?t.updateSimulation():t.world)):null,half=bodyShape?.half??null;
+                    const entry=bodyShape&&!c.trigger?slot:null;
+                    if(entry){entry.c=c;entry.rb=rb;entry.s=bodyShape;entry.grounded=false;entry.blocked=false;}
+                    if(entry)dynamic.push(entry);
+                    if(detailed){const now=performance.now();profile.integrateSetupMs+=now-bodyStart;bodyStart=now;}
+                    const automatic=this.canAutoSleep(rb,c,entry,autoSupport);
+                    // Keep sleeping bodies in the contact/trigger roster. Wake if
+                    // support, geometry, filters, velocity or authored policy change.
+                    const guard=rb.sleeping?this.autoSleepState?.get(rb):null;
+                    if(rb.sleeping&&(rb.allowSleep===false||rebuilt||oldStream!==stream.revision||Math.hypot(...v)>WAKE_LINEAR_SPEED_THRESHOLD||!rb.sleepPosition?.every((x,i)=>x===p[i])||guard&&(!automatic||sleepSupportChanged(guard,c,autoSupport,half))))this.wake(e);
+                    const velocityScratch=Array.isArray(v)?this.stepRemain:v.constructor===Float32Array&&v.length===3?this.stepFloat32:v.constructor===Float64Array&&v.length===3?this.stepFloat64:null;
+                    if(stream.enabled&&half){
+                        const gravityScale=rb.gravityScale??1,delta=velocityScratch??v.map((x,i)=>(x+this.gravity[i]*gravityScale*dt)*dt);
+                        if(velocityScratch)for(let i=0;i<3;i++)delta[i]=(v[i]+this.gravity[i]*gravityScale*dt)*dt;
+                        if(!stream.ready(bounds(p,half,delta,this.motionBounds))){
+                            stream.blockedActors++;
+                            this.preserveTriggers(e);
+                            if(entry)entry.blocked=true;
+                            continue;
+                        }
+                    }
+                    if(rb.angular===true&&entry&&c.type==='sphere'&&bodyShape.radius>0&&Number.isFinite(bodyShape.radius)){
+                        this.stats.angularBodies++;
+                        this.angular.step(rb,bodyShape.radius,dt);
+                        if(Math.hypot(...rb.angularVelocity)>WAKE_ANGULAR_SPEED_THRESHOLD&&rb.sleeping)this.wake(e);
+                    }
+                    if(rb.sleeping){this.stats.sleepingBodies++;if(entry)entry.grounded=true;else if(half)this.trackBodyTriggers(c,bodyShape,p);continue;}
+                    let grounded;
+                    if(motion?.remoteReady&&bodyIndex>=motion.start){
+                        grounded=this.parallelContacts.readMotion(motion,bodyIndex,p,v);
+                    }else{
+                        const remain=accelerateBody(v,this.gravity,rb.gravityScale??1,dt,velocityScratch);
+                        if(detailed){const now=performance.now();profile.integrateOtherMs+=now-bodyStart;bodyStart=now;}
+                        const canSweep=half&&!c.trigger&&(this.grid.entries.length||stream.enabled);
+                        grounded=advanceBody(this,c,bodyShape,p,v,remain,canSweep,rb,detailed?profile:null);
+                    }
+                    if(detailed){const now=performance.now();profile.integrateSweepMs+=now-bodyStart;bodyStart=now;}
+                    t.setPosition(p[0],p[1],p[2]);
+                    if((rb.allowSleep===true||automatic)&&grounded&&Math.hypot(...v)<SLEEP_LINEAR_SPEED_THRESHOLD&&(!(rb.angular===true&&c?.type==='sphere')||Math.hypot(...(rb.angularVelocity??[0,0,0]))<SLEEP_ANGULAR_SPEED_THRESHOLD)){
+                        rb.sleepTime=(rb.sleepTime??0)+dt;
+                        if(rb.sleepTime>SLEEP_DELAY_SECONDS){
+                            rb.sleeping=true;
+                            rb.sleepPosition=Array.from(t.position);
+                            if(automatic)this.autoSleepState.set(rb,{collider:c,support:autoSupport,x:half[0],y:half[1],z:half[2]});
+                            v.fill(0);
+                        }
+                    }else rb.sleepTime=0;
+                    if(entry){
+                        const center=bodyShape.center,position=t.position;
+                        center[0]=position[0];
+                        center[1]=position[1];
+                        center[2]=position[2];
+                        entry.grounded=grounded;
+                    }else if(half)this.trackBodyTriggers(c,bodyShape,p);
+                    if(detailed)profile.integrateCommitMs+=performance.now()-bodyStart;
+                }
+                if(motion)this.parallelContacts.recordMotion(motion);
+                if(profile){profile.integrateMs=performance.now()-profile.phaseStart;profile.phaseStart=performance.now();}
+                this.solver.solve(this,dynamic,profile,joints);
+                if(profile)profile.phaseStart=performance.now();
+                this.jointSolver.solve(this,dynamic,joints,dt);
+                if(profile){profile.jointMs=performance.now()-profile.phaseStart;profile.phaseStart=performance.now();}
+                // Recheck after movement and solving, including observer flag edits.
+                if(this.staticTriggerCount>0||(stream.enabled&&stream.grid.entries.some(e=>e.c.trigger)))for(const entry of dynamic)if(!entry.blocked)this.trackBodyTriggers(entry.c,entry.s,entry.s.center);
+                this.stepCharactersWithInput(chars,stream,dt,readPlayerInput,cameraRelativeMove);
+            }else this.solver.releaseScratch();
+            for(const [key,pair] of this.triggerPairs)if(!this.nextPairs.has(key))this.triggerEvents.push({...pair,type:'exit'});
+            this.triggerPairs=this.nextPairs;
+            this.stats.streaming=stream.report();
+            this.stats.triggerEvents=this.triggerEvents.length;
+            this.stats.stepMs=performance.now()-start-captureMs;
+            if(profile){
+                profile.finishMs=performance.now()-profile.phaseStart;
+                delete profile.phaseStart;
+                this.stats.phases=profile;
+            }
+        }finally{
+            if(motion?.data){this.parallelContacts.close();motion.data=null;}
+            bodies.length=chars.length=joints.length=anchors.length=dynamic.length=0;
+            this.entryPool.length=used;for(const entry of this.entryPool){entry.c=null;entry.rb=null;entry.s=null;}
+            this.candidateScratch.clear();this.streamCandidates.clear();
+            this.indexScratch.clear();
+        }
+    }
+}
+
+export const physicsFields=freezeSchema({gravity:vector([0,-9.81,0])});
+
+=== src/physics/spatial.js ===
+// Uniform grid for bounded static colliders; large colliders occupy a separate list.
+export const overlaps = (a,b) => {for(let i=0;i<a.min.length;i++)if(!(a.min[i]<=b.max[i]&&a.max[i]>=b.min[i]))return false;return true;};
+// Exact packed keys for the usual local-world range; string keys preserve
+// the full safe-integer domain without aliasing or changing iteration order.
+function cellKey(x,y,z){
+    if(x>=-512&&x<512&&y>=-512&&y<512&&z>=-512&&z<512)return ((x+512)<<20)|((y+512)<<10)|(z+512);
+    if(x>=-65536&&x<65536&&y>=-65536&&y<65536&&z>=-65536&&z<65536)return 1073741824+((x+65536)*131072+y+65536)*131072+z+65536;
+    return `${x},${y},${z}`;
+}
+const zero=Object.freeze([0,0,0]);
+export function bounds(center,half,delta=zero,out=null){
+    if(!out)return {min:center.map((v,i)=>v-half[i]+Math.min(0,delta[i])),max:center.map((v,i)=>v+half[i]+Math.max(0,delta[i]))};
+    const min=out.min,max=out.max;
+    for(let i=0;i<center.length;i++){min[i]=center[i]-half[i]+Math.min(0,delta[i]);max[i]=center[i]+half[i]+Math.max(0,delta[i]);}
+    return out;
+}
+export class SpatialGrid {
+    constructor(cellSize=4,maxCells=256){this.cellSize=cellSize;this.maxCells=maxCells;this.cells=new Map();this.large=[];this.entries=[];this.freeCells=[];this.orderedRanges=null;this.previousRange={lo:[0,0,0],hi:[0,0,0],count:0};this.scratchRange={lo:[0,0,0],hi:[0,0,0],count:0};}
+    range(b,out=null){
+        const lo=out?out.lo:b.min.map(v=>Math.floor(v/this.cellSize)),hi=out?out.hi:b.max.map(v=>Math.floor(v/this.cellSize));
+        if(out)for(let i=0;i<3;i++){lo[i]=Math.floor(b.min[i]/this.cellSize);hi[i]=Math.floor(b.max[i]/this.cellSize);}
+        let count=1;
+        for(let i=0;i<hi.length;i++){
+            // Outside the safe integer range, incrementing a cell index can stall.
+            if(!Number.isSafeInteger(lo[i])||!Number.isSafeInteger(hi[i])){if(out){out.count=Infinity;return out;}return {lo,hi,count:Infinity};}
+            count*=hi[i]-lo[i]+1;
+        }
+        if(out){out.count=count;return out;}return {lo,hi,count};
+    }
+    clear(reuse=false){
+        // Retain only the last populated grid's cell arrays, never collider references.
+        this.freeCells.length=0;
+        if(reuse)for(const cell of this.cells.values()){cell.length=0;this.freeCells.push(cell);}
+        this.cells.clear();this.large.length=0;this.entries.length=0;this.orderedRanges=null;
+    }
+    insert(entry,range=null){this.entries.push(entry);const {lo,hi,count}=range??this.range(entry.bounds,Array.isArray(entry.bounds.min)&&entry.bounds.min.length===3&&Array.isArray(entry.bounds.max)&&entry.bounds.max.length===3?this.scratchRange:null);if(!Number.isFinite(count)||count>this.maxCells){this.large.push(entry);return;}
+        for(let x=lo[0];x<=hi[0];x++)for(let y=lo[1];y<=hi[1];y++)for(let z=lo[2];z<=hi[2];z++){const key=cellKey(x,y,z);let cell=this.cells.get(key);if(!cell)this.cells.set(key,cell=this.freeCells.pop()??[]);cell.push(entry);}}
+    // Ordered working sets (solver pool or immutable query records). Keep
+    // memberships in a compact numeric array; preserve the original cell order.
+    storeRange(index,r){const a=this.orderedRanges,o=index*7;for(let k=0;k<3;k++){a[o+k]=r.lo[k];a[o+3+k]=r.hi[k];}a[o+6]=r.count;}
+    syncOrdered(entries){
+        if(this.entries.length!==entries.length||this.orderedRanges?.length!==entries.length*7||this.entries.some((e,i)=>e.index!==i)){
+            this.clear(true);this.orderedRanges=new Float64Array(entries.length*7);
+            for(let i=0;i<entries.length;i++){const e=entries[i];const r=this.range(e.bounds,this.scratchRange);this.insert(e,r);this.storeRange(i,r);}
+            return entries.length;
+        }
+        let changed=0;
+        for(let i=0;i<entries.length;i++)if(this.updateOrdered(i,entries[i]))changed++;
+        if(this.freeCells.length>this.cells.size)this.freeCells.length=this.cells.size;
+        return changed;
+    }
+    updateOrdered(index,entry){
+        const old=this.entries[index],a=this.orderedRanges,o=index*7,after=this.range(entry.bounds,this.scratchRange);
+        const wasLarge=!Number.isFinite(a[o+6])||a[o+6]>this.maxCells,isLarge=!Number.isFinite(after.count)||after.count>this.maxCells;
+        const same=wasLarge&&isLarge||!wasLarge&&!isLarge&&a[o]===after.lo[0]&&a[o+1]===after.lo[1]&&a[o+2]===after.lo[2]&&a[o+3]===after.hi[0]&&a[o+4]===after.hi[1]&&a[o+5]===after.hi[2];
+        if(same&&old===entry)return false;
+        const before=this.previousRange;for(let k=0;k<3;k++){before.lo[k]=a[o+k];before.hi[k]=a[o+3+k];}before.count=a[o+6];
+        const visit=(r,large,fn)=>{if(large){fn(this.large,null);return;}for(let x=r.lo[0];x<=r.hi[0];x++)for(let y=r.lo[1];y<=r.hi[1];y++)for(let z=r.lo[2];z<=r.hi[2];z++){const key=cellKey(x,y,z);fn(this.cells.get(key),key);}};
+        if(same)visit(before,wasLarge,cell=>{cell[cell.indexOf(old)]=entry;});
+        else{
+            visit(before,wasLarge,(cell,key)=>{cell.splice(cell.indexOf(old),1);if(key!==null&&!cell.length){this.cells.delete(key);this.freeCells.push(cell);}});
+            visit(after,isLarge,(cell,key)=>{if(!cell){cell=this.freeCells.pop()??[];this.cells.set(key,cell);}let j=cell.length;while(j&&cell[j-1].index>index)j--;cell.splice(j,0,entry);});
+        }
+        this.entries[index]=entry;this.storeRange(index,after);
+        return true;
+    }
+    query(b,out=null,afterIndex=-1,borrowSingleton=false,syncedRange=false){
+        // The step-owned Set can return immediately when there are no colliders.
+        // Public queries retain their existing return contract for large ranges.
+        if(out&&this.entries.length<=1){
+            out.clear();const e=this.entries[0];
+            if(e&&(afterIndex<0||e.index>afterIndex)&&overlaps(b,e.bounds)){
+                // A synchronous resident-only sweep may borrow the existing list.
+                if(borrowSingleton)return this.entries;
+                out.add(e);
+            }
+            return out;
+        }
+        // The solver queries the exact ordered bounds immediately after syncOrdered.
+        // Reuse its existing numeric range instead of dividing the same six values again.
+        let x0,y0,z0,x1,y1,z1,count;
+        if(syncedRange){
+            const a=this.orderedRanges,o=afterIndex*7;
+            if(this.entries[afterIndex]?.bounds!==b||!a)throw Error('Expected synchronized ordered bounds');
+            x0=a[o];y0=a[o+1];z0=a[o+2];x1=a[o+3];y1=a[o+4];z1=a[o+5];count=a[o+6];
+        }else{
+            const range=this.range(b,Array.isArray(b.min)&&b.min.length===3&&Array.isArray(b.max)&&b.max.length===3?this.scratchRange:null);
+            const {lo,hi}=range;x0=lo[0];y0=lo[1];z0=lo[2];x1=hi[0];y1=hi[1];z1=hi[2];count=range.count;
+        }
+        if(out)out.clear();
+        if(!Number.isFinite(count)||count>this.maxCells){if(!out)return this.entries.filter(e=>(afterIndex<0||e.index>afterIndex)&&overlaps(b,e.bounds));for(const e of this.entries)if((afterIndex<0||e.index>afterIndex)&&overlaps(b,e.bounds))out.add(e);return out;}
+        const result=out??new Set();
+        for(const e of this.large)if((afterIndex<0||e.index>afterIndex)&&overlaps(b,e.bounds))result.add(e);
+        if(!this.cells.size)return result;
+        for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)for(let z=z0;z<=z1;z++){
+            const cell=this.cells.get(cellKey(x,y,z));
+            if(cell)for(const e of cell)if((afterIndex<0||e.index>afterIndex)&&!result.has(e)&&overlaps(b,e.bounds))result.add(e);
+        }
+        return result;}
+}
+
+=== src/physics/streaming.js ===
+import {cookTriangleMeshAsync,isWorkerCooked} from './mesh-cook-async.js';
+import {cookTriangleMesh,meshShape} from './triangle-mesh.js';
+import {makeHeightfield} from './heightfield.js';
+import { SpatialGrid } from './spatial.js';
+const key=(x,z)=>`${x},${z}`;
+const boxPayload=data=>data instanceof Float32Array||data instanceof Float64Array;
+const integer=(n,min,max)=>Number.isInteger(n)&&n>=min&&n<=max;
+// Physics-only XZ tiles. Source returns packed world-space boxes (cx,cy,cz,hx,hy,hz),
+// or null for a known empty tile. Promises are committed at fixed-tick boundaries.
+export class PhysicsStreaming {
+    constructor(world=null){this.world=world;this.origin=world?.origin??[0,0,0];this.grid=new SpatialGrid();this.tiles=new Map();this.pending=new Map();this.errors=new Map();this.anchors=[];this.enabled=false;this.revision=0;this.lastSignature=null;this.settled=false;this.resetStats();}
+    resetStats(){this.loaded=0;this.unloaded=0;this.blockedActors=0;}
+    configure({source,chunkSize=32,loadRadius=1,retainRadius=2,maxChunks=49,maxPending=2,loadsPerTick=2,maxBoxesPerChunk=4096,maxResidentBoxes=8192,maxHeightSamplesPerChunk=66049,maxResidentHeightBytes=4*1024*1024,maxMeshTrianglesPerChunk=16384,maxResidentMeshBytes=4*1024*1024,cookInWorker=false}={}){
+        if(typeof source!=='function'||!Number.isFinite(chunkSize)||chunkSize<=0||!integer(loadRadius,0,16)||!integer(retainRadius,loadRadius,32)||!integer(maxChunks,(2*loadRadius+1)**2,4096)||!integer(maxPending,1,64)||!integer(loadsPerTick,1,64)||!integer(maxBoxesPerChunk,1,65536)||!integer(maxResidentBoxes,1,1048576)||!integer(maxHeightSamplesPerChunk,4,1048576)||!integer(maxResidentHeightBytes,16,268435456)||!integer(maxMeshTrianglesPerChunk,1,262144)||!integer(maxResidentMeshBytes,64,268435456))throw Error('Invalid physics streaming configuration');
+        this.disable();Object.assign(this,{source,chunkSize,loadRadius,retainRadius,maxChunks,maxPending,loadsPerTick,maxBoxesPerChunk,maxResidentBoxes,maxHeightSamplesPerChunk,maxResidentHeightBytes,maxMeshTrianglesPerChunk,maxResidentMeshBytes,cookInWorker:!!cookInWorker,enabled:true});return this;
+    }
+    disable(){for(const p of this.pending.values())p.controller.abort();this.pending.clear();this.tiles.clear();this.errors.clear();this.grid.clear();this.anchors=[];this.enabled=false;this.lastSignature=null;this.settled=false;this.revision++;this.resetStats();}
+    setAnchors(anchors){this.syncOrigin();this.anchors=Array.from(anchors);return this;}
+    coords(p){const o=this.world?.origin??this.origin;return [Math.floor((p[0]+o[0])/this.chunkSize),Math.floor((p[2]+o[2])/this.chunkSize)];}
+    shiftEntry(e,x,z){const s=e.s;for(const p of [s.center,e.bounds.min,e.bounds.max,s.offset].filter(Boolean)){p[0]-=x;p[2]-=z;}if(s.heightfield){s.x-=x;s.z-=z;}}
+    syncOrigin(){const o=this.world?.origin??this.origin;if(o===this.origin)return;const x=o[0]-this.origin[0],z=o[2]-this.origin[2];this.origin=o;if(!x&&!z)return;this.grid.clear();for(const t of this.tiles.values())for(const e of t.entries){this.shiftEntry(e,x,z);this.grid.insert(e);}this.revision++;}
+    ready(b){this.syncOrigin();if(!this.enabled)return true;const [x0,z0]=this.coords(b.min),[x1,z1]=this.coords(b.max);if(!Number.isFinite(x0+z0+x1+z1)||x1<x0||z1<z0||(x1-x0+1)*(z1-z0+1)>this.maxChunks)return false;
+        for(let x=x0;x<=x1;x++)for(let z=z0;z<=z1;z++)if(!this.tiles.has(key(x,z)))return false;return true;}
+    decode(x,z,data){if(data===null)return [];
+        if(data?.type==='trimesh'){
+            const asset=isWorkerCooked(data.asset)?data.asset:cookTriangleMesh(data.positions,data.indices,{maxTriangles:this.maxMeshTrianglesPerChunk});
+            if(asset.triangleCount>this.maxMeshTrianglesPerChunk)throw Error('Mesh triangle budget exceeded');
+            const s=meshShape(asset,[x*this.chunkSize,0,z*this.chunkSize]),min=s.center.map((v,i)=>v-s.half[i]),max=s.center.map((v,i)=>v+s.half[i]),eps=1e-5;
+            if(min[0]<x*this.chunkSize-eps||max[0]>(x+1)*this.chunkSize+eps||min[2]<z*this.chunkSize-eps||max[2]>(z+1)*this.chunkSize+eps)throw Error('Streamed mesh crosses its tile boundary');
+            const actant={id:`physics:${x},${z}:mesh`,name:'Streamed mesh',streamed:true,chunk:[x,z]},c={actant,type:'trimesh',enabled:true,layer:1,mask:0xffffffff};
+            return [{c,s,bounds:{min,max}},...(data.boxes===undefined?[]:this.decode(x,z,boxPayload(data.boxes)?data.boxes:(()=>{throw Error('Invalid mesh boxes')})()))];
+        }
+        if(data?.type==='heightfield'){const s=makeHeightfield(x,z,this.chunkSize,data,this.maxHeightSamplesPerChunk),actant={id:`physics:${x},${z}:terrain`,name:'Streamed terrain',streamed:true,chunk:[x,z]},c={actant,type:'heightfield',enabled:true,layer:1,mask:0xffffffff};return [{c,s,bounds:{min:s.center.map((v,i)=>v-s.half[i]),max:s.center.map((v,i)=>v+s.half[i])}},...(data.boxes===undefined?[]:boxPayload(data.boxes)?this.decode(x,z,data.boxes):(()=>{throw Error('Invalid heightfield boxes')})())];}
+        if(!boxPayload(data)||data.length%6||data.length/6>this.maxBoxesPerChunk)throw Error('Invalid streamed box payload');const list=[],size=this.chunkSize,eps=1e-4;
+        for(let i=0;i<data.length;i+=6){const center=Array.from(data.subarray(i,i+3)),half=Array.from(data.subarray(i+3,i+6));if(!center.every(Number.isFinite)||!half.every(v=>Number.isFinite(v)&&v>0))throw Error('Invalid streamed box');const min=center.map((v,j)=>v-half[j]),max=center.map((v,j)=>v+half[j]);if(min[0]<x*size-eps||max[0]>(x+1)*size+eps||min[2]<z*size-eps||max[2]>(z+1)*size+eps)throw Error('Streamed collider crosses its tile boundary');
+            const actant={id:`physics:${x},${z}:${i/6}`,name:'Streamed collider',streamed:true,chunk:[x,z]};const c={actant,type:'box',enabled:true,layer:1,mask:0xffffffff};list.push({c,s:{center,half},bounds:{min,max}});}
+        return list;
+    }
+    update(defaultAnchors=[]){this.syncOrigin();if(!this.enabled)return;this.blockedActors=0;let changed=false;const anchors=(this.anchors.length?this.anchors:defaultAnchors).map(a=>a?.transform?this.world?.toGlobal(a.transform.updateSimulation().subarray(12,15))??Array.from(a.transform.updateSimulation().subarray(12,15)):a).filter(p=>p?.length>=3&&[p[0],p[2]].every(Number.isFinite)).map(p=>[Math.floor(p[0]/this.chunkSize),Math.floor(p[2]/this.chunkSize)]);
+        const signature=[...new Set(anchors.map(a=>key(...a)))].sort().join(";");if(this.settled&&signature===this.lastSignature)return;this.lastSignature=signature;this.settled=false;
+        const wanted=new Map();for(const [ax,az] of anchors)for(let dx=-this.loadRadius;dx<=this.loadRadius;dx++)for(let dz=-this.loadRadius;dz<=this.loadRadius;dz++){const x=ax+dx,z=az+dz,k=key(x,z),d=Math.max(Math.abs(dx),Math.abs(dz));if(!wanted.has(k)||wanted.get(k).d>d)wanted.set(k,{x,z,k,d});}
+        const order=[...wanted.values()].sort((a,b)=>a.d-b.d||a.x-b.x||a.z-b.z).slice(0,this.maxChunks),desired=new Set(order.map(a=>a.k));
+        const retain=(x,z)=>anchors.some(([ax,az])=>Math.max(Math.abs(ax-x),Math.abs(az-z))<=this.retainRadius);
+        for(const [k,p] of this.pending)if(!desired.has(k)){p.controller.abort();this.pending.delete(k);}
+        for(const [k,t] of this.tiles)if(!retain(t.x,t.z)){this.tiles.delete(k);this.unloaded++;changed=true;}
+        for(const k of this.errors.keys())if(!desired.has(k))this.errors.delete(k);
+        // Reserve capacity for wanted tiles by evicting hysteresis-only tiles first.
+        let missing=order.filter(a=>!this.tiles.has(a.k)).length;
+        for(const [k] of this.tiles){if(this.tiles.size+missing<=this.maxChunks)break;if(!desired.has(k)){this.tiles.delete(k);this.unloaded++;changed=true;}}
+        const commit=(k,p)=>{this.pending.delete(k);if(p.error){this.errors.set(k,String(p.error.message??p.error));return;}try{const entries=this.decode(p.x,p.z,p.data);if(this.origin[0]||this.origin[2])for(const e of entries)this.shiftEntry(e,this.origin[0],this.origin[2]);let total=0,heightBytes=0,meshBytes=0;for(const e of entries){if(e.s.heightfield)heightBytes+=e.s.heights.byteLength;else if(e.s.trimesh)meshBytes+=e.s.asset.bytes;else total++;}for(const tile of this.tiles.values()){for(const e of tile.entries){if(e.s.heightfield)heightBytes+=e.s.heights.byteLength;else if(e.s.trimesh)meshBytes+=e.s.asset.bytes;else total++;}}if(total>this.maxResidentBoxes)throw Error("Resident collider budget exceeded");if(heightBytes>this.maxResidentHeightBytes)throw Error('Resident heightfield budget exceeded');if(meshBytes>this.maxResidentMeshBytes)throw Error('Resident triangle mesh budget exceeded');this.tiles.set(k,{x:p.x,z:p.z,entries});this.loaded++;changed=true;}catch(e){this.errors.set(k,e.message);}};
+        for(const [k,p] of this.pending)if(p.done)commit(k,p);
+        let started=0;for(const a of order){if(started>=this.loadsPerTick||this.pending.size>=this.maxPending||this.tiles.size+this.pending.size>=this.maxChunks)break;if(this.tiles.has(a.k)||this.pending.has(a.k)||this.errors.has(a.k))continue;
+            started++;const p={...a,controller:new AbortController(),done:false};this.pending.set(a.k,p);
+            try{let value=this.source(a.x,a.z,{signal:p.controller.signal,chunkSize:this.chunkSize});if(this.cookInWorker){const prepare=data=>data?.type==='trimesh'&&!isWorkerCooked(data.asset)?cookTriangleMeshAsync(data.positions,data.indices,{signal:p.controller.signal,maxTriangles:this.maxMeshTrianglesPerChunk}).then(asset=>({type:'trimesh',asset,boxes:data.boxes})):data;value=value&&typeof value.then==='function'?Promise.resolve(value).then(prepare):prepare(value);}if(value&&typeof value.then==='function'){Promise.resolve(value).then(data=>{if(!p.controller.signal.aborted){p.data=data;p.done=true;}},error=>{if(!p.controller.signal.aborted){p.error=error||Error('Chunk load failed');p.done=true;}});}else{p.data=value;commit(a.k,p);}}catch(e){p.error=e;commit(a.k,p);}}
+        this.settled=this.pending.size===0&&order.every(a=>this.tiles.has(a.k)||this.errors.has(a.k));
+        if(changed){this.grid.clear();for(const t of this.tiles.values())for(const e of t.entries)this.grid.insert(e);this.revision++;}
+    }
+    retryFailed(){this.errors.clear();this.settled=false;}
+    report(){let heightfields=0,heightBytes=0,triangles=0,meshCount=0,meshBytes=0,meshTriangles=0;for(const e of this.grid.entries)if(e.s.heightfield){heightfields++;heightBytes+=e.s.heights.byteLength;triangles+=2*(e.s.width-1)*(e.s.depth-1);}else if(e.s.trimesh){meshCount++;meshBytes+=e.s.asset.bytes;meshTriangles+=e.s.asset.triangleCount;}return {enabled:this.enabled,residentChunks:this.tiles.size,pendingChunks:this.pending.size,failedChunks:this.errors.size,firstError:this.errors.values().next().value??null,residentColliders:this.grid.entries.length,boxPayloadEquivalentBytes:(this.grid.entries.length-heightfields-meshCount)*24,meshCount,meshBytes,meshTriangles,maxResidentMeshBytes:this.maxResidentMeshBytes??0,heightfields,heightfieldBytes:heightBytes,heightfieldTriangles:triangles,maxResidentHeightBytes:this.maxResidentHeightBytes??0,loadedChunks:this.loaded,unloadedChunks:this.unloaded,blockedActors:this.blockedActors,maxChunks:this.maxChunks??0,maxResidentBoxes:this.maxResidentBoxes??0};}
+}
+
+=== src/physics/triangle-mesh.js ===
+// Compact immutable local-space triangle mesh. Build once, share across translated static colliders.
+import {overlaps} from './spatial.js';
+const LEAF=8;
+export function cookTriangleMesh(positions,indices,{maxTriangles=65536}={}){
+    if(!(positions instanceof Float32Array)||positions.length<9||positions.length%3||!(indices instanceof Uint16Array||indices instanceof Uint32Array)||!indices.length||indices.length%3||indices.length/3>maxTriangles||positions.length/3>maxTriangles*3)throw Error('Invalid triangle mesh payload');
+    const vertices=positions.slice(), faces=indices.slice(), count=faces.length/3;
+    if(!vertices.every(Number.isFinite)||!faces.every(i=>i<vertices.length/3))throw Error('Invalid triangle mesh vertex/index');
+    const order=new Uint32Array(count), boxes=new Float64Array(count*6), centers=new Float64Array(count*3);
+    for(let i=0;i<count;i++){
+        order[i]=i;const a=faces[i*3]*3,b=faces[i*3+1]*3,c=faces[i*3+2]*3;
+        const u=[0,1,2].map(j=>vertices[b+j]-vertices[a+j]),v=[0,1,2].map(j=>vertices[c+j]-vertices[a+j]);
+        if(Math.hypot(u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0])<=1e-12)throw Error('Degenerate triangle');
+        for(let j=0;j<3;j++){const lo=Math.min(vertices[a+j],vertices[b+j],vertices[c+j]),hi=Math.max(vertices[a+j],vertices[b+j],vertices[c+j]);boxes[i*6+j]=lo;boxes[i*6+3+j]=hi;centers[i*3+j]=(lo+hi)*.5;}
+    }
+    const nodeBounds=[],links=[];
+    function build(start,end){const id=links.length/4,lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];links.push(0,0,0,0);
+        for(let k=start;k<end;k++)for(let j=0;j<3;j++){lo[j]=Math.min(lo[j],boxes[order[k]*6+j]);hi[j]=Math.max(hi[j],boxes[order[k]*6+3+j]);}
+        nodeBounds.push(...lo,...hi);
+        if(end-start<=LEAF){links[id*4+2]=start;links[id*4+3]=end-start;return id;}
+        let axis=0;for(let j=1;j<3;j++)if(hi[j]-lo[j]>hi[axis]-lo[axis])axis=j;
+        order.subarray(start,end).sort((a,b)=>centers[a*3+axis]-centers[b*3+axis]||a-b);
+        const mid=(start+end)>>>1;links[id*4]=build(start,mid);links[id*4+1]=build(mid,end);return id;
+    }
+    build(0,count);const bvh=new Float32Array(nodeBounds),nodes=new Uint32Array(links);
+    return Object.freeze({vertices,indices:faces,order,bvh,nodes,triangleCount:count,bytes:vertices.byteLength+faces.byteLength+order.byteLength+bvh.byteLength+nodes.byteLength});
+}
+export function meshShape(asset,offset=[0,0,0]){
+    if(!asset?.bvh||!asset?.nodes||offset.length!==3||!offset.every(Number.isFinite))throw Error('Invalid cooked triangle mesh');
+    const center=offset.map((v,j)=>v+(asset.bvh[j]+asset.bvh[j+3])*.5),half=offset.map((_,j)=>(asset.bvh[j+3]-asset.bvh[j])*.5);
+    return {trimesh:true,asset,offset,center,half};
+}
+function rayBox(o,d,lo,hi,max){let near=0,far=max;for(let j=0;j<3;j++){if(Math.abs(d[j])<1e-12){if(o[j]<lo[j]||o[j]>hi[j])return false;continue;}let a=(lo[j]-o[j])/d[j],b=(hi[j]-o[j])/d[j];if(a>b)[a,b]=[b,a];near=Math.max(near,a);far=Math.min(far,b);if(near>far)return false;}return true;}
+export function* meshTriangles(s,b,o=null,d=null,max=Infinity,metrics=null){
+    const {asset:a,offset}=s,local={min:b.min.map((v,j)=>v-offset[j]),max:b.max.map((v,j)=>v-offset[j])},origin=o?.map((v,j)=>v-offset[j]),stack=[0];
+    while(stack.length){const n=stack.pop(),k=n*6,l=n*4,lo=a.bvh.subarray(k,k+3),hi=a.bvh.subarray(k+3,k+6);if(metrics)metrics.nodes=(metrics.nodes??0)+1;
+        if(!overlaps(local,{min:lo,max:hi})||origin&&!rayBox(origin,d,lo,hi,max))continue;
+        const count=a.nodes[l+3];if(!count){stack.push(a.nodes[l],a.nodes[l+1]);continue;}
+        for(let i=a.nodes[l+2];i<a.nodes[l+2]+count;i++){const face=a.order[i]*3,ia=a.indices[face]*3,ib=a.indices[face+1]*3,ic=a.indices[face+2]*3;
+            let outside=false;for(let j=0;j<3;j++){const x=a.vertices[ia+j],y=a.vertices[ib+j],z=a.vertices[ic+j];if(Math.min(x,y,z)>local.max[j]||Math.max(x,y,z)<local.min[j]){outside=true;break;}}if(outside)continue;
+            const t=[ia,ib,ic].map(v=>offset.map((x,k)=>x+a.vertices[v+k]));if(metrics){metrics.triangles=(metrics.triangles??0)+1;metrics.face=face/3;}yield t;}
+    }
+}
+
+=== src/renderer/adaptive-quality.js ===
+import {number,freezeSchema} from '../core/settings-schema.js';
+import {DEFAULT_PRESENTATION_FPS} from '../core/clock.js';
+import {GI_PROFILES,postEffectNames} from './post-presets.js';
+import {VOLUME_PROFILES} from './volumetric.js';
+
+// Optional feedback controller. No GPU readback beyond the existing asynchronous profiler.
+// Levels are ceilings relative to the application's own settings, not device classifications.
+const BASE_QUALITY_LEVEL=0;
+const LIGHT_QUALITY_LEVEL=3;
+const MIN_QUALITY_LEVEL=4;
+const LIGHT_RESOLUTION_SCALE=.75;
+const MIN_BEST_EFFORT_RESOLUTION_SCALE=.55;
+const MIN_RESOLUTION_SCALE=.25;
+// Authored defaults are distinct from the controller's inactive initial state.
+export const adaptiveQualityFields=freezeSchema({
+    resolutionScale:number(1,MIN_RESOLUTION_SCALE,1),
+    minResolutionScale:number(MIN_BEST_EFFORT_RESOLUTION_SCALE,MIN_RESOLUTION_SCALE,1),
+    adaptiveQuality:{value:true},
+    adaptResolution:{value:true},
+    adaptShadows:{value:true},
+    adaptLOD:{value:true},
+    adaptPost:{value:true}
+});
+const GPU_DOWNGRADE_RATIO=.85;
+const WORKER_DOWNGRADE_RATIO=1;
+const FRAME_DOWNGRADE_RATIO=1.25;
+const UPGRADE_HEADROOM_RATIO=.62;
+const GPU_DOWNGRADE_STREAK=3;
+const CPU_DOWNGRADE_STREAK=4;
+const UPGRADE_STREAK=8;
+const UPGRADE_HEADROOM_FRAMES=180;
+const SAMPLE_MAX_AGE_MS=2500;
+const DOWNGRADE_COOLDOWN_MS=3000;
+const UPGRADE_COOLDOWN_MS=8000;
+const MIN_TARGET_FPS=15;
+const MAX_TARGET_FPS=240;
+// The feedback controller has its own supported target interval, independent of Clock.
+export const adaptiveTargetFPS=fps=>Math.min(MAX_TARGET_FPS,Math.max(MIN_TARGET_FPS,fps||DEFAULT_PRESENTATION_FPS));
+const FALLBACK_MAX_FRAME_MS=250;
+const FALLBACK_CPU_HEADROOM_RATIO=.65;
+const FALLBACK_MIN_SAMPLES=4;
+const SAMPLE_INTERVAL_MS=600;
+const MAX_RECORDED_TRANSITIONS=24;
+
+export const QUALITY_LEVELS=Object.freeze([
+ {scale:1,postLow:false,shadowCap:Infinity,lod:null},
+ {scale:.90,postLow:true,shadowCap:Infinity,lod:null},
+ {scale:.85,postLow:true,shadowCap:Infinity,lod:null},
+ {scale:.70,postLow:true,shadowCap:512,lod:'performance'},
+ {scale:.50,postLow:true,shadowCap:256,lod:'performance'}
+].map(Object.freeze));
+const POST_SIGNATURE_EFFECTS=[...postEffectNames,'gi','volume'];
+const POST_SIGNATURE_FIELDS=['enabled','processPreset','quality','intensity','strength','resolution','radius','length','threshold','mode','look','samples','resolutionDivisor','steps','maxLocalLights','density'];
+const SIGNATURE_GROUPS=[['canvas',['clientWidth','clientHeight']],['shadows',['enabled','resolution','softness']],['lod',['mode','processPreset','profile']],['postprocessing',['enabled']]];
+const SIGNATURE_ROOT=['pixelRatio','resolutionScale','canvasResolution'];
+const valid=v=>Number.isFinite(v)&&v>0;
+
+function nextQualityLevel(level,direction,bestEffort){
+ if(direction>0){
+  if(bestEffort)return level<LIGHT_QUALITY_LEVEL?LIGHT_QUALITY_LEVEL:MIN_QUALITY_LEVEL;
+  return Math.min(level+1,QUALITY_LEVELS.length-1);
+ }
+ if(direction<0){
+  if(bestEffort)return level>LIGHT_QUALITY_LEVEL?LIGHT_QUALITY_LEVEL:BASE_QUALITY_LEVEL;
+  return Math.max(BASE_QUALITY_LEVEL,level-1);
+ }
+ return level;
+}
+
+function freshGpuSample(sample,minFrame,now){
+ return sample&&sample.frame>=minFrame&&now-sample.timestamp>=0
+  &&now-sample.timestamp<=SAMPLE_MAX_AGE_MS&&!sample.truncated&&valid(sample.gpuMs);
+}
+export class QualityPolicy {
+ constructor(){this.level=BASE_QUALITY_LEVEL;this.lastChange=-Infinity;this.reset();}
+ reset(){this.over=0;this.under=0;this.lastSample=null;}
+ observe({ms,budget,now,source='gpu',bestEffort=false,allowRecovery=true}){
+  if(!valid(ms)||!valid(budget)||!Number.isFinite(now))return null;
+  // Reserve headroom for browser composition and non-GPU work. Frame fallback is one-way.
+  const over=ms>budget*(source==='gpu'?GPU_DOWNGRADE_RATIO:source==='worker'?WORKER_DOWNGRADE_RATIO:FRAME_DOWNGRADE_RATIO),under=source==='gpu'&&ms<budget*UPGRADE_HEADROOM_RATIO;
+  if(this.lastSample!==null&&(now<=this.lastSample||now-this.lastSample>SAMPLE_MAX_AGE_MS))this.reset();
+  this.lastSample=now;this.over=over?this.over+1:0;this.under=under?this.under+1:0;
+  const down=this.over>=(source==='gpu'?GPU_DOWNGRADE_STREAK:CPU_DOWNGRADE_STREAK)&&now-this.lastChange>=DOWNGRADE_COOLDOWN_MS;
+  const up=allowRecovery&&this.under>=UPGRADE_STREAK&&now-this.lastChange>=UPGRADE_COOLDOWN_MS;
+  const next=nextQualityLevel(this.level,down?1:up?-1:0,bestEffort);
+  if(next===this.level)return null;
+  const old=this.level;this.level=next;this.lastChange=now;this.reset();return {from:old,to:next,source,ms,budget,now};
+ }
+}
+export function qualityPlan(renderer,level,{adaptPost=true,adaptShadows=true,adaptLOD=true,adaptResolution=true,minResolutionScale=MIN_RESOLUTION_SCALE,bestEffort=false}={}){
+ const tier=QUALITY_LEVELS[level];if(!tier)throw Error('Nivel de calidad invÃ¡lido');
+ const post=renderer.postprocessing,changes=[];
+ if(adaptPost&&tier.postLow&&post?.enabled!==false)for(const name of ['ao','bloom','streak','aa']){
+  const effect=post?.[name];if(effect?.enabled&&effect.processPreset!=='manual'&&effect.quality==='high')changes.push(name);
+ }
+ const scale=bestEffort&&level>=LIGHT_QUALITY_LEVEL?(level===LIGHT_QUALITY_LEVEL?LIGHT_RESOLUTION_SCALE:MIN_BEST_EFFORT_RESOLUTION_SCALE):tier.scale;
+ // Optional effects keep their authored settings; only automatic quality is capped.
+ const caps={};
+ if(adaptPost&&level>=LIGHT_QUALITY_LEVEL&&post?.enabled!==false){
+  for(const [name,profiles] of [['gi',GI_PROFILES],['volume',VOLUME_PROFILES]]){
+   const effect=post?.[name];
+   if(!effect?.enabled||effect.processPreset==='manual'||effect.debug)continue;
+   const cap=profiles[level===MIN_QUALITY_LEVEL?'performance':'balanced'],fields={};
+   for(const [key,value] of Object.entries(cap)){
+    const current=effect[key];
+    if(Number.isFinite(current)&&(key==='resolutionDivisor'?current<value:current>value))fields[key]=value;
+   }
+   if(Object.keys(fields).length)caps[name]=fields;
+  }
+  // The output-sized temporal history is expensive on shared-memory GPUs.
+  // At maximum automatic pressure, use the existing spatial path, not a second TAA.
+  if(level===MIN_QUALITY_LEVEL&&post?.aa?.enabled&&post.aa.mode==='temporal'&&post.aa.processPreset!=='manual')caps.aa={mode:'spatial'};
+ }
+ const ceiling=renderer.resolutionScale;
+ return {...(Object.keys(caps).length?{postCaps:caps}:{}),scale:adaptResolution?Math.min(ceiling,Math.max(minResolutionScale,ceiling*scale)):ceiling,...(bestEffort?{shadowDistanceScale:adaptShadows?scale:1}:{}),shadowResolution:adaptShadows&&renderer.shadows?.enabled?Math.min(renderer.shadows.resolution,tier.shadowCap):renderer.shadows?.resolution,lodProfile:adaptLOD&&renderer.lod?.enabled&&renderer.lod.mode==='auto'?(renderer.resourcePolicy?.plan?.profile==='auto'?(level===0&&renderer.resourcePolicy.plan.tier==='large'?'quality':level<3?'balanced':'performance'):tier.lod):null,postLow:changes};
+}
+export class AdaptiveQuality {
+ constructor(renderer){this.r=renderer;this.policy=new QualityPolicy();this.enabled=false;this.targetFPS=DEFAULT_PRESENTATION_FPS;this.adaptPost=true;this.adaptShadows=true;this.adaptLOD=true;this.adaptResolution=true;this.minResolutionScale=MIN_RESOLUTION_SCALE;this.bestEffort=false;this.suspended=0;this.transitions=[];this.signature=[];this.resetSampling();}
+ configure({enabled=this.enabled,targetFPS=this.targetFPS,adaptPost=this.adaptPost,adaptShadows=this.adaptShadows,adaptLOD=this.adaptLOD,adaptResolution=this.adaptResolution,minResolutionScale=this.minResolutionScale,bestEffort=this.bestEffort,lightStart=false}={}){
+  if(!valid(targetFPS)||targetFPS>MAX_TARGET_FPS||targetFPS<MIN_TARGET_FPS)throw Error('Objetivo de FPS: 15â€“240');
+  if(!Number.isFinite(minResolutionScale)||minResolutionScale<MIN_RESOLUTION_SCALE||minResolutionScale>1)throw Error('Invalid minimum resolution scale');
+  this.enabled=!!enabled;this.targetFPS=targetFPS;this.adaptPost=!!adaptPost;this.adaptShadows=!!adaptShadows;this.adaptLOD=!!adaptLOD;this.adaptResolution=!!adaptResolution;this.minResolutionScale=minResolutionScale;
+  this.bestEffort=!!bestEffort;this.policy.level=this.enabled&&this.bestEffort&&lightStart?LIGHT_QUALITY_LEVEL:BASE_QUALITY_LEVEL;this.effectiveTargetFPS=this.targetFPS;this.policy.lastChange=-Infinity;this.transitions=[];this.resetSampling();return this;
+ }
+ resetSampling(){this.policy.reset();this.headroomFrames=0;this.minFrame=this.r.renderSerial+1;this.lastFrame=-1;this.nextFallback=0;this.fallback=[];this.framePressure=false;this.signatureValid=false;this.lastSource=null;this.lastMs=null;}
+ suspend(){this.suspended++;this.resetSampling();let released=false;return ()=>{if(!released){released=true;this.suspended--;this.resetSampling();}};}
+ report(){const active=this.enabled&&!this.suspended;const p=qualityPlan(this.r,active?this.policy.level:BASE_QUALITY_LEVEL,this);return {enabled:this.enabled,active,level:this.policy.level,targetFPS:this.targetFPS,effectiveTargetFPS:this.effectiveTargetFPS??this.targetFPS,source:active?(this.lastSource??'waiting'):'off',lastMs:this.lastMs,effectiveScale:p.scale,...(this.bestEffort?{shadowDistanceScale:p.shadowDistanceScale,headroomFrames:this.headroomFrames}:{}),shadowResolution:p.shadowResolution,lodProfile:p.lodProfile??this.r.lod?.profile,postLow:p.postLow,postCaps:p.postCaps??{},transitions:this.transitions.slice()};}
+ // Compare authored values in reusable storage; no transient arrays or joined string per frame.
+ settingsChanged(target){
+  const r=this.r,a=this.signature;let i=0,changed=!this.signatureValid;
+  if(!Object.is(a[i],target))changed=true;a[i++]=target;
+  for(const key of SIGNATURE_ROOT){const v=r[key];if(!Object.is(a[i],v))changed=true;a[i++]=v;}
+  for(const [group,keys] of SIGNATURE_GROUPS){const obj=r[group];for(const key of keys){const v=obj?.[key];if(!Object.is(a[i],v))changed=true;a[i++]=v;}}
+  for(const effect of POST_SIGNATURE_EFFECTS){const obj=r.postprocessing?.[effect];for(const key of POST_SIGNATURE_FIELDS){const v=obj?.[key];if(!Object.is(a[i],v))changed=true;a[i++]=v;}}
+  return changed;
+ }
+ render(camera,{now=performance.now(),frameTimeMs=null,cpuGameMs=null,fps=0,hidden=false,timing=null}={}){
+  const r=this.r,p=r.profiler;
+  if(!this.enabled||this.suspended||hidden){if(hidden)this.resetSampling();return r.render(camera,timing);}
+  const target=fps>0?Math.min(fps,this.targetFPS):this.targetFPS,budget=1000/target;this.effectiveTargetFPS=target;
+  // Settings or viewport edits invalidate old timings. The controller only sees gameplay frames.
+  if(this.settingsChanged(target)){this.resetSampling();this.signatureValid=true;}
+  // A supported query feature does not guarantee a usable sample (zero,
+  // truncated, stale or pending). Sustained frame misses with CPU headroom
+  // remain useful evidence even when GPU timestamps cannot resolve the work.
+  const gpu=p.supported?this.gpuObservation(budget,now):null;
+  const worker=timing?.workerStepP95Ms,fixedHz=timing?.fixedHz;
+  const workerBusy=valid(worker)&&valid(fixedHz)&&worker>=1000/fixedHz*FALLBACK_CPU_HEADROOM_RATIO;
+  const fallback=this.fallbackObservation(frameTimeMs,workerBusy?null:cpuGameMs,budget,now);
+  let observation=gpu;
+  if(p.supported&&this.framePressure&&gpu&&gpu.ms<=budget*GPU_DOWNGRADE_RATIO)observation=null;
+  if(fallback&&fallback.ms>budget*FRAME_DOWNGRADE_RATIO&&(!gpu||gpu.ms<=budget*GPU_DOWNGRADE_RATIO))observation=fallback;
+  else if(!p.supported)observation=fallback;
+
+  if(this.bestEffort)observation=this.workerObservation(timing,budget,now)??observation;
+  if(observation)this.acceptObservation(observation);
+  return this.renderWithPlan(camera,timing);
+ }
+ gpuObservation(budget,now){
+  const p=this.r.profiler,s=p.sample;
+  if(!freshGpuSample(s,this.minFrame,now)||s.frame===this.lastFrame)return null;
+  this.lastFrame=s.frame;
+  return {ms:s.gpuMs,budget,now,source:'gpu'};
+ }
+ fallbackObservation(frameTimeMs,cpuGameMs,budget,now){
+  // Without timestamps, react only when measured CPU work is below budget.
+  if(valid(frameTimeMs)&&frameTimeMs<=FALLBACK_MAX_FRAME_MS&&Number.isFinite(cpuGameMs)
+    &&Number.isFinite(this.r.stats.cpuSubmitMs)&&cpuGameMs+this.r.stats.cpuSubmitMs<budget*FALLBACK_CPU_HEADROOM_RATIO){
+   if(this.fallback.length<240)this.fallback.push(frameTimeMs);
+  }else this.fallback.length=0;
+  if(!(now>=this.nextFallback))return null;
+  this.nextFallback=now+SAMPLE_INTERVAL_MS;
+  let observation=null;
+  if(this.fallback.length>=FALLBACK_MIN_SAMPLES){
+   this.fallback.sort((a,b)=>a-b);
+   observation={ms:this.fallback[Math.floor(this.fallback.length/2)],budget,now,source:'frame-fallback'};
+  }
+  this.fallback.length=0;
+  this.framePressure=!!(observation&&observation.ms>budget*FRAME_DOWNGRADE_RATIO);
+  return observation;
+ }
+ workerObservation(timing,budget,now){
+  const worker=timing?.workerStepP95Ms,p=this.r.profiler,s=p.sample;
+  // Never promote from CPU telemetry alone, or from old GPU samples.
+  const gpuFresh=p.supported&&freshGpuSample(s,this.minFrame,now);
+  const under=gpuFresh&&s.gpuMs<budget*UPGRADE_HEADROOM_RATIO&&valid(worker)&&worker<budget*UPGRADE_HEADROOM_RATIO;
+  this.headroomFrames=under?this.headroomFrames+1:0;
+  return valid(worker)&&worker>budget?{ms:worker,budget,now,source:'worker'}:null;
+ }
+ acceptObservation(observation){
+  this.lastSource=observation.source;
+  this.lastMs=observation.ms;
+  const event=this.policy.observe({...observation,bestEffort:this.bestEffort,allowRecovery:!this.bestEffort||this.headroomFrames>=UPGRADE_HEADROOM_FRAMES});
+  if(!event)return;
+  this.transitions.push(event);
+  if(this.transitions.length>MAX_RECORDED_TRANSITIONS)this.transitions.shift();
+  this.minFrame=this.r.renderSerial+1;
+  this.fallback.length=0;
+  this.headroomFrames=0;
+ }
+ renderWithPlan(camera,timing){
+  const r=this.r,p=r.profiler,shadows=r.shadows,lod=r.lod;
+  const plan=qualityPlan(r,this.policy.level,this);
+  const saved={
+   scale:r.resolutionScale,
+   shadow:shadows?.resolution,
+   shadowDistanceScale:shadows?.distanceScale,
+   lod:lod?.adaptiveProfile,
+   interval:p.interval,
+   occlusionQuality:r.occlusion?.qualityLevel
+  };
+  // Adapt only the current presentation, never the authored configuration.
+  const restored=plan.postCaps?[]:null;
+  try{
+   r.resolutionScale=plan.scale;
+   if(shadows){
+    shadows.resolution=plan.shadowResolution;
+    if(this.bestEffort)shadows.distanceScale=plan.shadowDistanceScale;
+   }
+   if(lod)lod.adaptiveProfile=plan.lodProfile;
+   if(r.occlusion)r.occlusion.qualityLevel=this.policy.level;
+   if(restored)for(const [name,fields] of Object.entries(plan.postCaps)){
+    const effect=r.postprocessing[name];
+    for(const [key,value] of Object.entries(fields)){
+     restored.push([effect,key,effect[key]]);
+     effect[key]=value;
+    }
+   }
+   for(const name of plan.postLow)r.postprocessing[name].quality='low';
+   if(p.supported)p.interval=p.interval>0?Math.min(p.interval,SAMPLE_INTERVAL_MS):SAMPLE_INTERVAL_MS;
+   return r.render(camera,timing);
+  }finally{
+   r.resolutionScale=saved.scale;
+   if(shadows){
+    shadows.resolution=saved.shadow;
+    if(this.bestEffort)shadows.distanceScale=saved.shadowDistanceScale;
+   }
+   if(lod)lod.adaptiveProfile=saved.lod;
+   if(r.occlusion)r.occlusion.qualityLevel=saved.occlusionQuality;
+   p.interval=saved.interval;
+   // postLow contains only effects that were originally high.
+   for(const name of plan.postLow)r.postprocessing[name].quality='high';
+   if(restored)for(const [effect,key,value] of restored)effect[key]=value;
+  }
+ }
+}
+
+=== src/renderer/box-occlusion.js ===
+// Conservative current-frame occlusion by one solid axis-aligned box face.
+// No GPU readback or temporal visibility history. Never infer solid occluders
+// from arbitrary mesh bounds or physics colliders (they may contain holes).
+export function boxOcclusionCone(m,eye,planes,pixelScale){
+ if(!m||!eye||!planes||!(pixelScale>0)||!Number.isFinite(pixelScale)||!m.every(Number.isFinite)||!eye.every(Number.isFinite))return null;
+ if(m[1]||m[2]||m[4]||m[6]||m[8]||m[9]||m[3]||m[7]||m[11]||m[15]!==1)return null;
+ const lo=[],hi=[];let axis=-1,distance=0,sign=0,face=0;
+ for(let i=0;i<3;i++){const h=Math.abs(m[i*5])*.5;if(!(h>0))return null;lo[i]=m[12+i]-h;hi[i]=m[12+i]+h;const f=eye[i]<lo[i]?lo[i]:eye[i]>hi[i]?hi[i]:eye[i],d=Math.abs(f-eye[i]);if(d>distance){axis=i;distance=d;face=f;sign=Math.sign(f-eye[i]);}}
+ if(axis<0)return null;
+ const uv=[0,1,2].filter(i=>i!==axis);
+ // Whole face must be within near/far clipping range. Side clipping is fine.
+ for(const u of [lo[uv[0]],hi[uv[0]]])for(const v of [lo[uv[1]],hi[uv[1]]]){const p=[];p[axis]=face;p[uv[0]]=u;p[uv[1]]=v;for(const i of [16,20])if(!(planes[i]*p[0]+planes[i+1]*p[1]+planes[i+2]*p[2]+planes[i+3]>1e-4))return null;}
+ const sides=[];
+ for(const i of uv){for(const edge of [lo[i],hi[i]]){const dir=edge===lo[i]?1:-1,n=[0,0,0];n[i]=dir*distance;n[axis]=-dir*(edge-eye[i])*sign;const l=Math.hypot(...n);if(!(l>0))return null;sides.push(n.map(x=>x/l));}}
+ return {eye:[...eye],axis,sign,distance,sides,pixelScale};
+}
+export function sphereOccludedByBoxCones(cones,m,radius){
+ if(!Number.isFinite(radius)||radius<0)return false;
+ for(const c of cones){const x=m[12]-c.eye[0],y=m[13]-c.eye[1],z=m[14]-c.eye[2];if(!Number.isFinite(x+y+z))return false;const d=Math.hypot(x,y,z),margin=radius+4*d/c.pixelScale+1e-5*(1+d+Math.abs(m[12])+Math.abs(m[13])+Math.abs(m[14]));
+  if(c.sign*(c.axis===0?x:c.axis===1?y:z)<=c.distance+margin)continue;
+  if(c.sides.every(n=>n[0]*x+n[1]*y+n[2]*z>margin))return true;
+ }
+ return false;
+}
+
+=== src/renderer/clusters.js ===
+import { buf, makeGroup } from '../gpu/bindings.js';
+
+// One bounded list per 3D cluster. Overflow is exact: fall back to the complete light list.
+export const CLUSTER_CAPACITY = 64;
+export const CLUSTER_STRIDE = CLUSTER_CAPACITY + 1;
+export function clusterGrid(width,height,maxBytes,tile=96,slices=16) {
+    let x=Math.max(1,Math.min(32,Math.ceil(width/tile))), y=Math.max(1,Math.min(32,Math.ceil(height/tile))), z=slices;
+    while(x*y*z*CLUSTER_STRIDE*4>maxBytes && (x>1||y>1||z>1)) {
+        if(x>=y&&x>1)x=Math.ceil(x/2);else if(y>1)y=Math.ceil(y/2);else z=Math.ceil(z/2);
+    }
+    return [x,y,z];
+}
+// Both compute and fragment use precisely the same coordinate system.
+export const LIGHT_TYPE=/* wgsl */ `struct Light { position:vec4f, color:vec4f, direction:vec4f, params:vec4f }`;
+export const clusterTypes = /* wgsl */ `
+${LIGHT_TYPE}
+struct ClusterParams { view:mat4x4f, grid:vec4u, projection:vec4f, viewport:vec4f }
+const CLUSTER_CAPACITY:u32=${CLUSTER_CAPACITY}u;
+const CLUSTER_STRIDE:u32=${CLUSTER_STRIDE}u;
+`;
+export const clusterWGSL = clusterTypes + /* wgsl */ `
+@group(0) @binding(0) var<uniform> c:ClusterParams;
+@group(0) @binding(1) var<storage,read> lights:array<Light>;
+@group(0) @binding(2) var<storage,read_write> lists:array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;let g=c.grid.xyz;if(i>=g.x*g.y*g.z){return;}
+ let x=i%g.x;let y=(i/g.x)%g.y;let z=i/(g.x*g.y);
+ let sx=c.projection.x;let sy=c.projection.y;let near=c.projection.z;let far=c.projection.w;
+ let l=(2.0*f32(x)/f32(g.x)-1.0)/sx;let r=(2.0*f32(x+1u)/f32(g.x)-1.0)/sx;
+ let b=(1.0-2.0*f32(y+1u)/f32(g.y))/sy;let t=(1.0-2.0*f32(y)/f32(g.y))/sy;
+ let d0=near*pow(far/near,f32(z)/f32(g.z));let d1=near*pow(far/near,f32(z+1u)/f32(g.z));
+ let nrm=vec4f(sqrt(1.0+l*l),sqrt(1.0+r*r),sqrt(1.0+b*b),sqrt(1.0+t*t));
+ let offset=i*CLUSTER_STRIDE;var count=0u;
+ for(var j=0u;j<c.grid.w;j++){
+  let light=lights[j];let p=(c.view*vec4f(light.position.xyz,1.0)).xyz;let d=-p.z;
+  let radius=light.position.w+0.0001*(1.0+light.position.w+abs(d));
+  if(d+radius<d0 || d-radius>d1){continue;}
+  let distances=vec4f(p.x-l*d,r*d-p.x,p.y-b*d,t*d-p.y);
+  if(any(distances < -radius*nrm)){continue;}
+  if(count<CLUSTER_CAPACITY){lists[offset+1u+count]=j;}
+  count+=1u;
+  if(count>CLUSTER_CAPACITY){break;}
+ }
+ lists[offset]=count;
+}`;
+export const clusterFragment = /* wgsl */ `
+@group(3) @binding(0) var<uniform> clusters:ClusterParams;
+@group(3) @binding(1) var<storage,read> clusterLists:array<u32>;
+fn clusterOffset(pixel:vec2f,world:vec3f)->u32 {
+ let g=clusters.grid.xyz;let uv=clamp(pixel/clusters.viewport.xy,vec2f(0.0),vec2f(0.999999));
+ let xy=min(vec2u(uv*vec2f(g.xy)),g.xy-1u);
+ let depth=max(-(clusters.view*vec4f(world,1.0)).z,clusters.projection.z);
+ let f=clamp(log(depth/clusters.projection.z)/log(clusters.projection.w/clusters.projection.z),0.0,0.999999);
+ let z=min(u32(f*f32(g.z)),g.z-1u);
+ return (xy.x+xy.y*g.x+z*g.x*g.y)*CLUSTER_STRIDE;
+}
+`;
+export class ClusterManager {
+    constructor(renderer){
+        this.r=renderer;this.device=renderer.device;this.resources=renderer.resources;
+        this.enabled=true;this.minLights=8;this.tileSize=96;this.depthSlices=16;this.maxBytes=8*1024*1024;
+        this.data=new ArrayBuffer(112);this.f=new Float32Array(this.data);this.u=new Uint32Array(this.data);
+        this.uniform=this.resources.buffer('cluster parameters',112,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+        this.listBytes=0;this.active=false;this.count=0;this.dispatches=0;
+        this.cache=true;this.valid=false;this.cachedParams=new Uint32Array(28);this.cachedPositions=new Float32Array(0);this.cached=false;
+    }
+    async init(module){this.pipeline=await this.device.createComputePipelineAsync({layout:'auto',compute:{module:await module(clusterWGSL,'cluster lights'),entryPoint:'main'}});}
+    prepare(count,near,far){
+        const r=this.r, lim=this.device.limits;
+        this.active=this.enabled&&count>=Math.max(1,this.minLights)&&far>near&&near>0;
+        const maxBytes=Math.min(this.maxBytes,lim.maxStorageBufferBindingSize,lim.maxBufferSize);
+        if(maxBytes<CLUSTER_STRIDE*4)this.active=false;
+        const grid=this.active?clusterGrid(r.width,r.height,maxBytes,Math.max(16,this.tileSize),Math.max(1,Math.min(32,Math.floor(this.depthSlices)))):[1,1,1];
+        this.count=this.active?grid[0]*grid[1]*grid[2]:0;
+        const bytes=this.active?this.count*CLUSTER_STRIDE*4:4;
+        if(bytes!==this.listBytes){
+            this.resources.release(this.lists);this.lists=this.resources.buffer('cluster light lists',bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+            this.listBytes=bytes;this.renderGroup=null;this.computeGroup=null;this.valid=false;
+        }
+        if(!this.renderGroup||this.environmentRevision!==r.environment?.revision){this.renderGroup=makeGroup(this.device,r.pipeline,3,[buf(this.uniform),buf(this.lists),...(r.environment?.bindings()??[])]);this.environmentRevision=r.environment?.revision;}
+        if(this.active&&(!this.computeGroup||this.boundLightBuffer!==r.lightBuffer)){
+            this.computeGroup=makeGroup(this.device,this.pipeline,0,[buf(this.uniform),buf(r.lightBuffer),buf(this.lists)]);this.boundLightBuffer=r.lightBuffer;
+        }
+        this.f.set(r.view,0);this.u.set([...grid,this.active?count:0],16);this.f.set([r.proj[0],r.proj[5],near,far,r.width,r.height,0,0],20);
+        // The assignment depends only on camera/grid and ordered light spheres, not radiance or shadows.
+        const positions=r.lightData;
+        this.cached=!!(this.active&&this.cache&&this.valid&&positions&&this.cachedParams.every((v,i)=>v===this.u[i]));
+        if(this.cached)for(let i=0;i<count&&this.cached;i++)for(let j=0;j<4;j++)if(positions[i*16+j]!==this.cachedPositions[i*4+j]){this.cached=false;break;}
+        if(!this.cached)this.valid=false;
+        if(!this.cached)this.device.queue.writeBuffer(this.uniform,0,this.data);
+        this.dispatches=0;
+    }
+    render(encoder){
+        if(!this.active||this.cached)return;
+        const p=encoder.beginComputePass({label:'Clustered light assignment'});p.setPipeline(this.pipeline);p.setBindGroup(0,this.computeGroup);p.dispatchWorkgroups(Math.ceil(this.count/64));p.end();this.dispatches=1;
+        const positions=this.r.lightData,count=this.u[19];
+        if(this.cache&&positions){
+            if(this.cachedPositions.length<count*4)this.cachedPositions=new Float32Array(positions.length/4);
+            this.cachedParams.set(this.u);
+            for(let i=0;i<count;i++)for(let j=0;j<4;j++)this.cachedPositions[i*4+j]=positions[i*16+j];
+        }
+    }
+    submitted(){if(this.dispatches)this.valid=!!(this.cache&&this.r.lightData);}
+    async measure(){
+        if(!this.active)return {clusters:0,overflow:0,averageCandidates:0,maxCandidates:0};
+        const count=this.count,bytes=this.listBytes;
+        const staging=this.resources.buffer('cluster audit staging',bytes,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST);
+        try{
+            const encoder=this.device.createCommandEncoder();encoder.copyBufferToBuffer(this.lists,0,staging,0,bytes);this.device.queue.submit([encoder.finish()]);
+            await staging.mapAsync(GPUMapMode.READ);const data=new Uint32Array(staging.getMappedRange());let total=0,overflow=0,max=0;
+            for(let i=0;i<count;i++){const n=data[i*CLUSTER_STRIDE];total+=n;max=Math.max(max,n);overflow+=Number(n>CLUSTER_CAPACITY);}
+            staging.unmap();return {clusters:count,overflow,averageCandidates:total/count,maxCandidates:max};
+        }finally{this.resources.release(staging);}
+    }
+    stats(){return {clusteredLighting:this.active,clusterCount:this.count,clusterListBytes:this.listBytes,clusterDispatches:this.dispatches,clusterCached:this.cached,clusterCacheCPUBytes:this.cachedParams.byteLength+this.cachedPositions.byteLength,clusterCapacity:CLUSTER_CAPACITY};}
+}
+
+=== src/renderer/color-lut.js ===
+import { half } from './environment.js';
+export const LUT_LOOKS=Object.freeze({natural:'Natural',cinematic:'CinematogrÃ¡fico',warm:'CÃ¡lido',cool:'FrÃ­o',tealOrange:'Teal & Orange',vintage:'Vintage',noir:'Blanco y negro'});
+const clamp=x=>Math.max(0,Math.min(1,x));
+const luma=(r,g,b)=>.2126*r+.7152*g+.0722*b;
+// Original, display-referred creative looks. Not camera-log conversion LUTs.
+export function gradeLook(look,r,g,b){
+ if(!Object.hasOwn(LUT_LOOKS,look))throw Error('LUT desconocida: '+look);
+ const y=luma(r,g,b),shadow=(1-y)**2,light=y*y,mid=4*y*(1-y);
+ let saturation=1,contrast=1,lift=0,offset=[0,0,0];
+ switch(look){
+  case 'natural': saturation=1.04;contrast=1.025;break;
+  case 'cinematic': saturation=.86;contrast=1.13;lift=.018;offset=[.032*light-.015*shadow,.008*shadow,-.028*light+.034*shadow];break;
+  case 'warm': saturation=1.03;offset=[.075*mid,.022*mid,-.06*mid];break;
+  case 'cool': saturation=.94;offset=[-.045*mid,.014*mid,.06*mid];break;
+  case 'tealOrange': saturation=.9;contrast=1.08;offset=[.12*light-.065*shadow,.025*shadow+.015*light,.075*shadow-.09*light];break;
+  case 'vintage': saturation=.72;contrast=.88;lift=.035;offset=[.055*mid,.018*mid,-.045*mid];break;
+  case 'noir': saturation=0;contrast=1.15;break;
+ }
+ return [r,g,b].map((c,i)=>clamp((y+(c-y)*saturation-.5)*contrast+.5+lift+offset[i]));
+}
+export function generateLUT(look,size=17){
+ if(![17,33].includes(size))throw Error('ResoluciÃ³n LUT nativa no vÃ¡lida');
+ const data=new Float32Array(size**3*3);let p=0;
+ for(let b=0;b<size;b++)for(let g=0;g<size;g++)for(let r=0;r<size;r++){data.set(gradeLook(look,r/(size-1),g/(size-1),b/(size-1)),p);p+=3;}
+ return {title:LUT_LOOKS[look],size,min:[0,0,0],max:[1,1,1],data};
+}
+export function parseCube(text){
+ if(typeof text!=='string'||text.length>24*1024*1024)throw Error('LUT .cube demasiado grande');
+ let title='Personalizada',size=0,min=[0,0,0],max=[1,1,1],data=null,p=0;const seen=new Set();
+ const number=s=>{if(!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(s)||!Number.isFinite(Number(s)))throw Error('NÃºmero LUT invÃ¡lido: '+s);return Number(s);};
+ for(const raw of text.replace(/^\uFEFF/,'').split(/\r?\n/)){
+  const line=raw.replace(/#(?=(?:[^"\n]*"[^"\n]*")*[^"\n]*$).*/,'').trim();if(!line)continue;
+  const [key,...args]=line.split(/\s+/);
+  if(/^[A-Za-z_]/.test(key)){
+   if(p)throw Error('Cabecera LUT despuÃ©s de los datos');if(seen.has(key))throw Error('Cabecera LUT repetida: '+key);seen.add(key);
+   if(key==='TITLE'){title=line.slice(5).trim().replace(/^"|"$/g,'').slice(0,100);continue;}
+   if(key==='LUT_3D_SIZE'){if(args.length!==1)throw Error('LUT_3D_SIZE invÃ¡lido');size=number(args[0]);if(!Number.isInteger(size)||size<2||size>65)throw Error('LUT 3D admite tamaÃ±os de 2 a 65');data=new Float32Array(size**3*3);continue;}
+   if(key==='LUT_1D_SIZE'||key==='LUT_1D_INPUT_RANGE')throw Error('LUT 1D o shaper combinado aÃºn no soportado');
+   if(key==='DOMAIN_MIN'||key==='DOMAIN_MAX'){if(args.length!==3)throw Error('Dominio LUT invÃ¡lido');const values=args.map(number);if(key==='DOMAIN_MIN')min=values;else max=values;continue;}
+   if(key==='LUT_3D_INPUT_RANGE'){if(args.length!==2)throw Error('Rango LUT invÃ¡lido');const values=args.map(number);min=Array(3).fill(values[0]);max=Array(3).fill(values[1]);continue;}
+   throw Error('Cabecera LUT no soportada: '+key);
+  }
+  if(!data||args.length!==2||p+3>data.length)throw Error('Cantidad o formato de muestras LUT invÃ¡lido');
+  for(const v of [key,...args]){const x=number(v);if(Math.abs(x)>65504)throw Error('Muestra LUT fuera de rango FP16');data[p++]=x;}
+ }
+ if(!data||p!==data.length)throw Error(`LUT incompleta: ${p/3} muestras; esperadas ${size**3}`);
+ if(seen.has('LUT_3D_INPUT_RANGE')&&(seen.has('DOMAIN_MIN')||seen.has('DOMAIN_MAX')))throw Error('Dominio LUT ambiguo');
+ // Ensure finite, nonzero ranges after conversion to shader floats.
+ if(min.some((x,i)=>!Number.isFinite(Math.fround(x))||!Number.isFinite(Math.fround(max[i]))||Math.fround(max[i])<=Math.fround(x)||!Number.isFinite(Math.fround(1/(max[i]-x)))||Math.fround(1/(max[i]-x))===0))throw Error('Dominio LUT invÃ¡lido');
+ return {title,size,min,max,data};
+}
+export function packLUT(lut){const data=new Uint16Array(lut.size**3*4);for(let i=0,j=0;i<data.length;i+=4,j+=3){for(let k=0;k<3;k++){const v=lut.data[j+k];data[i+k]=half(Math.abs(v))|(v<0?0x8000:0);}data[i+3]=0x3c00;}return data;}
+export function uploadLUT(device,resources,lut){
+ const n=lut.size,bytes=n**3*8;if(n>(device.limits?.maxTextureDimension3D??256))throw Error('LUT demasiado grande para GPU');
+ const texture=resources.texture('Color LUT '+lut.title,{dimension:'3d',size:[n,n,n],format:'rgba16float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST},bytes);
+ try{device.queue.writeTexture({texture},packLUT(lut),{bytesPerRow:n*8,rowsPerImage:n},[n,n,n]);return {texture,view:texture.createView({dimension:'3d'}),bytes,min:lut.min,max:lut.max,size:n,title:lut.title};}
+ catch(e){resources.release(texture);throw e;}
+}
+export class ColorLUT {
+ constructor(device,resources){this.device=device;this.resources=resources;this.enabled=false;this.intensity=.65;this.look='natural';this.resolution=17;this.custom=null;this.revision=0;this.active=null;}
+ init(){this.fallback=uploadLUT(this.device,this.resources,{title:'fallback',size:1,min:[0,0,0],max:[1,1,1],data:new Float32Array(3)});}
+ setLook(name){if(name==='custom'?!this.custom:!Object.hasOwn(LUT_LOOKS,name))throw Error('LUT no disponible: '+name);this.look=name;return this;}
+ loadCube(text){const lut=parseCube(text);this.custom=lut;this.revision++;this.look='custom';return lut;}
+ prepare(active){
+  if(!active){if(this.active){this.resources.release(this.active.texture);this.active=null;this.key=null;}return this.fallback;}
+  const key=this.look==='custom'?`custom:${this.revision}`:`${this.look}:${this.resolution}`;
+  if(this.key===key&&this.active)return this.active;
+  const lut=this.look==='custom'?this.custom:generateLUT(this.look,this.resolution===33?33:17);
+  if(!lut)throw Error('No hay LUT personalizada');const next=uploadLUT(this.device,this.resources,lut);
+  if(this.active)this.resources.release(this.active.texture);this.active=next;this.key=key;return next;
+ }
+ get bytes(){return this.active?.bytes??0;}
+}
+

@@ -8,7 +8,7 @@ import {componentSection} from './fields.js';
 import {ScriptEditor} from './script-editor.js';
 import {EffectsEditor} from './effects-editor.js';
 import {field,renderComponents,renderComponentAdd,componentDefaults,patchComponents} from './inspector.js';
-import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,readViewportPose,newDocument,nodeDocument,insertNode,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
+import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,readViewportPose,newDocument,nodeDocument,insertNode,insertRigidGLBHierarchy,meshReferenceChoices,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
 import {renderMaterialFields} from './material.js';
 import {VirtualRows} from './virtual-rows.js';
 import {previewTexture} from './texture-preview.js';
@@ -187,7 +187,7 @@ async function textSaved(doc,saved){
     scriptNames=new Map((await project.call('scriptAssets')).map(a=>[a.id,a.path]));renderTree();return active;
 }
 const scriptEditor=new ScriptEditor($('scripteditor'),{project,status,reportError:error,download,menu:$('menubar'),beforeSave:validateTextSave,onSaved:textSaved});
-const effectsEditor=new EffectsEditor($('effectseditor'),{run,apply:async(type,component)=>{
+const effectsEditor=new EffectsEditor($('effectseditor'),{run,openScene:async()=>{await showViewport();selectPanel('scene');},apply:async(type,component)=>{
     const id=selected;
     if(!id||!authored?.entities[id]||authored.entities[id].model)throw Error('Select an authored Actant first');
     await showViewport();
@@ -234,6 +234,7 @@ function remember(previous){
     while(undo.length>MAX_HISTORY||historyChars>MAX_HISTORY_CHARS)historyChars-=undo.shift().length;
 }
 function projectSource(path,doc,settings){
+    const geometryLOD=doc.settings?.rendering?.geometryLOD;
     const request=(op,data,signal)=>projectRequest(op,{project:path,...data},signal);
     const cache=(id,slot)=>({
         readRange:async(key,signal,{maxBytes,verification,scratch,...range})=>{const result=await request('textureCacheRead',{id,slot,key,maxBytes,range,scratch},signal);return result.bytes?result:null;},
@@ -245,8 +246,8 @@ function projectSource(path,doc,settings){
         readScene:async()=>viewportDocument(staged??authored,view,viewportId,prefs,previewCamera),
         readAsset:(id,maxBytes,signal,options)=>request('assetRead',{id,maxBytes:Math.min(maxBytes,ASSET_LIMIT),...options},signal),
         modelLinks:(id,signal)=>request('modelLinks',{id},signal),
-        lodMode:doc.settings?.rendering?.geometryLOD?.mode??'auto',
-        lodProfile:engineAPI.resolveGeometryLODProfile(doc.settings?.rendering?.geometryLOD, {profile:settings?.quality??'auto'}),
+        lodMode:geometryLOD?.mode??'auto',
+        lodProfile:engineAPI.resolveGeometryLODProfile(geometryLOD, {profile:settings?.quality??'auto'}),
         lodProvider:{
             read:async({id,meshIndex,identity,signal})=>{
                 const result=await request('lodCacheRead',{id,meshIndex,profile:identity.profile},signal);
@@ -323,16 +324,45 @@ async function persist(){
     renderScenes();
     status('Escena guardada');
 }
+// Switching a GLB between native streaming and flattened meshes requires a
+// fresh ProjectResources owner. The old game is disposed before new assets load.
+function glbModes(document){
+    const modes=new Map();
+    for(const node of Object.values(document.entities)){
+        const model=node.model?.asset;
+        const mesh=node.components?.render?.mesh;
+        const flat=typeof mesh==='string'&&mesh.startsWith('asset-')?mesh.split(':')[0]:null;
+        for(const [id,mode] of [[model,'native'],[flat,'flat']])if(id){
+            const modesForAsset=modes.get(id)??new Set();
+            modesForAsset.add(mode);modes.set(id,modesForAsset);
+        }
+    }
+    return modes;
+}
+function requiresGLBResourceTransition(previous,next){
+    const before=glbModes(previous),after=glbModes(next);
+    for(const [id,modes] of after){
+        if(modes.size>1)throw Error('Un GLB no puede usarse simultáneamente como modelo nativo y submallas: '+id);
+        if(before.has(id)&&![...modes].every(mode=>before.get(id).has(mode)))return true;
+    }
+    return false;
+}
 async function replace(next,nextView=null,{refresh=true}={}){
     if(!game)throw Error('No hay motor activo');
     const previous=authored;await refreshView();const previousView=view;if(nextView)view=structuredClone(nextView);staged=next;notice('Actualizando escena…','updating');
-    try{await game.load('authoring.json');await game.waitForPresentation();authored=next;if(!game.running&&!document.hidden)await game.play();notice('');}
+    const resourceTransition=requiresGLBResourceTransition(previous,next);
+    try{
+        if(resourceTransition)await newGame(project.current?.path,next,project.current?.info?.gameSettings??{});
+        else {await game.load('authoring.json');await game.waitForPresentation();}
+        authored=next;if(!game.running&&!document.hidden)await game.play();notice('');
+    }
     catch(e){
         staged=previous;
         authored=previous;
         view=previousView;
         try{
-            await game.load('authoring.json');
+            if(resourceTransition)await newGame(project.current?.path,previous,project.current?.info?.gameSettings??{});
+            else await game.load('authoring.json');
             if(!game.running&&!document.hidden)await game.play();
             applyVisibility(game.engine);
             syncSelection();
@@ -721,8 +751,9 @@ function renderInspector(){
 }
 function renderLODCacheControls(assetId){
     if(!assetId||!project.current)return;
-    const mode=authored?.settings?.rendering?.geometryLOD?.mode??'auto';
-    const profile=engineAPI.resolveGeometryLODProfile(authored?.settings?.rendering?.geometryLOD,game?.engine?.renderer?.resourcePolicy?.plan);
+    const geometryLOD=authored?.settings?.rendering?.geometryLOD;
+    const mode=geometryLOD?.mode??'auto';
+    const profile=engineAPI.resolveGeometryLODProfile(geometryLOD,game?.engine?.renderer?.resourcePolicy?.plan);
     const state=document.createElement('p');
     state.textContent='LOD: '+(mode==='off'?'Off':'Checking...');inspector.append(state);
     window.addEventListener('xactora-lod-status',event=>{
@@ -941,9 +972,15 @@ async function addSplat(item,parent=selected??authored.root){
     });
 }
 async function addModel(item,parent=selected??authored.root){
+    const scene=authored,path=project.current?.path;
+    if(!path)throw Error('Abrí un proyecto para instanciar modelos');
+    const hierarchy=await project.call('modelHierarchy',{id:item.assetId});
+    if(scene!==authored||project.current?.path!==path)throw Error('Escena cambiada durante la importación');
     await structural(d=>{
         if(d.entities[parent]?.model||branchMarked(d,parent,locked))throw Error('Padre no editable');
-        return insertNode(d,{...nodeDocument(item.id.split('/').at(-1),parent,{}, {position:cursorSpawnPosition(d,parent)}),model:{asset:item.assetId}});
+        const name=item.id.split('/').at(-1),position=cursorSpawnPosition(d,parent);
+        if(hierarchy.animated)return insertNode(d,{...nodeDocument(name,parent,{}, {position}),model:{asset:item.assetId}});
+        return insertRigidGLBHierarchy(d,hierarchy,parent,name,position);
     });
 }
 let assetRequest=null,assetSearchTimer=0;
@@ -1328,9 +1365,13 @@ async function chooseReference(kind,current,apply){
     const scene=authored,path=project.current?.path,valid=()=>authored===scene&&project.current?.path===path;
     if(kind==='actant')return showReferencePicker(Object.values(scene.entities).map(n=>({id:n.resource_id,path:n.name})),current,apply,valid);
     if(kind==='mesh'){
-        // Only authored flat mesh handles, never native model internals. The loader owns assets.
-        const ids=new Set(['box','sphere',...Object.values(scene.entities).map(n=>n.components.render?.mesh).filter(Boolean)]);
-        return showReferencePicker([...ids].map(id=>({id,path:id})),current,apply,valid);
+        const models=[];
+        if(project.current)for(const model of await project.call('modelAssets')){
+            const hierarchy=await project.call('modelHierarchy',{id:model.id});
+            models.push({path:model.path,hierarchy});
+        }
+        if(valid())return showReferencePicker(meshReferenceChoices(models,scene),current,apply,valid);
+        return;
     }
     if(kind==='material'){
         const assets=project.current?await project.call('materialAssets'):[];if(!valid())return;
@@ -1726,7 +1767,15 @@ function drainDrag(job){
 async function finishDrag(cancel=false){
     const job=dragJob;if(!job||job.finishing)return;job.finishing=true;
     if(cancel){gizmos.cancel();job.pending=job.initial;}else{gizmos.end();job.pending=gestureEntries(job);}
-    try{await drainDrag(job);while(job.work)await job.work;if(job.error)throw job.error;
+    try{
+        if((job.ids??[]).some(id=>authored.entities[id]?.model)){
+            if(!cancel){
+                const entries=gestureEntries(job);
+                await structural(d=>{for(const {guid,patch} of entries)for(const key of transformKeys)d.entities[guid][key]=patch[key];});
+            }
+            return;
+        }
+        await drainDrag(job);while(job.work)await job.work;if(job.error)throw job.error;
         if(!cancel&&job.accepted){
             for(const actor of job.accepted){
                 if(actor.guid===cursorId)(authored.metadata??={}).editorCursor=actor.transform.position;else for(const key of transformKeys)authored.entities[actor.guid][key]=actor.transform[key];
@@ -1768,7 +1817,7 @@ canvas.addEventListener('pointerdown',e=>{canvas.focus();if(e.button===2&&game&&
         const running=game.running,ids=scenePanel==='cursor'?[cursorId]:selectedRoots(),targets=gizmos.editGroup??[target];
         dragJob={ids,targets,previous:snapshotJSON(authored),running,paused:running?game.pause():Promise.resolve(),pending:null,work:null};
         dragJob.initial=gestureEntries(dragJob);
-        drainDrag(dragJob);
+        if(!ids.some(id=>authored.entities[id]?.model))drainDrag(dragJob);
         return;
     }
     const actor=gizmos.pick(...p);
@@ -1781,7 +1830,7 @@ canvas.addEventListener('pointermove',e=>{
     if(dragJob&&!dragJob.finishing&&!dragJob.error){
         if(gizmos.move(...coords(e),e.shiftKey||prefs.snap)){
             dragJob.pending=gestureEntries(dragJob);
-            drainDrag(dragJob);
+            if(!dragJob.ids.some(id=>authored.entities[id]?.model))drainDrag(dragJob);
         }
     }else if(!busy)gizmos.move(...coords(e));
 });

@@ -2,6 +2,14 @@
 
 The editor is an application of the engine, never an alternative simulation or renderer. Create/open projects in the local server. Save and Play; exported scripts execute only with explicit trust, in the isolated game package. Do not run the file-management server as a public hosting service.
 
+## GLB import hierarchy (0.10.131 editor revision)
+
+Importing a GLB through the project asset service retains the original binary and registers indexed mesh descriptors, extracted PBR materials, embedded textures, and animation/skin/morph descriptors. The `modelHierarchy` metadata operation reads only the GLB JSON through the existing range parser; it does not decode geometry or allocate GPU resources. Existing raw GLBs without a generated package can be inspected, but automatic retroactive disk extraction is not performed merely by opening a project.
+
+Dropping a rigid GLB creates an authored root at the cursor, followed by the original node hierarchy in left-handed engine coordinates. Each mesh primitive receives a standard editable Render component. Multi-primitive nodes get individual primitive Actants. The engine's actual flat mesh identity is `<asset-id>:mesh:<flat-index>`; the source `(meshIndex, primitiveIndex)` is preserved in project metadata, not used as an unsupported runtime handle. Only representable TRS matrices are expanded: singular/sheared transforms are rejected explicitly rather than silently altered. Existing scene limits and normal prefab/scene validation still apply.
+
+Animated/skin/morph GLBs remain a native model instance for the authoritative Worker, SkinningManager, and animation system. Picking a rendered descendant resolves to the authored root. Its gizmo uses a detached editor transform and commits the final pose via a validated scene rebuild, not a forbidden Worker edit of a native GLB descendant. Native generated subactants remain read-only. The Render mesh picker lists box, sphere, capsule and the registered rigid GLB primitives; the material picker uses the project material registry. Capsule is a native engine built-in mesh, not an editor approximation.
+
 ## Project Browser
 
 The local project service resolves the OS Documents folder on Windows through the system known-folder API exposed by .NET PowerShell. Other supported hosts use `~/Documents`. The default subdirectory is exactly `xactora proyects`; it is created on the first successful project creation, not merely by opening the browser. Existing projects under other paths remain untouched and can be opened using an absolute directory or `.xac` manifest. Search and select a project, double-click to open, or choose New Project, enter its name and confirm the destination. Creation is exclusive and reports conflicts; a project created on disk but failing to initialize WebGPU is not claimed as successfully opened. Cataloguing reads manifests and checks entry scene existence without loading assets or opening scenes. Invalid project candidates are reported and symbolic-link directories are skipped. The last successfully opened project and scene use the existing `xeProjectName`, `xeProjectPath`, `xeProjectScene` localStorage keys, not sessionStorage, so browser restarts do not discard them. If restoration fails, the browser displays the error and allows selecting another project. The old `.259` scene v1 limitation of the 0.10 editor is unchanged.
@@ -21,7 +29,7 @@ Project: general metadata, description, start scene and runtime settings. Scene 
 
 ## Additional tools in 0.10.4
 
-The workspace restores script editing commands, visual preferences, camera navigation settings, hierarchy branch lock/hide and sibling ordering. Locks and visibility filters are local to the current authoring scene and do not modify exported content. Hide filters geometry, not simulation or lighting. Project settings include HUD and touch layout authoring, and prefab updates preserve the registered prefab GUID. Clip selection on an authored native GLB root uses the validated scene reload. The source node hierarchy is read-only and limited to 1000 displayed entries.
+The workspace restores script editing commands, visual preferences, camera navigation settings, hierarchy branch lock/hide and sibling ordering. Locks and visibility filters are local to the current authoring scene and do not modify exported content. Hide filters geometry, not simulation or lighting. Project settings include HUD and touch layout authoring, and prefab updates preserve the registered prefab GUID. Clip selection on an authored native GLB root uses the validated scene reload. For native animated GLBs, the source node hierarchy is read-only and limited to 1000 displayed entries. Rigid GLBs expand into editable authored Actants when placed.
 
 Model, material and KTX2 inspectors offer an explicit still capture. It creates and disposes a temporary instance of the same engine, pauses/resumes the active session as necessary, and retains only a small 2D canvas. This is not an interactive viewport or raw texture decoder. The active scene remains resident during capture: peak memory can increase, so user confirmation is required. Large streamed or animated model framing is not guaranteed. Native material capture passed in the operator 0.10.4 report. Model and KTX2 capture coverage and peak-memory measurements are still limited.
 
@@ -45,7 +53,7 @@ The Cursor 3D toolbar button selects the numeric cursor position. The current en
 - Native GLB generated subactants: source inspection only; independent edit/delete/reparent is not exposed by the current authoritative commands.
 - Live clip play/pause/seek, independent blend/weight and generated-node animation tools: not exposed as authoritative session operations. Selection of the authored clip uses a scene reload instead.
 - General structural edits and component changes remain validated scene reloads; renderer-only settings and ordinary pose-only history edits now have in-place routes. Full incremental topology and hot resource replacement are not supported by the current editor-facing API. Raw scene/prefab editing now uses the actual common loader with session restoration; it is not an incremental edit. External scene JSON accepts v2 only, not the legacy local v1 path.
-- Still captures replace the former local interactive preview; no orbit, timeline scrub, or exact KTX2 texel inspection. Full localization, exact rigid GLB mesh selection beyond authored handles, and some advanced visual panel preferences remain incomplete. Audio preview uses browser playback, not the spatial game audio pipeline.
+- Still captures replace the former local interactive preview; no orbit, timeline scrub, or exact KTX2 texel inspection. Full localization and some advanced visual panel preferences remain incomplete. Audio preview uses browser playback, not the spatial game audio pipeline.
 - The full historical Unified Update Lab and physical low-end certification remain separate engine verification work. The new editor integration, import replacement, textual validation and profiler still need end-to-end browser validation.
 
 Do not restore `startPreview`, a second World authority or direct mutation of visual projections. The current instruction is to adapt the editor to the engine without changing executable engine modules. See [roadmap](ROADMAP.md) and [manual](../src/manual.md).
@@ -62,7 +70,7 @@ Play starts directly from the explicit button click, which authorizes trusted pr
 
 The compact performance panel samples main-pass mesh triangles, nonempty mesh draws and combined occlusion rejects through the existing asynchronous geometry readback every 600 ms while statistics are enabled. Hover for details. Stale or missing samples display `—`. Total Draw calls includes empty indirect commands, shadows, depth passes and postprocessing. Shared instancing can reduce triangles without reducing draws. Splats and effects are outside these mesh counters.
 
-Open **Project → World** for the default chunk size and **Scene → World** for an override. Zero inherits the project value. **Scene → Rendering → Occlusion Culling** exposes the mode, processing profile, caching and manual parameters. Bake after the scene has rendered, inspect the coverage message and save the scene. The XZ buttons take a snapshot of cells and candidates. Red marks certified exclusions, yellow marks depth candidates and green marks the remaining indexed objects. The diagram is a diagnostic snapshot, independent of scene content.
+Open **Project → World** for the default chunk size and **Scene → World** for an override. Zero inherits the project value. **Scene → Rendering → Occlusion Culling** exposes the mode, `processPreset`, caching and manual parameters. Bake after the scene has rendered, inspect the coverage message and save the scene. The XZ buttons take a snapshot of cells and candidates. Red marks certified exclusions, yellow marks depth candidates and green marks the remaining indexed objects. The diagram is a diagnostic snapshot, independent of scene content.
 
 Built-in boxes and eligible rigid opaque GLBs are automatic depth candidates. Enable Render → `occluder` explicitly to prioritize an opaque wall, or set it to false to opt out. Use `occlusionCull` to control rejection independently. See [visibility policy and limits](OCCLUSION.md).
 
@@ -99,7 +107,7 @@ When a viewport returns to visibility, wait for the active Worker transition bef
 
 Select the project and open `quality`: `resolutionScale` caps internal width and height without changing canvas output. 0.70710678 is approximately half the pixels; 0.5 is one quarter. Adaptive quality may lower it further; the viewport no longer has a separate local ceiling. Scene scale from 0.10.21 is accepted for compatibility but no longer applied; set the desired value in project Quality. Select a scene to open its inspector directly (an inactive scene is loaded on selection). Scene file metadata is the first section, followed by `rendering`; there is no separate scene-name heading. Scene JSON editing is no longer offered as an inspector action. `aa.enabled` and `aa.mode` configure spatial or camera-only temporal AA; use game camera preview without gizmos to see temporal AA when eligible. The viewport statistics show performance metrics only; render dimensions and AA remain available to the native lab. With temporal AA active, reduced resolution reconstructs on the output grid; otherwise spatial scaling remains active. The GPU budget and unsupported content can trigger spatial fallback. No new editor controls.
 
-## Current graphics features and controls (0.10.35)
+## Graphics controls (0.10.131)
 
 | Feature | Authoring location or behavior |
 | --- | --- |
@@ -123,20 +131,20 @@ Automatic output size can differ between the editor panel and game window. Adapt
 
 Scene → environment → atmosphere sits alongside background and lighting. It affects only procedural sky and procedural IBL consumers, not independent HDR/LDR or video sources. The inspector indicates whether a procedural consumer is selected. The first active Actant with `light.type = directional` provides direct sunlight and optional shadows. An authored `direction` points along the rays and overrides the Actant orientation; for a coherent sun, point it opposite the sky sun direction. For example, `sunElevation = 45`, `sunAzimuth = 0` corresponds to a light `direction` of approximately `[0, -0.7071, -0.7071]`. Neither modifies the other. Both inspectors explain the distinction in English and Spanish.
 
-## 0.10.35 — Linked atmosphere and independent presets
+## Processing and appearance
 
 Use a procedural background and procedural IBL for a fully coordinated outdoor scene. Enable atmosphere and select `sunSource = directional` to follow the first active directional light. Its `direction` points along the rays (opposite the visible sun). For independent art direction choose `manual`. If no light is active, stored manual angles provide the fallback. Only procedural environment sources follow the sun; independent images and video do not.
 
-- `qualityPreset` controls the cost of the existing bake (global/auto/performance/balanced/realistic/manual); `visualPreset` chooses normal/cinematic/manual separately. Manual fields are displayed only when their respective preset is manual.
-- Haze uses the existing fog and shares density/anisotropy with the existing volume. The editor hides inactive independent fog and volume medium controls while atmosphere owns them. Weather overrides haze. Turn haze off to restore those controls.
-- Enable `volumetricLighting` in the scene and `volumetric` on the desired light for light shafts. Volume quality still follows its own existing processing profile.
-- Older authored atmospheres keep their independent sun and original optical settings. Select `directional`, `normal` or `cinematic`, and enable haze to adopt the new behavior. Daylight sky/IBL rebakes are capped in frequency, not per frame.
+- `processPreset` defaults to `global`. Select `manual` where available to show local budget controls. Each effect in **Scene → rendering** has its own selector, including `ao` and `bloom`. In `geometryLOD`, manual exposes the error and impostor thresholds.
+- `visualPreset` selects the atmospheric appearance. Manual optical settings are independent of the bake budget. The optional day/night cycle uses the simulation clock.
+- `weatherPreset` selects the climate. Set the weather processing budget to manual to edit rain and snow counts and cloud detail.
+- Haze and weather share the near medium and a single volumetric pass. The independent `fog` section remains available for distance fog.
 
 See [manual](../src/manual.md#linked-daylight-atmosphere) for exact settings and limitations.
 
-## VFX authoring (0.10.38 candidate)
+## VFX authoring
 
-Select an Actant and add `particleSystem` or `volumeEffect` in the existing component list. Both can coexist. Select `preset`; inherited fields are shown inline, and clearing an override restores the preset. Component-only effect edits use the paused authoritative Worker transaction without reloading the scene; other structural edits retain their existing path. Enable, copy, paste, remove and save use the normal component workflow. Legacy scene and prefab `vfx` records migrate to `particleSystem` on load.
+Select an Actant and add `particleSystem` or `volumeEffect` in the existing component list. Both can coexist. Select `effectPreset` for the style and `processPreset` for the budget. Clear an override to restore the inherited style value. Component-only effect edits use the paused authoritative Worker transaction without reloading the scene; other structural edits retain their existing path. Enable, copy, paste, remove and save use the normal component workflow. Legacy scene and prefab `vfx` records migrate to `particleSystem` on load.
 
 Open the **Effects** workspace with a scene loaded. Choose from 15 particle and 13 volume presets, adjust the shared fields, and use Play, Pause, Restart and Apply to Actant. Right drag to orbit and use the wheel to zoom while Play is active. Restart resets the preview phase and camera. The preview is a built-in isolated scene using the same engine and a temporary Worker; the main viewport is paused but its resources remain resident. Closing the workspace disposes its preview and restores the scene. Apply writes the selected component to the selected Actant using the normal document workflow. Preview settings are not a separate project asset. Curves, ribbons, burst events, flipbooks, six-way lighting and soft intersections remain future work.
 

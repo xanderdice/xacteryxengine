@@ -1,6 +1,6 @@
 import {INSTANCE} from './visibility-metrics.js';
-import {number,vector,choice,freezeSchema} from '../core/settings-schema.js';
-import {resolveQualityPreset} from '../gpu/resource-policy.js';
+import {number,vector,freezeSchema} from '../core/settings-schema.js';
+import {resolveProcessPreset,fixedProcessField} from '../gpu/resource-policy.js';
 // Shared environmental wind in world axes (m/s). Sample once per consumer,
 // not per particle. Local coordinates are rebased; spatial phases are global.
 const TAU=2*Math.PI;
@@ -60,12 +60,12 @@ export class WindField {
  constructor(world,policy=null){this.world=world;this.policy=policy;this.settings=Object.freeze(Object.fromEntries(Object.entries(windFields).map(([key,d])=>[key,d.value])));this.frameSettings={...this.settings,velocity:[0,0,0]};this.zones=[];this.zoneCount=0;this.quality='balanced';this.clipped=0;this.phase=0;this.gain=1;this.origin=world.origin;this.gpuData=new Float32Array(WIND_WORDS);this.gpuLength=12;this.gpuRevision=0;this.maxSpeed=0;}
  configure(options={}){
   const o={...this.settings,...options};
-  if(!['global','performance','balanced','realistic'].includes(o.qualityPreset??'global'))throw Error('Invalid wind quality preset');
-  this.settings=Object.freeze({enabled:!!o.enabled,velocity:velocity(o.velocity),gust:scalar(o.gust,0,1,'gust'),period:scalar(o.period,.1,3600,'period'),turbulence:scalar(o.turbulence,0,100,'turbulence'),wavelength:scalar(o.wavelength,.1,1e6,'wavelength'),qualityPreset:o.qualityPreset??'global',weatherInfluence:scalar(o.weatherInfluence??.5,0,1,'weatherInfluence')});
-  this.quality=resolveQualityPreset(this.settings.qualityPreset,this.policy);
+  if(!fixedProcessField.options.includes(o.processPreset))throw Error('Invalid wind process preset');
+  this.settings=Object.freeze({enabled:!!o.enabled,velocity:velocity(o.velocity),gust:scalar(o.gust,0,1,'gust'),period:scalar(o.period,.1,3600,'period'),turbulence:scalar(o.turbulence,0,100,'turbulence'),wavelength:scalar(o.wavelength,.1,1e6,'wavelength'),processPreset:o.processPreset,weatherInfluence:scalar(o.weatherInfluence??.5,0,1,'weatherInfluence')});
+  this.quality=resolveProcessPreset(this.settings.processPreset,this.policy);
   return this.settings;
  }
- refreshQuality(policy=this.policy){this.policy=policy;this.quality=resolveQualityPreset(this.settings.qualityPreset,policy);}
+ refreshQuality(policy=this.policy){this.policy=policy;this.quality=resolveProcessPreset(this.settings.processPreset,policy);}
  createZone(actant,options={}){
   if(actant.world!==this.world||actant===this.world.root||actant.destroyed||actant.getComponent('windZone'))throw Error('Invalid wind zone actant');
   if((this.world.components.get('windZone')?.size??0)>=MAX_WIND_ZONES)throw Error('Wind zone limit');
@@ -148,4 +148,4 @@ export function windBatchOnlyImpostors(b,camera){
  return u[6]>=2;
 }
 
-export const windFields=freezeSchema({enabled:{value:false},velocity:vector([0,0,0],-100,100),gust:number(0,0,1),period:number(8,.1,3600),turbulence:number(0,0,100),wavelength:number(32,.1,1e6),qualityPreset:choice('global',['global','performance','balanced','realistic']),weatherInfluence:number(.5,0,1)});
+export const windFields=freezeSchema({enabled:{value:false},velocity:vector([0,0,0],-100,100),gust:number(0,0,1),period:number(8,.1,3600),turbulence:number(0,0,100),wavelength:number(32,.1,1e6),processPreset:fixedProcessField,weatherInfluence:number(.5,0,1)});

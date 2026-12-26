@@ -85,9 +85,9 @@ export function startReferenceLoop({singleFrame=false}={}) {
                     if(this.simulationEnabled!==false)this.physicsPresentation?.begin(singleFrame?1:alpha,timing.fixedFrame,singleFrame);
                     else this.physicsPresentation?.reset();
                     // Evaluate attachments before a camera can follow an animated actant.
-                    const preset=this.animation.preset;
-                    if(this.quality.enabled&&!this.quality.suspended&&!globalThis.document?.hidden&&this.quality.policy.level>=3)this.animation.preset='performance';
-                    try{if(!simulation)this.animation.update(dt, this.camera,{deferRenderPoses:this.renderer.culling&&this.renderer.skinning?.cullingEnabled&&this.camera?.getComponent('camera')?.enabled});}finally{this.animation.preset=preset;}
+                    const preset=this.animation.processPreset;
+                    if(this.quality.enabled&&!this.quality.suspended&&!globalThis.document?.hidden&&this.quality.policy.level>=3)this.animation.processPreset='performance';
+                    try{if(!simulation)this.animation.update(dt, this.camera,{deferRenderPoses:this.renderer.culling&&this.renderer.skinning?.cullingEnabled&&this.camera?.getComponent('camera')?.enabled});}finally{this.animation.processPreset=preset;}
                     if(cpu)stage=cpu.gameMark('animation',stage);
                     if(simulation&&this.physicsPresentation&&this.world.presentationEpoch)updateCameraController(this.camera,null,0,this.physics,this.physicsPresentation);
                     if(!simulation)this.updateOrigin();

@@ -12,22 +12,35 @@ export function isConstrainedHardware(memoryHint,cores,match='either') {
  const limitedCPU=cores>0&&cores<=CONSTRAINED_LOGICAL_CORES;
  return match==='both' ? limitedMemory&&limitedCPU : limitedMemory||limitedCPU;
 }
-export const qualityProfiles=Object.freeze(['performance','balanced','realistic','auto','manual']);
-export const subsystemQualityProfiles=Object.freeze([...qualityProfiles,'global']);
-export function resolveQualityPreset(preset,policy){
- if(!subsystemQualityProfiles.includes(preset))throw Error('Invalid subsystem quality preset');
- if(preset==='global')return policy?.plan.animationPreset??resourcePlan('auto',policy?.memoryHint).animationPreset;
- if(preset==='auto')return resourcePlan('auto',policy?.memoryHint).animationPreset;
- return preset;
+const budgets = ['performance', 'balanced', 'realistic'];
+export const qualityProfiles = Object.freeze([...budgets, 'auto', 'manual']);
+export const processPresets = Object.freeze([...qualityProfiles, 'global']);
+// Wind and local effects have no separate automatic or manual tuning controls.
+export const fixedProcessField = freezeSchema(choice('global', ['global', ...budgets]));
+
+function memoryTier(memoryHint = globalThis.navigator?.deviceMemory) {
+    if (!Number.isFinite(memoryHint) || memoryHint <= 0) return 'medium';
+    return memoryHint <= 2 ? 'small' : memoryHint >= 8 ? 'large' : 'medium';
+}
+
+function automaticBudget(tier) {
+    return tier === 'small' ? 'performance' : 'balanced';
+}
+
+export function resolveProcessPreset(processPreset, policy) {
+    if (!processPresets.includes(processPreset)) throw Error('Invalid process preset');
+    if (processPreset === 'global' && policy?.plan?.processPreset) return policy.plan.processPreset;
+    if (processPreset === 'global' || processPreset === 'auto') return automaticBudget(memoryTier(policy?.memoryHint));
+    return processPreset;
 }
 export function resourcePlan(profile='auto',memoryHint=globalThis.navigator?.deviceMemory){
  if(!qualityProfiles.includes(profile))throw Error('Perfil de calidad inválido');
  const known=Number.isFinite(memoryHint)&&memoryHint>0;
- const tier=known&&memoryHint<=2?'small':known&&memoryHint>=8?'large':'medium';
- const mode=profile==='auto'?(tier==='small'?'performance':'balanced'):profile==='manual'?'balanced':profile;
+ const tier=memoryTier(memoryHint);
+ const mode=profile==='auto'?automaticBudget(tier):profile==='manual'?'balanced':profile;
  const limits={small:[128,48,16],medium:[256,96,32],large:[512,192,64]}[tier];
  const multiplier=mode==='performance'?.75:mode==='realistic'?1.25:1;
- return {profile,tier,memoryHint:known?memoryHint:null,trackedTarget:Math.floor(limits[0]*multiplier)*MiB,textureBudget:Math.floor(limits[1]*multiplier)*MiB,lodBudget:Math.floor(limits[2]*multiplier)*MiB,animationPreset:mode,lodProfile:mode==='realistic'?'quality':mode,targetFPS:tier==='small'?30:60};
+ return {profile,tier,memoryHint:known?memoryHint:null,trackedTarget:Math.floor(limits[0]*multiplier)*MiB,textureBudget:Math.floor(limits[1]*multiplier)*MiB,lodBudget:Math.floor(limits[2]*multiplier)*MiB,processPreset:mode,lodProfile:mode==='realistic'?'quality':mode,targetFPS:tier==='small'?30:60};
 }
 // Tracked allocations and outstanding LOD reservations share one target.
 // A missing policy is unbounded (resource-only clients and test fixtures).
@@ -93,4 +106,4 @@ export function physicsWorkerPlan({cores,memoryHint,resourceWorkers=0,availableB
 }
 
 export const qualityField=freezeSchema(choice('auto',qualityProfiles));
-export const subsystemQualityField=freezeSchema(choice('global',subsystemQualityProfiles));
+export const processPresetField=freezeSchema(choice('global',processPresets));

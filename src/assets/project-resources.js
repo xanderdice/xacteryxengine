@@ -11,10 +11,10 @@ import { materialUsesTexture } from '../gpu/resources.js';
 import { isAudioAsset } from '../audio/audio.js';
 import { assetIdValid, LEGACY_ASSET_LIMIT, ASSET_LIMIT } from './asset-input.js';
 import {serializeScene} from '../core/scene.js';
-import {boxGeometry,sphereGeometry} from '../renderer/geometry.js';
+import {boxGeometry,sphereGeometry,capsuleGeometry} from '../renderer/geometry.js';
 
 export function createBuiltinAssets(renderer){
-    return new Map([['box',renderer.createMesh(boxGeometry())],['sphere',renderer.createMesh(sphereGeometry())],['matte',renderer.createMaterial({roughness:.65})]]);
+    return new Map([['box',renderer.createMesh(boxGeometry())],['sphere',renderer.createMesh(sphereGeometry())],['capsule',renderer.createMesh(capsuleGeometry())],['matte',renderer.createMaterial({roughness:.65})]]);
 }
 export function encodeAsset(bytes){let result='';for(let i=0;i<bytes.length;i+=32768)result+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(result);}
 export function decodeAsset(text){const data=atob(text);return Uint8Array.from(data,c=>c.charCodeAt(0));}
@@ -166,7 +166,7 @@ export class ProjectResources {
             }catch(error){model.destroy();throw error;}
         }
         const renderer=this.engine.renderer;
-        const profileSize=renderer.device&&lighting?iblSize(lighting.qualityPreset??lightingFields.qualityPreset.value,renderer.resourcePolicy,lighting.cubeSize??lightingFields.cubeSize.value):IBL_SIZES.at(-1);
+        const profileSize=renderer.device&&lighting?iblSize(lighting.processPreset??lightingFields.processPreset.value,renderer.resourcePolicy,lighting.cubeSize??lightingFields.cubeSize.value):IBL_SIZES.at(-1);
         let file=await this.read(id,Infinity,signal,{streamHDR:true,seekableGLB:true,seekableSplat:true});
         if(isEnvironmentVideoAsset(file.path)){
             if(!file.videoURL)throw Error('Expected seekable video URL, not asset bytes');

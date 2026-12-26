@@ -76,9 +76,11 @@ The production editor consumes the shared entry and owns presentation and author
 
 Optional GI, volumetric and spatial pipelines share the sequential validation-scope helper inside PostProcessing; an individual failure remains observable and independent. Adaptive quality applies temporary settings inside its existing try/finally and restores authored values. The lab executes the same ordered checks without a second controller or simulation clock. No shader or scene-format change.
 
-## 0.10.35 — Shared daylight medium
+## Processing policy and appearance (0.10.131)
 
-EnvironmentManager consumes the same directional light selected during renderer camera preparation, with no additional light query or clock. The existing procedural sampler, cubemap prefilter and SH bake remain the only sky/IBL source. Processing and visual presets are separate. Haze maps to an internal exponential fog mode that excludes the sky; the existing volume uniform takes the same density and phase parameter when active. No new render pass, GPU allocation class or public API export. Legacy fog, weather and independent environment sources remain available.
+`gpu/resource-policy.js` owns processing choices and resolution. Authored `processPreset` defaults to `global`. The resolved project budget also supplies the Worker animation rate. `renderer/lod-quality.js` maps the requested geometry policy to a mesh profile shared by the renderer, editor and publication cache. The editor reads field dependencies from engine descriptors.
+
+`visualPreset`, `weatherPreset` and `effectPreset` select content independently of resource budgets. The camera packs separate climate and distance fog uniforms. Weather and atmospheric haze contribute to one near medium, and the renderer applies distance fog last.
 
 ## 0.10.36 — Maintaining the atmosphere
 

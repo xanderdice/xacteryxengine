@@ -27,7 +27,7 @@ export {projectPoint,projectSegment} from './renderer/gizmos.js';
 
 export {vfxSettings,vfxPresetNames,vfxDefaultPreset} from './renderer/particle-settings.js';
 
-export {volumeEffectSettings,volumePresetNames,volumeDefaultPreset,volumeQualityPresets} from './renderer/volume-settings.js';
+export {volumeEffectSettings,volumePresetNames,volumeDefaultPreset,volumeProcessPresets} from './renderer/volume-settings.js';
 
 export {decodeGaussianPLY,gaussianPLYHeader,isGaussianSplatAsset,isStreamedSplatAsset,encodeGaussianStream,openGaussianStream,SPLAT_BYTES} from './assets/gaussian-splat.js';
 export {gaussianSplatSettings,gaussianSplatPresets,splatModelMatrix,splatSourceAxes,defaultSplatAxes} from './renderer/gaussian-splat-settings.js';

@@ -1,3 +1,4 @@
+import {packagedRuntimeOpticalSettings} from './packaged-runtime-settings.js';
 import {__xactoraModule} from '../build/xactora-engine.min.js';
 import {openProjectGame} from '../build/xactora-engine.min.js';
 const {applySceneSettings}=__xactoraModule('src/core/scene-settings.js');
@@ -53,7 +54,7 @@ export async function auditPackagedRuntime(open=openProjectGame){
                 // Keep the original oracle, then exercise the combination seen in
                 // the operator log on the same native packaged scene. Synthetic
                 // assets, not a reproduction of the operator's project.
-                applySceneSettings(engine,{environment:{background:{type:'solid',color:[0,.45078578283822346,1,0]},lighting:{mode:'ibl',source:'procedural'}},rendering:{tonemap:'neutral',bloom:true,streak:{enabled:true},autoExposure:{enabled:true},grading:{enabled:true},lut:{enabled:true}},volumetricLighting:{enabled:true},shadows:{enabled:false}});
+                applySceneSettings(engine,packagedRuntimeOpticalSettings);
                 const opticalBefore=game.presentation().submitted;await game.play();await game.waitForPresentation({after:opticalBefore});
                 await game.pause();await captureStep(game,ctx,canvas);
                 const opticalCenter=pixel(160,90),opticalCorner=pixel(12,12),flags=engine.renderer.stats.postFlags;

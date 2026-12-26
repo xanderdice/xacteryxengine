@@ -27,7 +27,7 @@ export class AnimationSystem {
         this.world=world;
         this.states=new WeakMap();
         this.stats=empty();
-        this.preset='balanced';
+        this.processPreset='global';
         this.nearDistance=15;
         this.farDistance=45;
         this.skeletalLODEnabled=true;
@@ -111,7 +111,7 @@ export class AnimationSystem {
             stats.stateControllers++;
             if(controller.update(dt))stats.stateTransitions++;
         }
-    }if(!this.world.components.get('animator')?.size){stats.stepMs=performance.now()-start;return stats;}const eye=camera?.active?camera.transform.update():null,frame=this.frame={id:this.frameId,cache:new Map(),held:new Set(),stats,assets:new Set(),camera,eye,simulationHz,deferRenderPoses,preset:this.preset};
+    }if(!this.world.components.get('animator')?.size){stats.stepMs=performance.now()-start;return stats;}const eye=camera?.active?camera.transform.update():null,frame=this.frame={id:this.frameId,cache:new Map(),held:new Set(),stats,assets:new Set(),camera,eye,simulationHz,deferRenderPoses,processPreset:this.processPreset};
         for(const c of this.world.query('animator')){const {actant,skeleton,clip}=c;if(!skeleton||clip&&clip.skeleton!==skeleton)throw Error('Animator needs compatible skeleton and clip');const loop=c.loop!==false,speed=c.speed??1;if(!Number.isFinite(speed))throw Error('Invalid animation speed');if(c.updateHz!=null&&(!Number.isFinite(c.updateHz)||c.updateHz<=0))throw Error('Invalid animation updateHz');let s=this.states.get(c);if(!s){s={time:0};this.states.set(c,s);}const tree=c._blendTree,motion=c._graphMotion;const changed=s.graphActive!==!!motion||s.treeActive!==!!tree||s.clip!==clip||s.skeleton!==skeleton||s.loop!==loop||s.seek!==c.seek||s.playRevision!==c.playRevision;
             if(changed){s.graphActive=!!motion;s.treeActive=!!tree;const fade=c.fadeDuration??0;if(!Number.isFinite(fade)||fade<0)throw Error('Invalid animation fadeDuration');
                 // On interruption, transition from the previous destination clip (no nested graphs).
@@ -155,14 +155,15 @@ export class AnimationSystem {
         const id=s.pendingSample;s.pendingSample=null;
         // Preview temporarily replaces frame; a stale sample never holds the
         // previous frame cache alive. Fall back to sampling current state.
-        const frame=this.frame?.id===id?this.frame:{id,cache:new Map(),held:new Set(),assets:new Set(),stats:empty(),camera:null,eye:null,simulationHz:0,deferRenderPoses:false,preset:this.preset};
+        const frame=this.frame?.id===id?this.frame:{id,cache:new Map(),held:new Set(),assets:new Set(),stats:empty(),camera:null,eye:null,simulationHz:0,deferRenderPoses:false,processPreset:this.processPreset};
         const start=performance.now();this.sampleState(s,c,frame,this.frame===frame,resolvePose);
         if(this.frame===frame)frame.stats.deferredMs+=performance.now()-start;
     }
     sampleState(s,c,frame,alreadyDeferred=false,resolvePose=false){
-        const {actant}=c,{skeleton,clip,loop}=s,{camera,eye,stats,simulationHz,deferRenderPoses,preset}=frame;
+        const {actant}=c,{skeleton,clip,loop}=s,{camera,eye,stats,simulationHz,deferRenderPoses,processPreset}=frame;
         const tree=c._blendTree,motion=c._graphMotion;
-        const rates=animationPresets[c.preset??preset]??animationPresets.balanced;
+        const selected = c.processPreset ?? 'global';
+        const rates = animationPresets[selected === 'global' ? processPreset : selected] ?? animationPresets.balanced;
         let rate=c.updateHz,d=0,m=null;
         if(eye&&(rate==null||this.skeletalLODEnabled&&c._skinJointPlan)){
             m=actant.transform.update();

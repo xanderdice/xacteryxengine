@@ -2,29 +2,28 @@ import {offerSelection} from './visibility-selection.js';
 import {INSTANCE,INSTANCE_FLOATS} from './visibility-metrics.js';
 import {choice,integer,number,manual,freezeSchema} from '../core/settings-schema.js';
 import {gridIndex,cellSize} from '../streaming/world-grid.js';
-import {resolveQualityPreset,subsystemQualityProfiles} from '../gpu/resource-policy.js';
+import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
 import {writeWorldBounds} from '../core/math.js';
 import {renderMobility} from './mobility.js';
 
-const custom=d=>manual(d,'processing');
 export const occlusionFields=freezeSchema({
-    enabled:{value:true},processing:choice('global',subsystemQualityProfiles),
+    enabled:{value:true},processPreset:processPresetField,
     mode:choice('hybrid',['realtime','baked','hybrid']),
     automaticOccluders:{value:true},cache:{value:true},adaptive:{value:true},
     adaptiveBudget:{value:true},
     runtimeCache:{value:true},persistentCache:{value:true},cacheBudgetKiB:integer(512,16,8192),
-    maxOccluders:custom(integer(64,1,1024)),minCoverage:custom(number(.04,0,1)),
-    maxDistance:custom(number(500,1,1e6)),depthBias:custom(number(.0002,0,.01)),
-    depthReduction:custom(choice(2,[2,4,8])),bake:{value:''}
+    maxOccluders:manual(integer(64,1,1024)),minCoverage:manual(number(.04,0,1)),
+    maxDistance:manual(number(500,1,1e6)),depthBias:manual(number(.0002,0,.01)),
+    depthReduction:manual(choice(2,[2,4,8])),bake:{value:''}
 });
 const presets={
     performance:[16,.08,200,4],balanced:[64,.04,500,2],realistic:[128,.02,1000,2]
 };
 export function occlusionPlan(settings,policy,qualityLevel=0){
-    const processing=resolveQualityPreset(settings.processing,policy);
-    const base=processing==='manual'?settings:(()=>{
-        const [maxOccluders,minCoverage,maxDistance,depthReduction]=presets[processing];
-        return {...settings,processing,maxOccluders,minCoverage,maxDistance,depthReduction,depthBias:.0002};
+    const processPreset=resolveProcessPreset(settings.processPreset,policy);
+    const base=processPreset==='manual'?settings:(()=>{
+        const [maxOccluders,minCoverage,maxDistance,depthReduction]=presets[processPreset];
+        return {...settings,processPreset,maxOccluders,minCoverage,maxDistance,depthReduction,depthBias:.0002};
     })();
     if(!settings.adaptiveBudget||!settings.adaptive||qualityLevel<3)return base;
     // Quality level is already hysteretic. Bound occluder selection and Hi-Z
@@ -322,8 +321,8 @@ export class VisibilityCells {
     update(plan){
         const r=this.r,p=r.proj,origin=r.world.origin,size=this.size;
         const near=p[14]/p[10]*Math.hypot(1,1/p[0],1/p[5])*1.05;
-        if(this.near!==near||this.origin!==origin||this.profile!==plan.processing){
-            this.invalidate();this.near=near;this.origin=origin;this.profile=plan.processing;
+        if(this.near!==near||this.origin!==origin||this.profile!==plan.processPreset){
+            this.invalidate();this.near=near;this.origin=origin;this.profile=plan.processPreset;
         }
         const x=gridIndex(r.cameraF[16]+origin[0],size),y=gridIndex(r.cameraF[17]+origin[1],size),z=gridIndex(r.cameraF[18]+origin[2],size);
         const region=[x,y,z].map(n=>gridIndex(n*size,this.chunkSize)).join();

@@ -1,0 +1,2333 @@
+=== src/renderer/environment.js ===
+import {VideoIBL,openEnvironmentVideo,videoOptions,videoRadianceWGSL} from './environment-video.js';
+import {number,integer,choice,color,manual,freezeSchema,fieldValid} from '../core/settings-schema.js';
+import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
+import {WindField} from './wind.js';
+import {captureBakeLighting,matchesBakeLighting} from './mobility.js';
+import { CAMERA_TYPE, fogWGSL } from './fog.js';
+import { buf } from '../gpu/bindings.js';
+import {checkedGPU} from '../gpu/resources.js';
+import {bc6hBytes,supportsBC6H,createBC6HEncoder} from '../gpu/bc6h.js';
+import {CooperativeWork} from '../core/cooperative-work.js';
+import {ASSET_LIMIT,readAssetBytes} from '../assets/asset-input.js';
+import {toLinear} from '../gpu/textures.js';
+import {openRaster,rasterDimensions} from '../assets/raster.js';
+import {ENVIRONMENT_FACES,validateEnvironmentFaces} from '../assets/environment-document.js';
+const PI=Math.PI, TAU=2*PI;
+const unit=(x,y,z)=>{const l=Math.hypot(x,y,z)||1;return [x/l,y/l,z/l];};
+export function cubeDirection(face,u,v){
+    switch(face){
+        case 0:return unit(1,-v,-u);
+        case 1:return unit(-1,-v,u);
+        case 2:return unit(u,1,v);
+        case 3:return unit(u,-1,-v);
+        case 4:return unit(u,-v,1);
+        case 5:return unit(-u,-v,-1);
+        default:throw Error('Invalid cubemap face');
+    }
+}
+export function half(value){ // nonnegative finite radiance, saturated at binary16 maximum
+    const x=Math.max(0,Math.min(65504,Number.isFinite(value)?value:0));if(x<2**-14)return Math.round(x/2**-24);
+    const e=Math.floor(Math.log2(x));return Math.min(0x7bff,((e+15)<<10)+Math.round((x/2**e-1)*1024));
+}
+export function proceduralSky([x,y,z]){
+    const t=Math.max(0,y),h=Math.exp(-Math.abs(y)*7),g=Math.max(0,-y);
+    return [.12+.30*h+.13*t+.10*g,.16+.32*h+.36*t+.06*g,.22+.32*h+.76*t];
+}
+// Static daylight: single scattering in an exponential, plane-parallel
+// atmosphere. Optical depths and radiance are approximate RGB values, not
+// spectral simulation. Clamp the grazing path to approximate curvature.
+// Evaluate only during the existing SH/cubemap bake, never per rendered pixel.
+export function daylightSky({sunElevation,sunAzimuth,turbidity,groundAlbedo,rayleigh:rayleighScale=1,mie=1,anisotropy:g=.76,sunRadiance=[1,1,1]}){
+    const elevation=sunElevation*PI/180,azimuth=sunAzimuth*PI/180;
+    const muSun=Math.max(.035,Math.sin(elevation));
+    const sun=[Math.cos(elevation)*Math.sin(azimuth),Math.sin(elevation),Math.cos(elevation)*Math.cos(azimuth)];
+    const rayleigh=[.058,.135,.331].map(v=>v*rayleighScale),aerosol=.035*turbidity*mie;
+    const daylight=Math.max(0,Math.min(1,Math.sin(elevation)/Math.sin(5*PI/180)));
+    const extinction=rayleigh.map(v=>v+aerosol);
+    const solarPath=extinction.map(v=>Math.exp(-v/muSun));
+    const ground=solarPath.map(v=>groundAlbedo*v*muSun*.35);
+    return ([x,y,z])=>{
+        const mu=Math.max(.035,y),cos=Math.max(-1,Math.min(1,x*sun[0]+y*sun[1]+z*sun[2]));
+        const rayleighPhase=3*(1+cos*cos)/(16*PI);
+        const miePhase=(1-g*g)/(4*PI*(1+g*g-2*g*cos)**1.5);
+        // A bounded Lambertian ground approximation with a soft horizon.
+        const blend=Math.min(1,Math.max(0,-y*12));
+        const radiance=[0,0,0];
+        for(let i=0;i<3;i++){
+            const a=extinction[i]/mu,b=extinction[i]/muSun,delta=b-a;
+            const integrated=Math.abs(delta)<1e-5?Math.exp(-a):(Math.exp(-a)-solarPath[i])/delta;
+            const sky=12*(rayleigh[i]*rayleighPhase+aerosol*miePhase)*integrated/mu;
+            radiance[i]=(sky*(1-blend)+ground[i]*blend)*sunRadiance[i]*daylight;
+        }
+        return radiance;
+    };
+}
+// The brightest isolated HDR feature is only a candidate, not necessarily the sun.
+export function dominantHDRSource(width,height,pixels){
+ let sum=0,peak=0,best=0;
+ for(let i=0;i<width*height;i++){const j=i*3,l=.2126*pixels[j]+.7152*pixels[j+1]+.0722*pixels[j+2];if(!Number.isFinite(l))continue;sum+=l;if(l>peak){peak=l;best=i;}}
+ return dominantHDRFeature(width,height,sum,peak,best,()=>Array.from(pixels.subarray(best*3,best*3+3)));
+}
+function dominantHDRFeature(width,height,sum,peak,best,readColor){
+ if(peak<Math.max(2,8*sum/(width*height)))return null;
+ const phi=((best%width+.5)/width-.5)*Math.PI*2,theta=(Math.floor(best/width)+.5)/height*Math.PI;
+ const color=readColor(),max=Math.max(...color,1e-6);
+ return {direction:[Math.cos(phi)*Math.sin(theta),Math.cos(theta),Math.sin(phi)*Math.sin(theta)],color:color.map(v=>v/max),strength:Math.min(4,Math.log2(1+peak)*.2)};
+}
+export function equirectSampler(width,height,pixels){
+    if(!Number.isInteger(width)||!Number.isInteger(height)||width<2||height<2||!(pixels instanceof Float32Array)||pixels.length!==width*height*3)throw Error('Expected linear RGB Float32 HDR equirectangular data');
+    return ([x,y,z])=>{const u=(Math.atan2(z,x)/TAU+.5)*width-.5,v=Math.acos(Math.max(-1,Math.min(1,y)))/PI*height-.5;const ix=Math.floor(u),iy=Math.floor(v),fx=u-ix,fy=v-iy;
+        const at=(a,b,c)=>pixels[(Math.min(height-1,Math.max(0,b))*width+(a%width+width)%width)*3+c];
+        return [0,1,2].map(c=>(at(ix,iy,c)*(1-fx)+at(ix+1,iy,c)*fx)*(1-fy)+(at(ix,iy+1,c)*(1-fx)+at(ix+1,iy+1,c)*fx)*fy);};
+}
+// Radiance RGBE standard -Y +X scanline format (modern RLE or raw RGBE).
+function hdrHeader(b){
+    let pos=0;
+    const line=()=>{const start=pos;while(pos<b.length&&b[pos]!==10)pos++;if(pos===b.length)throw Error('Truncated HDR header');return new TextDecoder().decode(b.subarray(start,pos++)).trim();};
+    if(!/^#\?(RADIANCE|RGBE)$/.test(line()))throw Error('Invalid Radiance HDR');let header,format=false;while((header=line())!==''){if(header==='FORMAT=32-bit_rle_rgbe')format=true;}
+    const m=/^-Y (\d+) \+X (\d+)$/.exec(line());if(!m||!format)throw Error('Unsupported HDR format/orientation');
+    const height=Number(m[1]),width=Number(m[2]);if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<2||height<2)throw Error('Invalid HDR dimensions');
+    return {width,height,pos};
+}
+function hdrRow(b,pos,width,row){
+    const read=()=>{if(pos>=b.length)throw Error('Truncated HDR pixels');return b[pos++];};
+    if(width>=8&&width<=32767&&b[pos]===2&&b[pos+1]===2&&!(b[pos+2]&128)){
+        pos+=2;if((read()*256+read())!==width)throw Error('Invalid HDR scanline width');
+        for(let c=0;c<4;c++)for(let x=0;x<width;){
+            const code=read(),run=code>128,n=run?code-128:code;
+            if(!n||x+n>width)throw Error('Invalid HDR run');
+            const val=run?read():0;
+            for(let j=0;j<n;j++)row[(x++)*4+c]=run?val:read();
+        }
+    }else{for(let i=0;i<row.length;i++)row[i]=read();}
+    return pos;
+}
+export function decodeHDR(array,maxDecodedBytes=Infinity){
+    const b=array instanceof Uint8Array?array:new Uint8Array(array),header=hdrHeader(b),{width,height}=header;let pos=header.pos;
+    if(width*height>16777216||width*height*12+width*4>maxDecodedBytes)throw Error('HDR dimensions exceed decoder budget');
+    const pixels=new Float32Array(width*height*3),row=new Uint8Array(width*4);
+    for(let y=0;y<height;y++){
+        pos=hdrRow(b,pos,width,row);
+        for(let x=0;x<width;x++){const i=x*4,j=(y*width+x)*3,k=row[i+3]?2**(row[i+3]-136):0;for(let c=0;c<3;c++)pixels[j+c]=row[i+c]*k;}
+    }return {width,height,pixels};
+}
+function basis([x,y,z]){return [.2820947918,.4886025119*y,.4886025119*z,.4886025119*x,1.092548431*x*y,1.092548431*y*z,.3153915653*(3*z*z-1),1.092548431*x*z,.5462742153*(x*x-y*y)];}
+// Cosine-convolved SH, normalized by pi for Lambertian outgoing radiance.
+export function diffuseSH(sample,count=2048){
+    const out=new Float32Array(36);
+    for(let i=0;i<count;i++){
+        const y=1-2*(i+.5)/count,phi=i*2.399963229728653,r=Math.sqrt(1-y*y),d=[r*Math.cos(phi),y,r*Math.sin(phi)],c=sample(d),b=basis(d);
+        for(let j=0;j<9;j++){
+            const k=b[j]*(4*PI/count)*(j===0?1:j<4?2/3:1/4);
+            for(let a=0;a<3;a++)out[j*4+a]+=c[a]*k;
+        }
+    }
+    return out;
+}
+function radical(i){let v=0,f=.5;while(i){v+=(i&1)*f;f*=.5;i>>>=1;}return v;}
+// GGX sample directions are invariant for each roughness level. Compute them once.
+function prefilterKernel(rough,count){
+    if(!rough)return null;
+    const kernel=[],a=rough**4;
+    for(let i=0;i<count;i++){
+        const p=TAU*(i+.5)/count,q=radical(i),z=Math.sqrt((1-q)/(1+(a-1)*q)),r=Math.sqrt(Math.max(0,1-z*z)),w=2*z*z-1;
+        if(w>0)kernel.push([2*z*r*Math.cos(p),2*z*r*Math.sin(p),w]);
+    }
+    return kernel;
+}
+function prefilter(sample,n,kernel){if(!kernel)return sample(n);const t=Math.abs(n[1])<.99?unit(n[2],0,-n[0]):unit(0,-n[2],n[1]);const b=[n[1]*t[2]-n[2]*t[1],n[2]*t[0]-n[0]*t[2],n[0]*t[1]-n[1]*t[0]],sum=[0,0,0],dir=[0,0,0];let weight=0;
+ for(const [x,y,z] of kernel){for(let j=0;j<3;j++)dir[j]=n[j]*z+t[j]*x+b[j]*y;const c=sample(dir);for(let j=0;j<3;j++)sum[j]+=c[j]*z;weight+=z;}
+ return weight?sum.map(v=>v/weight):sample(n);
+}
+export const IBL_SIZES=Object.freeze([32,64,128]);
+const cubeSizes=[1,2,4,8,16,...IBL_SIZES];
+export function iblSize(processPreset,policy,manual=IBL_SIZES[1]){
+    const resolved=resolveProcessPreset(processPreset,policy);
+    if(resolved==='manual'){
+        if(!IBL_SIZES.includes(manual))throw Error('Invalid IBL size');
+        return manual;
+    }
+    return IBL_SIZES[['performance','balanced','realistic'].indexOf(resolved)];
+}
+// A remapped profile reads the same quantized texels of the maximum cube.
+// Evaluate only those source texels when the other profiles are not requested.
+const fromHalf=v=>{const e=(v>>10)&31;return e?2**(e-15)*(1+(v&1023)/1024):(v&1023)*2**-24;};
+function remapMip(sourceSize,size,mip){
+ const levels=Math.log2(size),r=levels?mip/levels*Math.log2(sourceSize):0,lo=Math.floor(r),hi=Math.ceil(r);
+ return {lo,hi,t:r-lo,a:sourceSize>>lo,b:sourceSize>>hi};
+}
+const remapTexel=(x,sourceSize,size)=>Math.floor((x+.5)*sourceSize/size);
+const blendHalf=(a,b,t)=>half(fromHalf(a)*(1-t)+fromHalf(b)*t);
+function* cubeRows(sample,size,samples,check=()=>{},profileSize=size){
+ if(!cubeSizes.includes(size)||!cubeSizes.includes(profileSize)||profileSize>size)throw Error('Invalid environment cube size');
+ const maxMip=Math.log2(size),lastMip=Math.log2(profileSize),result=[];
+ const kernel=mip=>prefilterKernel(maxMip?mip/maxMip:0,samples);
+ const texel=(face,x,y,s,k)=>prefilter(sample,cubeDirection(face,2*(x+.5)/s-1,2*(y+.5)/s-1),k);
+ for(let mip=0;mip<=lastMip;mip++){const s=profileSize>>mip,{lo,hi,t,a,b}=profileSize===size?{lo:mip,hi:mip,t:0,a:s,b:s}:remapMip(size,profileSize,mip),ka=kernel(lo),kb=lo===hi?ka:kernel(hi),faces=[];
+  for(let face=0;face<6;face++){const pixels=new Uint16Array(s*s*4);
+   for(let y=0;y<s;y++){check();for(let x=0;x<s;x++){
+    const c=texel(face,remapTexel(x,a,s),remapTexel(y,a,s),a,ka),i=(y*s+x)*4;
+    if(lo===hi){for(let j=0;j<3;j++)pixels[i+j]=half(c[j]);}
+    else{const d=texel(face,remapTexel(x,b,s),remapTexel(y,b,s),b,kb);for(let j=0;j<3;j++)pixels[i+j]=blendHalf(half(c[j]),half(d[j]),t);}
+    pixels[i+3]=0x3c00;
+   }yield;}
+   faces.push(pixels);
+  }result.push({size:s,faces});
+ }return result;
+}
+function finishCubeRows(rows){let step;do{step=rows.next();}while(!step.done);return step.value;}
+export function bakeCube(sample,size=32,samples=64){return finishCubeRows(cubeRows(sample,size,samples));}
+// Roughness is normalized across the whole chain, not merely a shifted mip index.
+export function selectIBLCube(cube,size){
+ if(cube[0].size===size)return cube;
+ if(!cubeSizes.includes(size)||size>cube[0].size)throw Error('Invalid IBL derivative size');
+ const levels=Math.log2(size)+1;
+ return Array.from({length:levels},(_,mip)=>{const s=size>>mip,{lo,hi,t}=remapMip(cube[0].size,size,mip);
+  const a=cube[lo],b=cube[hi],faces=Array.from({length:6},(_,face)=>{
+      const out=new Uint16Array(s*s*4);
+      for(let y=0;y<s;y++)for(let x=0;x<s;x++){
+          const i=(y*s+x)*4,ai=(remapTexel(y,a.size,s)*a.size+remapTexel(x,a.size,s))*4,bi=(remapTexel(y,b.size,s)*b.size+remapTexel(x,b.size,s))*4;
+          for(let c=0;c<3;c++)out[i+c]=blendHalf(a.faces[face][ai+c],b.faces[face][bi+c],t);
+          out[i+3]=0x3c00;
+      }
+      return out;
+  });
+  return {size:s,faces};});
+}
+// Store compressed profile derivatives, not the recoverable FP16 source cube.
+// Each profile uses the same roughness remapping as the uncompressed path.
+async function compressIBLProfiles(cube,work,check,profileSize){
+    const encoder=createBC6HEncoder(),profiles={},sizes=profileSize===undefined?cubeSizes.filter(s=>s<=cube[0].size):[profileSize];
+    // All BC profiles end at the same source texel and roughness 1.
+    // Share that immutable mip rather than encoding/retaining it repeatedly.
+    const sharedTailBytes=6*bc6hBytes(1,1),duplicates=Math.max(0,sizes.filter(s=>s>=4).length-1);
+    const bytes=sizes.reduce((total,size)=>{for(let s=size;s>=1;s>>=1)total+=6*(size<4?s*s*8:bc6hBytes(s,s));return total;},0)-duplicates*sharedTailBytes;
+    let tail=null;
+    // The largest temporary resampled derivative is the next smaller profile.
+    const temporary=profileSize!==undefined?(profileSize<cube[0].size?profileSize**2*64:0):sizes.length>1?sizes.at(-2)**2*64:0;
+    work?.reserveDecoded(bytes+temporary+encoder.scratchBytes);
+    for(const size of sizes){
+        const levels=selectIBLCube(cube,size),compressed=[];
+        if(size<4){profiles[size]=levels;continue;}
+        for(const l of levels){
+            if(l.size===1&&tail){compressed.push(tail);continue;}
+            const faces=[];
+            for(const source of l.faces){
+                const data=new Uint8Array(bc6hBytes(l.size,l.size)),stride=Math.ceil(l.size/4)*16;
+                for(let y=0;y<Math.ceil(l.size/4);y++){
+                    check();const encode=()=>encoder.encode(source,l.size,l.size,data.subarray(y*stride,(y+1)*stride),false,y,1);
+                    if(work){work.run('IBL BC6H block row',encode);const pending=work.checkpoint();if(pending)await pending;}else encode();
+                }
+                faces.push(data);
+            }
+            const level={size:l.size,faces};compressed.push(level);if(l.size===1)tail=level;
+        }
+        profiles[size]=compressed;
+    }
+    return {profiles,bytes};
+}
+// Up to four authored regional volumes. No per-object buffers or new passes.
+export const MAX_LOCAL_PROBES=4;
+const PROBE_WORDS=48,ENV_WORDS=44+MAX_LOCAL_PROBES*PROBE_WORDS;
+export function prepareLocalProbes(probes){
+ if(!Array.isArray(probes)||probes.length>MAX_LOCAL_PROBES)throw Error('At most four local environment probes');
+ const vec=(v)=>v?.length===3&&Array.from(v).every(x=>Number.isFinite(x)&&Number.isFinite(Math.fround(x)));
+ return probes.map(p=>{
+  if(!p||!vec(p.center)||!vec(p.halfExtent)||!Array.from(p.halfExtent).every(x=>Math.fround(x)>0)||!Number.isFinite(p.blendDistance)||Math.fround(p.blendDistance)<=0||p.blendDistance>Math.min(...p.halfExtent)||(!p.sh&&!p.reflection))throw Error('Invalid local probe volume');
+  if(p.sh&&(!(p.sh instanceof Float32Array)||p.sh.length!==36||!p.sh.every(Number.isFinite)))throw Error('Invalid probe SH');
+  const reflection=p.reflection;
+  if(reflection){
+      const size=reflection[0]?.size;
+      if(!cubeSizes.includes(size)||reflection.length!==Math.log2(size)+1||!reflection.every((l,i)=>l.size===size>>i&&l.faces?.length===6&&l.faces.every(f=>f instanceof Uint16Array&&f.length===l.size*l.size*4&&f.every(v=>v<=0x7bff))))throw Error('Invalid prepared reflection cube');
+  }
+  return {center:Array.from(p.center),halfExtent:Array.from(p.halfExtent),blendDistance:p.blendDistance,sh:p.sh?.slice()??null,reflection:reflection?.map(l=>({size:l.size,faces:l.faces.map(f=>f.slice())}))??null};
+ });
+}
+const environmentType=/* wgsl */`struct LocalProbe { center:vec4f, halfExtent:vec4f, sh:array<vec4f,9>, params:vec4f }
+struct Environment { sh:array<vec4f,9>, params:vec4f, probeCount:vec4f, probes:array<LocalProbe,${MAX_LOCAL_PROBES}> }`;
+export const environmentLightingWGSL=(includeDiffuse=true)=>environmentType+/* wgsl */`
+@group(3) @binding(2) var<uniform> environment:Environment;
+@group(3) @binding(3) var environmentMap:texture_cube_array<f32>;
+@group(3) @binding(4) var environmentSampler:sampler;
+fn evalSH(n:vec3f,sh:array<vec4f,9>)->vec3f{
+ let x=n.x;let y=n.y;let z=n.z;let b=array<f32,9>(.2820947918,.4886025119*y,.4886025119*z,.4886025119*x,1.092548431*x*y,1.092548431*y*z,.3153915653*(3.0*z*z-1.0),1.092548431*x*z,.5462742153*(x*x-y*y));
+ var c=vec3f(0.0);for(var i=0u;i<9u;i++){c+=sh[i].rgb*b[i];}return max(c,vec3f(0.0));
+}
+fn probeWeight(p:vec3f,i:u32)->f32{
+ let c=environment.probes[i].center;let d=environment.probes[i].halfExtent.xyz-abs(p-c.xyz);return clamp(min(d.x,min(d.y,d.z))/c.w,0.0,1.0);
+}
+fn diffuseEnvironment(n:vec3f,p:vec3f)->vec3f{
+ if(environment.probeCount.x==0.0){return evalSH(n,environment.sh);}
+ var sum=vec3f(0.0);var w=0.0;
+ for(var i=0u;i<u32(environment.probeCount.x);i++){if(environment.probes[i].params.x>0.5){let a=probeWeight(p,i);if(a>0.0){sum+=evalSH(n,environment.probes[i].sh)*a;w+=a;}}}
+ if(w>=1.0){return sum/w;}let skyDiffuse=evalSH(n,environment.sh);return skyDiffuse*(1.0-w)+sum;
+}
+fn reflectionEnvironment(p:vec3f,dir:vec3f,lod:f32)->vec3f{
+ if(environment.probeCount.x==0.0){return textureSampleLevel(environmentMap,environmentSampler,dir,0,lod).rgb;}
+ var sum=vec3f(0.0);var w=0.0;
+ for(var i=0u;i<u32(environment.probeCount.x);i++){let layer=i32(environment.probes[i].params.y);if(layer>0){let a=probeWeight(p,i);if(a>0.0){
+  // Box projection from the authored capture center. Avoid division by zero.
+  let extent=environment.probes[i].halfExtent.xyz;let relative=p-environment.probes[i].center.xyz;let safe=select(select(vec3f(-1e-6),vec3f(1e-6),dir>=vec3f(0.0)),dir,abs(dir)>vec3f(1e-6));
+  let t=(select(-extent,extent,dir>=vec3f(0.0))-relative)/safe;
+  let hit=relative+dir*min(t.x,min(t.y,t.z));
+  sum+=textureSampleLevel(environmentMap,environmentSampler,hit,layer,lod).rgb*a;w+=a;
+ }}}
+ if(w>=1.0){return sum/w;}let skySpec=textureSampleLevel(environmentMap,environmentSampler,dir,0,lod).rgb;return skySpec*(1.0-w)+sum;
+}
+struct PBRReflectance { f0:vec3f, f90:f32, dielectricF0:vec3f, dielectricF90:f32, mode:f32 }
+fn maxChannel(c:vec3f)->f32{return max(c.r,max(c.g,c.b));}
+fn diffuseFresnel(r:PBRReflectance,w:f32,grazing:f32)->vec3f{
+ if(r.mode==1.0){let d=mix(r.dielectricF0,max(vec3f(r.dielectricF90*grazing),r.dielectricF0),w);return vec3f(1.0-maxChannel(d));}
+ return vec3f(1.0)-mix(r.f0,max(vec3f(r.f90*grazing),r.f0),w);
+}
+fn environmentLight(n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,ao:f32,p:vec3f,matte:bool,r:PBRReflectance${includeDiffuse?"":",diffuseWeight:f32"})->vec3f{
+ let nv=clamp(dot(n,v),0.0,1.0);let f0=r.f0;let diffuseEnergy=diffuseFresnel(r,pow(1.0-nv,5.0),1.0-rough);
+ ${includeDiffuse?"let incoming=diffuseEnvironment(n,p)*base;let diffuse=select(incoming*diffuseEnergy*(1.0-metal),incoming,matte);":`var diffuse=vec3f(0.0);
+ if(diffuseWeight>0.0){let incoming=diffuseEnvironment(n,p)*base;diffuse=select(incoming*diffuseEnergy*(1.0-metal),incoming,matte)*diffuseWeight;}`}
+ if(matte){return diffuse*ao*environment.params.x;}
+ let coeff=vec4f(-1.0,-.0275,-.572,.022)*rough+vec4f(1.0,.0425,1.04,-.04);
+ let a004=min(coeff.x*coeff.x,exp2(-9.28*nv))*coeff.x+coeff.y;let ab=vec2f(-1.04,1.04)*a004+coeff.zw;
+ let spec=reflectionEnvironment(p,reflect(-v,n),rough*environment.params.y)*max(f0*ab.x+r.f90*ab.y,vec3f(0.0));
+ return (diffuse+spec)*ao*environment.params.x;
+}`;
+export const environmentWGSL=environmentLightingWGSL();
+// A single weather state drives existing environment consumers. No cubemap rebake,
+// light/actant mutation, additional GPU buffers in the weather controller.
+const WEATHER_CLEAR=Object.freeze({sunScale:1,ambientScale:1,environmentScale:1,windScale:1,fogDensity:0,wetness:0,rain:0,puddles:0,snow:0,snowCover:0,clouds:0,fogColor:Object.freeze([.38,.46,.53])});
+const WEATHER_PRESETS=Object.freeze({clear:WEATHER_CLEAR,clouds:Object.freeze({...WEATHER_CLEAR,clouds:.65}),wet:Object.freeze({...WEATHER_CLEAR,wetness:1}),puddles:Object.freeze({...WEATHER_CLEAR,wetness:1,puddles:1}),overcast:Object.freeze({...WEATHER_CLEAR,sunScale:.35,ambientScale:.8,environmentScale:.65,windScale:1.7,fogDensity:.003,fogColor:Object.freeze([.42,.46,.5])}),rain:Object.freeze({...WEATHER_CLEAR,rain:1,wetness:1,puddles:1,sunScale:.45,ambientScale:.85,environmentScale:.7,windScale:1.4,fogDensity:.002}),snow:Object.freeze({...WEATHER_CLEAR,snow:1,snowCover:1,sunScale:.65,ambientScale:.9,environmentScale:.85,windScale:.8,fogDensity:.002}),mist:Object.freeze({...WEATHER_CLEAR,sunScale:.65,ambientScale:.85,environmentScale:.8,windScale:.45,fogDensity:.018,fogColor:Object.freeze([.58,.62,.65])})});
+const WEATHER_LIMITS={sunScale:4,ambientScale:4,environmentScale:4,windScale:4,fogDensity:10,wetness:1,rain:1,puddles:1,snow:1,snowCover:1,clouds:1};
+function weatherState(base,options){
+ if(typeof options==='string'){if(!Object.hasOwn(WEATHER_PRESETS,options))throw Error('Unknown weather preset');return WEATHER_PRESETS[options];}
+ if(!options||typeof options!=='object'||Array.isArray(options))throw Error('Invalid weather settings');
+ for(const k of Object.keys(options))if(k!=='fogColor'&&!Object.hasOwn(WEATHER_LIMITS,k))throw Error('Unknown weather setting '+k);
+ const out={...base,...options};for(const [k,max] of Object.entries(WEATHER_LIMITS))if(!Number.isFinite(out[k])||out[k]<0||out[k]>max)throw Error('Invalid weather '+k);
+ const c=out.fogColor;if(!c||c.length!==3||!Array.from(c).every(v=>Number.isFinite(v)&&v>=0&&v<=64))throw Error('Invalid weather fogColor');
+ out.fogColor=Object.freeze(Array.from(c));return Object.freeze(out);
+}
+const WEATHER_QUALITY=Object.freeze({performance:Object.freeze({rainCount:800,snowCount:400,cloudOctaves:1}),balanced:Object.freeze({rainCount:2400,snowCount:1200,cloudOctaves:2}),realistic:Object.freeze({rainCount:3600,snowCount:1800,cloudOctaves:3})});
+export const weatherQualityDefaults=WEATHER_QUALITY.balanced;
+export class WeatherController {
+ configureQuality(processPreset,policy,manual=weatherQualityDefaults){
+  const effective=resolveProcessPreset(processPreset,policy),values=effective==='manual'?manual:WEATHER_QUALITY[effective];
+  if(!Number.isInteger(values.rainCount)||values.rainCount<0||values.rainCount>8192||!Number.isInteger(values.snowCount)||values.snowCount<0||values.snowCount>8192||!Number.isInteger(values.cloudOctaves)||values.cloudOctaves<1||values.cloudOctaves>3)throw Error('Invalid weather processing settings');
+  this.processPreset=processPreset;this.manualQuality=manual;this.processing=values;
+ }
+ refreshQuality(policy){this.configureQuality(this.processPreset,policy,this.manualQuality);}
+
+ constructor(clock=null){this.processPreset=processPresetField.value;this.clock=clock;this.enabled=false;this.current=WEATHER_CLEAR;this.from=this.target=WEATHER_CLEAR;this.time=0;this.start=0;this.duration=0;this.progress=1;this.frame=null;}
+ transitionTo(options,{duration=5,time=this.clock?.()??this.time}={}){
+  if(!Number.isFinite(duration)||duration<0||duration>86400||!Number.isFinite(time)||time<0)throw Error('Invalid weather transition time');
+  // Validate before changing any state, including in-flight transitions.
+  const target=weatherState(this.target,options);this.prepare(time);this.from=this.current;this.target=target;this.start=time;this.duration=duration;this.enabled=true;this.prepare(time);return this.current;
+ }
+ prepare(time){
+  if(!this.enabled){this.frame=null;return null;}
+  if(!Number.isFinite(time))throw Error('Invalid weather time');this.time=time;
+  const t=this.duration===0?1:Math.max(0,Math.min(1,(time-this.start)/this.duration));
+  if(t!==this.progress||this.frame===null||t===0||t===1&&this.current!==this.target){
+   if(t===1)this.current=this.target;else if(t===0)this.current=this.from;else{
+       const k=t*t*(3-2*t),o={};
+       for(const p of Object.keys(WEATHER_LIMITS))o[p]=this.from[p]+(this.target[p]-this.from[p])*k;
+       o.fogColor=Object.freeze(this.from.fogColor.map((v,i)=>v+(this.target.fogColor[i]-v)*k));
+       this.current=Object.freeze(o);
+   }
+  }
+  this.progress=t;this.frame=this.current;return this.frame;
+ }
+ disable(){this.enabled=false;this.frame=null;this.current=this.from=this.target=WEATHER_CLEAR;this.duration=0;this.progress=1;}
+ report(){return {enabled:this.enabled,progress:this.progress,current:this.current,target:this.target};}
+}
+// Decode once; only the existing bounded cubemap and SH survive import.
+export function prepareEnvironmentHDR(bytes,size=32,maxDecodedBytes=Infinity){
+    const {width,height,pixels}=decodeHDR(bytes,maxDecodedBytes),sample=equirectSampler(width,height,pixels);
+    return {kind:'environmentHDR',size,cube:bakeCube(sample,size),sh:diffuseSH(sample),dominant:dominantHDRSource(width,height,pixels)};
+}
+// Streaming authoring/runtime path: the original HDR stays on disk. Only a
+// bounded angular integration grid for the existing IBL derivative is decoded.
+// The grid is only the lighting derivative; an admitted GPU sky preserves RGBE.
+export async function prepareEnvironmentHDRStream(stream,size=32,{maxSourceBytes,work,signal,renderer,includeSky=true,includeIBL=true,profileSize}={}){
+    if(!Number.isSafeInteger(maxSourceBytes)||maxSourceBytes<1)throw Error('Invalid HDR source limit');
+    if(profileSize!==undefined&&(!cubeSizes.includes(profileSize)||profileSize>size))throw Error('Invalid IBL profile size');
+    const reader=stream.getReader();let scratch,chunk=null,offset=0,start=0,end=0,total=0,done=false,sky=null,complete=false;
+    const scratchSize=32768*8+4,headerLimit=65536;
+    const check=()=>{signal?.throwIfAborted();work?.check();};
+    async function fill(n){
+        if(end-start>=n||done&&chunk===null)return;
+        scratch.copyWithin(0,start,end);end-=start;start=0;
+        while(end<n){
+            check();
+            if(chunk===null){
+                const part=await reader.read();
+                check();
+                if(part.done){done=true;break;}
+                chunk=part.value;
+                offset=0;
+                total+=chunk.byteLength;
+                if(total>maxSourceBytes)throw Error('HDR source exceeds file limit');
+                work?.adjustInputBytes(chunk.byteLength);
+            }
+            const count=Math.min(chunk.byteLength-offset,scratch.length-end);scratch.set(chunk.subarray(offset,offset+count),end);end+=count;offset+=count;
+            if(offset===chunk.byteLength){work?.adjustInputBytes(-chunk.byteLength);chunk=null;}
+        }
+    }
+    try{
+        work?.adjustInputBytes(scratchSize);scratch=new Uint8Array(scratchSize);await fill(headerLimit);
+        const {width,height,pos}=hdrHeader(scratch.subarray(0,Math.min(end,headerLimit)));start=pos;
+        if(width>32768||height>32768||width*height>134217728)throw Error('HDR dimensions exceed streaming decoder limit');
+        // Preserve RGBE source texels exactly; four bytes per pixel, no decoded image in heap.
+        // GPU budget is shared with all tracked renderer resources, not an extra pool.
+        const gpu=renderer?.device,resources=renderer?.resources,policy=renderer?.resourcePolicy;
+        let background=null,band=null,bandRows=0,encoder=null,compressed=null;
+        if(gpu&&resources){
+            const bc=supportsBC6H(gpu,width,height),bytes=bc?bc6hBytes(width,height):width*height*4,limit=gpu.limits.maxTextureDimension2D;
+            const reason=!includeSky?'not-required':width>limit||height>limit?'device-limit':resources.bytes+bytes+(policy?.pendingLODBytes??0)>(policy?.plan.trackedTarget??Infinity)?'tracked-budget':null;
+            background={width,height,bytes:reason?0:bytes,status:reason??'native'};
+            if(!reason){
+                bandRows=Math.min(height,bc?Math.max(4,Math.floor(262144/(width*16))*4):Math.max(1,Math.floor(262144/(width*4))));
+                if(bc){encoder=createBC6HEncoder(half);work?.reserveDecoded(encoder.scratchBytes+bc6hBytes(width,4));compressed=new Uint8Array(bc6hBytes(width,4));background.format='bc6h-rgb-ufloat';}
+                work?.reserveDecoded(width*4*bandRows);
+                band=new Uint8Array(width*4*bandRows);
+                await checkedGPU(gpu,'HDR background GPU',()=>{
+                    sky=resources.texture('environment HDR background',{size:[width,height,1],format:bc?'bc6h-rgb-ufloat':'rgba8uint',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST},bytes);
+                });
+                check();
+            }
+        }
+        const w=Math.min(width,512),h=Math.min(height,256),bins=w*h;
+        work?.reserveDecoded(width*4+(includeIBL?bins*(3*8+3*4+4)+(profileSize??size)**2*64:0));
+        let sums=includeIBL?new Float64Array(bins*3):null,counts=includeIBL?new Uint32Array(bins):null,row=new Uint8Array(width*4);
+        let sum=0,peak=0,best=0,br=0,bg=0,bb=0;
+        for(let y=0;y<height;y++){
+            await fill(width*8+4);check();
+            const process=()=>{
+                start=hdrRow(scratch.subarray(0,end),start,width,row);
+                if(band)band.set(row,(y%bandRows)*width*4);
+                if(!includeIBL)return;
+                const base=Math.floor(y*h/height)*w;
+                for(let x=0;x<width;x++){
+                    const i=x*4,k=row[i+3]?2**(row[i+3]-136):0,r=Math.fround(row[i]*k),g=Math.fround(row[i+1]*k),b=Math.fround(row[i+2]*k),bin=base+Math.floor(x*w/width),j=bin*3;
+                    sums[j]+=r;sums[j+1]+=g;sums[j+2]+=b;counts[bin]++;
+                    const l=.2126*r+.7152*g+.0722*b;sum+=l;if(l>peak){peak=l;best=y*width+x;br=r;bg=g;bb=b;}
+                }
+            };
+            if(work){work.run('HDR scanline',process);const pending=work.checkpoint();if(pending)await pending;}else process();
+            if(band&&((y+1)%bandRows===0||y+1===height)){
+                const count=y%bandRows+1;
+                if(encoder){
+                    for(let by=0;by<count/4;by++){
+                        // Limit non-preemptible work even for a very wide HDR on a slow CPU.
+                        for(let first=0;first<width/4;first+=128){
+                            const blocks=Math.min(128,width/4-first),out=compressed.subarray(first*16,(first+blocks)*16);
+                            const encode=()=>encoder.encode(band,width,count,out,true,by,1,first,blocks);
+                            if(work){work.run('HDR BC6H blocks',encode);const pending=work.checkpoint();if(pending)await pending;}else encode();
+                        }
+                        await checkedGPU(gpu,'HDR background GPU',()=>gpu.queue.writeTexture({texture:sky,origin:[0,y-count+1+by*4,0]},compressed,{bytesPerRow:compressed.length},[width,4,1]));check();
+                    }
+                    // Bound the number of native upload copies in flight as well as JS scratch.
+                    await gpu.queue.onSubmittedWorkDone?.();
+                }else await checkedGPU(gpu,'HDR background GPU',()=>{
+                    const upload=()=>gpu.queue.writeTexture({texture:sky,origin:[0,y-count+1,0]},band.subarray(0,count*width*4),{bytesPerRow:width*4},[width,count,1]);
+                    if(work)work.run('HDR background upload',upload);else upload();
+                });
+                check();
+            }
+        }
+        // Drain the source to enforce the total length limit even on trailing bytes.
+        while(!done||chunk!==null){start=end;await fill(scratch.length);}
+        // No scanline/upload scratch is needed by the angular bake.
+        const uploadScratch=(band?.byteLength??0)+(compressed?.byteLength??0)+(encoder?.scratchBytes??0)+row.byteLength;
+        scratch=chunk=band=compressed=encoder=row=null;work?.releaseInput();work?.releaseDecoded(uploadScratch);
+        const result={kind:'environmentHDR',size};
+        if(includeIBL){
+            let pixels=new Float32Array(bins*3);for(let i=0;i<bins;i++)for(let c=0;c<3;c++)pixels[i*3+c]=sums[i*3+c]/counts[i];
+            sums=counts=null;work?.releaseDecoded(bins*(3*8+4));
+            let sample=equirectSampler(w,h,pixels);result.dominant=dominantHDRFeature(width,height,sum,peak,best,()=>[br,bg,bb]);
+            await bakeEnvironmentIBL(result,sample,size,work,check,gpu,profileSize,()=>{sample=pixels=null;work?.releaseDecoded(bins*3*4);});
+        }
+        if(background){result.background=background;if(sky){result.sky=sky;result.skyView=sky.createView();}}
+        complete=true;return result;
+    }finally{try{if(!complete&&sky)releaseEnvironmentSky(renderer,{sky});await reader.cancel().catch(()=>{});}finally{reader.releaseLock();work?.releaseInput();work?.releaseDecoded();}}
+}
+// All static sources use the same angular GGX/SH bake and compressed profiles.
+async function bakeEnvironmentIBL(result,sample,size,work,check,gpu,profileSize,releaseSample){
+    const rows=cubeRows(sample,size,64,check,profileSize??size),cube=work?await work.iterate('HDR GGX prefilter row',rows):finishCubeRows(rows);check();
+    result.sh=diffuseSH(sample);sample=null;releaseSample();
+    if(gpu?.features?.has('texture-compression-bc')&&size>=4){
+        const compressed=await compressIBLProfiles(cube,work,check,profileSize);result.compressedCubes=compressed.profiles;result.iblCPUBytes=compressed.bytes;
+    }else result.cube=cube;
+    if(profileSize!==undefined)result.iblProfileSize=profileSize;
+}
+// Inverse of cubeDirection, including WebGPU face orientation.
+function cubeUV([x,y,z]){
+    const ax=Math.abs(x),ay=Math.abs(y),az=Math.abs(z);
+    if(ax>=ay&&ax>=az)return x>=0?[0,-z/ax,-y/ax]:[1,z/ax,-y/ax];
+    if(ay>=az)return y>=0?[2,x/ay,z/ay]:[3,x/ay,-z/ay];
+    return z>=0?[4,x/az,-y/az]:[5,-x/az,-y/az];
+}
+export function cubeSampler(size,faces){
+    if(!Number.isInteger(size)||size<2||faces?.length!==6||!faces.every(p=>p instanceof Float32Array&&p.length===size*size*3))throw Error('Invalid linear cube faces');
+    // At edges, fetch the adjacent face rather than clamping all taps to one face.
+    const tap=(face,x,y)=>{
+        if(x<0||y<0||x>=size||y>=size){
+            const [f,u,v]=cubeUV(cubeDirection(face,2*(x+.5)/size-1,2*(y+.5)/size-1));
+            face=f;
+            x=Math.min(size-1,Math.max(0,Math.floor((u+1)*size/2)));
+            y=Math.min(size-1,Math.max(0,Math.floor((v+1)*size/2)));
+        }
+        return [faces[face],(y*size+x)*3];
+    };
+    return direction=>{const [face,u,v]=cubeUV(direction),x=(u+1)*size/2-.5,y=(v+1)*size/2-.5,ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy;
+        if(ix>=0&&iy>=0&&ix+1<size&&iy+1<size){const a=faces[face],i=(iy*size+ix)*3,j=i+size*3;return [0,1,2].map(k=>(a[i+k]*(1-fx)+a[i+3+k]*fx)*(1-fy)+(a[j+k]*(1-fx)+a[j+3+k]*fx)*fy);}
+        const [a,ai]=tap(face,ix,iy),[b,bi]=tap(face,ix+1,iy),[c,ci]=tap(face,ix,iy+1),[d,di]=tap(face,ix+1,iy+1);
+        return [0,1,2].map(k=>(a[ai+k]*(1-fx)+b[bi+k]*fx)*(1-fy)+(c[ci+k]*(1-fx)+d[di+k]*fx)*fy);
+    };
+}
+const srgbLinear=Object.freeze(Array.from({length:256},(_,i)=>toLinear(i/255)));
+const srgbHalf=Object.freeze(srgbLinear.map(half));
+function environmentImageType(bytes){
+    if(bytes[0]===35&&bytes[1]===63)return 'hdr';
+    if(bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71)return 'image/png';
+    if(bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return 'image/jpeg';
+    if(bytes.length>=12&&String.fromCharCode(...bytes.subarray(0,4))==='RIFF'&&String.fromCharCode(...bytes.subarray(8,12))==='WEBP')return 'image/webp';
+    throw Error('Unsupported environment image (HDR, PNG, JPEG or WebP expected)');
+}
+// Read one face at a time; preserve the visible image at native resolution if
+// admitted. Only bounded linear angular grids survive until the common bake.
+// read(name,signal) returns an ordinary asset input. No editor or filesystem API.
+export async function prepareEnvironmentImages(read,size=32,{projection='panorama',work=new CooperativeWork({}),signal,renderer,includeSky=true,includeIBL=true,profileSize=size}={}){
+    if(!['panorama','cube'].includes(projection)||!cubeSizes.includes(size)||!cubeSizes.includes(profileSize)||profileSize>size)throw Error('Invalid environment source/profile');
+    const cube=projection==='cube',names=cube?ENVIRONMENT_FACES:[null],gpu=renderer?.device,resources=renderer?.resources,policy=renderer?.resourcePolicy;
+    const check=()=>{signal?.throwIfAborted();work.check();};
+    const grids=[];let gridWidth,gridHeight,sky=null,background,expectedHDR,complete=false,sum=0,peak=0,best=0,bestFace=0,bestColor;
+    const checkpoint=async()=>{const pending=work.checkpoint();if(pending)await pending;check();};
+    try{
+        for(let face=0;face<names.length;face++){
+            check();
+            let input=await read(names[face],signal);
+            check();
+            let bytes=await readAssetBytes(input,{maxBytes:Math.min(ASSET_LIMIT,policy?.streamingSourceBudget()??ASSET_LIMIT),label:'Environment',signal,work});
+            input=null;
+            if(!(bytes instanceof Uint8Array))bytes=new Uint8Array(bytes);
+            let raster=null,header=null,nativeBytes=0;
+            try{
+                const mime=environmentImageType(bytes),hdr=mime==='hdr';
+                if(hdr)header=hdrHeader(bytes);else{
+                    const dimensions=rasterDimensions(bytes,mime),maxBytes=policy?.decodedImportBudget()??128*1048576;
+                    const decodedBytes=dimensions.width*dimensions.height*4;
+                    if(decodedBytes>maxBytes)throw Error('Environment decoded image budget exceeded');
+                    work.reserveDecoded(decodedBytes);
+                    nativeBytes=decodedBytes;
+                    raster=await openRaster(bytes,mime,{maxBytes,colorSpaceConversion:'default'});
+                    if(raster.width!==dimensions.width||raster.height!==dimensions.height)throw Error('Environment image orientation or dimensions changed during decode');
+                }
+                check();const {width,height}=header??raster;
+                if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<2||height<2||width>32768||height>32768||width*height>134217728||cube&&width!==height||!cube&&!hdr&&width!==height*2)throw Error('Environment requires square cube faces or a 2:1 LDR panorama');
+                if(face===0){
+                    expectedHDR=hdr;gridWidth=Math.min(width,cube?256:512);gridHeight=Math.min(height,256);
+                    const compressed=!!gpu&&supportsBC6H(gpu,width,height),format=compressed?'bc6h-rgb-ufloat':hdr?'rgba16float':'rgba8unorm-srgb',skyBytes=names.length*(compressed?bc6hBytes(width,height):width*height*(hdr?8:4));
+                    const reason=!includeSky||!gpu||!resources?'not-required':width>gpu.limits.maxTextureDimension2D||height>gpu.limits.maxTextureDimension2D?'device-limit':resources.bytes+skyBytes+(policy?.pendingLODBytes??0)>(policy?.plan.trackedTarget??Infinity)?'tracked-budget':null;
+                    background={width,height,projection,range:hdr?'HDR':'LDR',format,bytes:reason?0:skyBytes,status:reason??'native'};
+                    if(!reason)await checkedGPU(gpu,'Environment background allocation',()=>{
+                        sky=resources.texture('environment image background',{size:[width,height,names.length],format,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST},skyBytes);
+                    });
+                }else if(width!==background.width||height!==background.height||hdr!==expectedHDR)throw Error('Cube faces must have equal square dimensions and all be HDR or all LDR');
+                check();
+                const compressed=sky&&background.format==='bc6h-rgb-ufloat',halfUpload=sky&&(compressed||hdr),rowsPerBand=compressed?Math.min(height,Math.max(4,Math.floor(262144/(width*16))*4)):Math.max(1,Math.min(height,16,Math.floor(262144/(width*4))));
+                const bins=gridWidth*gridHeight,gridBytes=includeIBL?bins*12:0,accBytes=includeIBL?bins*28:0,bandBytes=width*rowsPerBand*4,halfBytes=halfUpload?bandBytes*2:0;
+                const encoder=compressed?createBC6HEncoder():null,blocks=compressed?new Uint8Array(bc6hBytes(width,rowsPerBand)):null;
+                const scratchBytes=bandBytes+halfBytes+(blocks?.byteLength??0)+(encoder?.scratchBytes??0);
+                // Canvas returns a scoped readback; HDR reads into the same sized band.
+                work.reserveDecoded(scratchBytes+accBytes+gridBytes);
+                let sums=includeIBL?new Float64Array(bins*3):null,counts=includeIBL?new Uint32Array(bins):null;
+                const raw=hdr?new Uint8Array(bandBytes):null,fp=halfUpload?new Uint16Array(bandBytes):null;
+                let pos=header?.pos;
+                for(let y=0;y<height;y+=rowsPerBand){
+                    const rows=Math.min(rowsPerBand,height-y);let data;
+                    if(hdr){data=raw.subarray(0,width*rows*4);work.run('Environment RGBE rows',()=>{for(let row=0;row<rows;row++)pos=hdrRow(bytes,pos,width,data.subarray(row*width*4,(row+1)*width*4));});}
+                    else data=await work.run('Environment raster read',()=>raster.read(y,rows));
+                    check();for(let row=0;row<rows;row++){work.run('Environment linear row',()=>{const base=Math.floor((y+row)*gridHeight/height)*gridWidth;
+                            for(let x=0;x<width;x++){
+                                const i=(row*width+x)*4,k=hdr?(data[i+3]?2**(data[i+3]-136):0):0;
+                                if(!hdr&&data[i+3]!==255)throw Error('Environment images must be opaque');
+                                const r=hdr?Math.min(65504,data[i]*k):srgbLinear[data[i]],g=hdr?Math.min(65504,data[i+1]*k):srgbLinear[data[i+1]],b=hdr?Math.min(65504,data[i+2]*k):srgbLinear[data[i+2]];
+                                if(fp){fp[i]=hdr?half(r):srgbHalf[data[i]];fp[i+1]=hdr?half(g):srgbHalf[data[i+1]];fp[i+2]=hdr?half(b):srgbHalf[data[i+2]];fp[i+3]=0x3c00;}
+                                if(sums){const bin=base+Math.floor(x*gridWidth/width),j=bin*3;sums[j]+=r;sums[j+1]+=g;sums[j+2]+=b;counts[bin]++;
+                                    if(hdr){const l=.2126*r+.7152*g+.0722*b;sum+=l;if(l>peak){peak=l;best=(y+row)*width+x;bestFace=face;bestColor=[r,g,b];}}}
+                            }
+                    });await checkpoint();}
+                    if(sky){
+                        let upload=fp?fp.subarray(0,width*rows*4):data,bytesPerRow=width*(fp?8:4);
+                        if(encoder){
+                            const stride=width*4;
+                            for(let by=0;by<rows/4;by++)for(let first=0;first<width/4;first+=128){
+                                const count=Math.min(128,width/4-first),offset=by*stride+first*16;
+                                work.run('Environment BC6H blocks',()=>encoder.encode(fp,width,rows,blocks.subarray(offset,offset+count*16),false,by,1,first,count));
+                                await checkpoint();
+                            }
+                            upload=blocks.subarray(0,stride*rows/4);
+                            bytesPerRow=stride;
+                        }
+                        await checkedGPU(gpu,'Environment background upload',()=>gpu.queue.writeTexture({texture:sky,origin:[0,y,face]},upload,{bytesPerRow},[width,rows,1]));
+                        await gpu.queue.onSubmittedWorkDone?.();check();
+                    }
+                }
+                if(sums){const pixels=new Float32Array(bins*3);for(let i=0;i<bins;i++)for(let c=0;c<3;c++)pixels[i*3+c]=sums[i*3+c]/counts[i];grids.push(pixels);}
+                sums=counts=null;work.releaseDecoded(scratchBytes+accBytes);
+            }finally{raster?.close();if(nativeBytes)work.releaseDecoded(nativeBytes);bytes=null;work.releaseInput();}
+        }
+        const result={kind:'environmentHDR',size,background};
+        if(includeIBL){
+            let sample=cube?cubeSampler(gridWidth,grids):equirectSampler(gridWidth,gridHeight,grids[0]);
+            result.dominant=null;
+            if(expectedHDR&&peak>=Math.max(2,8*sum/(background.width*background.height*names.length))){
+                if(cube){
+                    const direction=cubeDirection(bestFace,2*(best%background.width+.5)/background.width-1,2*(Math.floor(best/background.width)+.5)/background.height-1),max=Math.max(...bestColor,1e-6);
+                    result.dominant={direction,color:bestColor.map(v=>v/max),strength:Math.min(4,Math.log2(1+peak)*.2)};
+                }
+                else result.dominant=dominantHDRFeature(background.width,background.height,sum,peak,best,()=>bestColor);
+            }
+            work.reserveDecoded(profileSize**2*64);
+            await bakeEnvironmentIBL(result,sample,size,work,check,gpu,profileSize,()=>{sample=null;grids.length=0;work.releaseDecoded(gridWidth*gridHeight*12*names.length);});
+        }
+        if(sky){result.sky=sky;result.skyView=await checkedGPU(gpu,'Environment background view',()=>sky.createView(cube?{dimension:'cube-array'}:undefined));}
+        check();complete=true;return result;
+    }finally{if(!complete&&sky)releaseEnvironmentSky(renderer,{sky});work.releaseInput();work.releaseDecoded();}
+}
+export function releaseEnvironmentSky(renderer,prepared){
+    prepared.skyRequest?.abort();prepared.skyRequest=null;
+    const texture=prepared.sky;if(!texture)return;
+    prepared.sky=null;prepared.skyView=null;
+    renderer.resources.releaseAfterQueue(texture,error=>console.error(error));
+}
+// A reopenable asset keeps only its identity and small lighting metadata after upload.
+export function releaseEnvironmentIBL(prepared){
+    if(!prepared?.reopenIBL)return;
+    delete prepared.cube;delete prepared.compressedCubes;delete prepared.iblCPUBytes;delete prepared.iblProfileSize;
+}
+function sameEnvironmentSource(a,b){
+    const x=a.background,y=b.background;
+    return x?.width===y?.width&&x?.height===y?.height&&x?.projection===y?.projection&&x?.range===y?.range&&
+        (a.sourceAssets===undefined?b.sourceAssets===undefined:a.sourceAssets.length===b.sourceAssets?.length&&a.sourceAssets.every((id,i)=>id===b.sourceAssets[i]));
+}
+export class EnvironmentManager {
+    constructor(renderer){
+        this.processPreset=lightingFields.processPreset.value;
+        this.wind=new WindField(renderer.world,renderer.resourcePolicy);
+        this.weather=new WeatherController(()=>renderer.lastGameTime??0);
+        this.r=renderer;
+        this.device=renderer.device;
+        this.resources=renderer.resources;
+        this.enabled=false;
+        this.intensity=1;
+        this.background=true;
+        this.backgroundOnly=false;
+        this.backgroundIntensity=null;
+        this.ambient={color:lightingFields.color.value.slice(),intensity:lightingFields.intensity.value};
+        this.proceduralSource=proceduralSky;
+        this.preparedHDR=null;
+        this.probes=[];
+        this.probeLayers=[];
+        this.data=new Float32Array(ENV_WORDS);
+        this.uniform=this.resources.buffer('environment SH',this.data.byteLength,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+        this.sampler=this.device.createSampler({magFilter:'linear',minFilter:'linear',mipmapFilter:'linear'});
+        this.source=proceduralSky;
+        this.skyFallback=this.resources.texture('environment HDR fallback',{size:[1,1,1],format:'rgba8uint',usage:GPUTextureUsage.TEXTURE_BINDING},4).createView();
+        this.skySampler=this.device.createSampler({magFilter:'linear',minFilter:'linear',addressModeU:'repeat'});
+        this.skyFloatFallback=this.resources.texture('environment compressed HDR fallback',{size:[1,1,1],format:'rgba16float',usage:GPUTextureUsage.TEXTURE_BINDING},8).createView();
+        this.size=32;
+        this.revision=0;
+        this.allocate(()=>[0,0,0],1);
+        this.dirty=true;
+    }
+    setHDR(width,height,pixels,{size=32}={}){
+        const sample=equirectSampler(width,height,pixels),dominant=dominantHDRSource(width,height,pixels);
+        sample.hdrSourceBytes=pixels.buffer.byteLength;
+        this.replaceEnvironmentSource(sample,dominant,size);
+    }
+    // One ownership transition for synchronous pixels, prepared URL/project HDR
+    // and procedural reset. Pixels without a recoverable origin remain borrowed.
+    replaceEnvironmentSource(source,dominant,size,prepared=null,preserveSky=false){
+        if(!prepared||this.preparedHDR!==prepared){
+            if(!preserveSky)this.backgroundRequest?.abort();
+            if(!preserveSky){this.closeVideo(this.skyPrepared);this.discardReloadableSky();this.backgroundPrepared=undefined;this.releaseIndependentSky();}
+            if(!preserveSky)this.closeVideo(this.preparedHDR);
+            this.video=null;this.discardReloadableIBL();
+            if(!preserveSky)this.releaseDirectHDR();this.iblAttempt=null;
+        }
+        this.preparedHDR=prepared;this.source=source;this.dominantSource=dominant;this.size=size;this.dirty=true;
+    }
+    // The prepared descriptor retains source identity, never decoded frames.
+    async prepareVideo(source,options={}){
+        const config=videoOptions(options),media=await openEnvironmentVideo(source,{...config,signal:options.signal});
+        let producer;
+        try{
+            producer=new VideoIBL(this,media,config);
+            // Compile only when a video is requested, not on static startup.
+            if(options.dynamic!==false)await producer.init();await this.r.prepareVideoSky();options.signal?.throwIfAborted();
+            return {kind:'environmentHDR',videoSource:source,videoOptions:config,producer,size:config.size,background:{projection:'video',range:'SDR',width:media.video.videoWidth,height:media.video.videoHeight,status:'native',bytes:0}};
+        }catch(error){if(producer)producer.close();else media.close();throw error;}
+    }
+    async loadVideo(source,options={}){
+        const rate=options.frameRate??0;if(!Number.isInteger(rate)||rate<0||rate>60)throw Error('Invalid video frame rate');
+        this.backgroundRequest?.abort();this.hdrRequest?.abort();const request=new AbortController();this.hdrRequest=request;
+        const abort=()=>request.abort(options.signal.reason);options.signal?.addEventListener('abort',abort,{once:true});if(options.signal?.aborted)abort();
+        let prepared;
+        try{
+            prepared=await this.prepareVideo(source,{...options,signal:request.signal});
+            request.signal.throwIfAborted();
+            if(this.r.disposed||this.hdrRequest!==request)throw Error('Video request superseded');
+            this.hdrRequest=null;
+            this.usePreparedHDR(prepared);
+            this.setVideoFrameRate(rate);
+        }
+        catch(error){prepared?.producer?.close();throw error;}
+        finally{options.signal?.removeEventListener('abort',abort);if(this.hdrRequest===request)this.hdrRequest=null;}
+    }
+    // An independent background can reuse the current static lighting without
+    // owning or rebuilding its cube. The combined legacy API remains unchanged.
+    async loadBackgroundVideo(source,options={}){
+        if(this.preparedHDR?.videoSource!==undefined)throw Error('Select static lighting before an independent video background');
+        const rate=options.frameRate??0;if(!Number.isInteger(rate)||rate<0||rate>60)throw Error('Invalid video frame rate');
+        this.backgroundRequest?.abort();const request=new AbortController();this.backgroundRequest=request;
+        const abort=()=>request.abort(options.signal.reason);options.signal?.addEventListener('abort',abort,{once:true});if(options.signal?.aborted)abort();
+        let prepared;
+        try{
+            prepared=await this.prepareVideo(source,{...options,dynamic:false,signal:request.signal});request.signal.throwIfAborted();
+            if(this.r.disposed||this.backgroundRequest!==request)throw Error('Background request superseded');
+            this.setSources(prepared,this.preparedHDR);this.background=true;this.backgroundOnly=true;
+            this.setVideoFrameRate(rate);
+        }catch(error){prepared?.producer?.close();throw error;}
+        finally{options.signal?.removeEventListener('abort',abort);if(this.backgroundRequest===request)this.backgroundRequest=null;}
+    }
+    closeVideo(p){
+        if(p?.videoSource===undefined)return;
+        p.videoRequest?.abort();p.videoRequest=null;
+        p.producer?.close();p.producer=null;
+    }
+    releaseVideo(){this.closeVideo(this.preparedHDR);this.video=null;}
+    reopenVideo(prepared){
+        if(prepared.videoRequest||prepared.videoError)return;
+        const request=prepared.videoRequest=new AbortController();
+        void this.prepareVideo(prepared.videoSource,{...prepared.videoOptions,dynamic:false,signal:request.signal}).then(next=>{
+            if(request.signal.aborted||this.preparedHDR!==prepared&&this.skyPrepared!==prepared||this.r.disposed){next.producer.close();return;}
+            Object.assign(next.producer.options,prepared.videoOptions);next.producer.media.video.loop=prepared.videoOptions.loop;prepared.producer=next.producer;
+        }).catch(error=>{
+            if(!request.signal.aborted){
+                prepared.videoError=String(error.message??error);
+                console.error('Video environment reload failed',error);
+            }
+        }).finally(()=>{
+            if(prepared.videoRequest===request)prepared.videoRequest=null;
+        });
+    }
+    get skyPrepared(){return this.backgroundPrepared===undefined?this.preparedHDR:this.backgroundPrepared;}
+    get skyVideo(){return this.skyPrepared?.producer??null;}
+    setVideoFrameRate(rate){if(!Number.isInteger(rate)||rate<0||rate>60)throw Error('Invalid video frame rate');this.videoFrameRate=rate;}
+    setSources(background,lighting){
+        const oldSky=this.skyPrepared,oldLighting=this.preparedHDR;
+        if(background!==oldSky){this.discardReloadableSky();this.releaseIndependentSky();if(oldSky!==lighting){this.closeVideo(oldSky);if(oldSky!==oldLighting)releaseEnvironmentIBL(oldSky);}}
+        // Assign the explicit sky before replacing lighting, preserving a video
+        // shared by the old lighting source and the new background.
+        this.backgroundPrepared=background===lighting?undefined:background;
+        if(lighting!==oldLighting){
+            if(oldLighting!==background)this.closeVideo(oldLighting);else oldLighting?.producer?.releaseScratch();
+            if(this.directHDR&&this.directHDR!==background&&this.directHDR!==lighting)this.releaseDirectHDR();
+            this.replaceEnvironmentSource(lighting??this.proceduralSource,lighting?.dominant,lighting?.iblProfileSize??lighting?.size??32,lighting,true);
+            if(lighting?.videoSource!==undefined){this.video=lighting.producer;this.data.fill(0,0,36);this.allocate(()=>[0,0,0],1);}
+        }
+    }
+    releaseIndependentSky(){
+        this.independentSkyRequest?.abort();this.independentSkyAttempt=null;
+        if(this.independentSky){this.resources.releaseAfterQueue(this.independentSky.texture,console.error);this.independentSky=null;}
+    }
+    // A separate static background cannot fall back to the lighting cube:
+    // that cube represents a different source. Reuse the static bake/upload
+    // on the existing budget path, only on admission/visibility transitions.
+    updateIndependentSky(prepared){
+        if(this.independentSky||this.independentSkyTask||this.independentSkyAttempt?.prepared===prepared)return;
+        const status=prepared.background?.status;
+        if(!['tracked-budget','device-limit'].includes(status)&&!(status===undefined&&prepared.cube))return;
+        const request=this.independentSkyRequest=new AbortController(),attempt=this.independentSkyAttempt={prepared,status:'loading'},next={};
+        const size=prepared.iblProfileSize??Math.min(prepared.size,32);
+        const current=()=>!request.signal.aborted&&!this.r.disposed&&this.skyVisible&&this.backgroundPrepared===prepared&&this.preparedHDR!==prepared;
+        const task=Promise.resolve().then(async()=>{
+            await this.resources.waitForRetirements();if(!current())return;
+            const source=prepared.cube||prepared.compressedCubes?.[size]?prepared:await prepared.reopenIBL(size,request.signal);
+            if(!current())return;
+            if(source!==prepared&&!sameEnvironmentSource(prepared,source))throw Error('Independent background source changed');
+            await checkedGPU(this.device,'Independent background fallback',()=>this.stageCube(next,source,size,source,false));
+            if(!current())return;
+            const policy=this.r.resourcePolicy;if(policy&&this.resources.bytes+(policy.pendingLODBytes??0)>policy.plan.trackedTarget)throw Error('Independent background exceeds tracked GPU budget');
+            this.independentSky=next;attempt.status='reduced';
+        }).catch(error=>{if(current()){attempt.status='failed';attempt.error=String(error.message??error);console.error('Independent background fallback failed',error);}}).finally(()=>{
+            if(next.texture&&this.independentSky!==next)this.resources.releaseAfterQueue(next.texture,console.error);
+            if(this.preparedHDR!==prepared)releaseEnvironmentIBL(prepared);
+            if(this.independentSkyRequest===request)this.independentSkyRequest=null;
+            if(this.independentSkyTask===task)this.independentSkyTask=null;
+        });this.independentSkyTask=task;
+    }
+    prepareVideos(encoder,time){
+        const sky=this.skyVideo,lighting=this.video;
+        if(lighting)lighting.prepare(encoder,time,{lighting:this.enabled,sky:sky===lighting&&this.skyVisible,frameRate:this.videoFrameRate??0});
+        if(sky&&sky!==lighting)sky.prepare(encoder,time,{lighting:false,sky:this.skyVisible,frameRate:this.videoFrameRate??0});
+    }
+    finishVideos(){if(this.video)this.video.external=null;if(this.skyVideo)this.skyVideo.external=null;}
+    pauseVideos(){this.video?.pause();if(this.skyVideo!==this.video)this.skyVideo?.pause();}
+    async loadHDR(url,{size=32,signal,target='combined'}={}){
+        const read=async(signal,includeIBL,includeSky=true,profileSize=size)=>{
+            const response=await fetch(url,{signal,cache:'no-store'});if(!response.ok||!response.body){await response.body?.cancel();throw Error(`HDR HTTP ${response.status}`);}
+            return prepareEnvironmentHDRStream(response.body,size,{maxSourceBytes:ASSET_LIMIT,work:new CooperativeWork({renderer:this.r}),signal,renderer:this.r,includeIBL,includeSky,profileSize});
+        };
+        return this.#loadEnvironmentSource(read,signal,target);
+    }
+    // URL/Blob panorama or six named URL/Blob faces. Reopening is lazy and
+    // follows the existing source/profile/visibility lifecycle.
+    async loadEnvironment(source,{size=32,signal,target='combined'}={}){
+        if((typeof source==='string'||source instanceof URL)&&/\.(mp4|webm)(?:[?#]|$)/i.test(String(source))||source instanceof Blob&&/^video\/(mp4|webm)$/i.test(source.type)){
+            if(target!=='combined')throw Error('Use loadBackgroundVideo for an independent video');
+            return this.loadVideo(source,{size,signal});
+        }
+        const valid=value=>typeof value==='string'||value instanceof URL||value instanceof Blob;
+        const faces=valid(source)?null:validateEnvironmentFaces(source,valid);
+        if(!faces&&((typeof source==='string'||source instanceof URL)&&/\.hdr(?:[?#]|$)/i.test(String(source))))return this.loadHDR(source,{size,signal,target});
+        const read=(signal,includeIBL,includeSky=true,profileSize=size)=>prepareEnvironmentImages(name=>faces?faces[name]:source,size,{projection:faces?'cube':'panorama',work:new CooperativeWork({renderer:this.r}),signal,renderer:this.r,includeIBL,includeSky,profileSize});
+        return this.#loadEnvironmentSource(read,signal,target);
+    }
+    async #loadEnvironmentSource(read,signal,target){
+        if(!['combined','lighting'].includes(target))throw Error('Invalid environment target');
+        if(target==='combined')this.backgroundRequest?.abort();
+        this.hdrRequest?.abort();const request=new AbortController();this.hdrRequest=request;
+        const abort=()=>request.abort(signal.reason);signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
+        try{request.signal.throwIfAborted();const prepared=await read(request.signal,true,target==='combined'&&this.background);prepared.reopenSky=signal=>read(signal,false);prepared.reopenIBL=(profile,signal)=>read(signal,true,false,profile);prepared.reopenCombined=(profile,signal)=>read(signal,true,true,profile);
+        if(this.hdrRequest!==request||this.r.disposed||request.signal.aborted){releaseEnvironmentSky(this.r,prepared);request.signal.throwIfAborted();throw Error('HDR request superseded');}
+        this.hdrRequest=null;if(target==='lighting')this.setSources(this.skyPrepared,prepared);else this.usePreparedHDR(prepared);this.directHDR=prepared;
+        }finally{signal?.removeEventListener('abort',abort);if(this.hdrRequest===request)this.hdrRequest=null;}
+    }
+    releaseDirectHDR(){this.hdrRequest?.abort();this.hdrRequest=null;if(this.directHDR){releaseEnvironmentSky(this.r,this.directHDR);this.directHDR=null;}}
+    configureLightingQuality(processPreset,manual=IBL_SIZES[1]){this.processPreset=processPreset;this.manualSize=manual;this.refreshLightingQuality();}
+    refreshLightingQuality(){const requested=iblSize(this.processPreset,this.r.resourcePolicy,this.manualSize);const size=Math.min(requested,this.preparedHDR?.size??(this.source===this.proceduralSource?32:requested));if(this.size!==size)this.size=size;
+        const p=this.preparedHDR;
+        if(p?.videoSource!==undefined&&p.authoredVideoHz!==undefined){
+            const preset=resolveProcessPreset(this.processPreset,this.r.resourcePolicy),hz=p.authoredVideoHz||({performance:2,balanced:10,realistic:30,manual:10}[preset]??2);
+            p.videoOptions.updateHz=hz;
+            if(this.video)this.video.options.updateHz=hz;
+        }
+    }
+    get skyVisible(){return this.background&&(this.enabled||this.backgroundOnly);}
+    get hdrSourceCPUBytes(){return this.source?.hdrSourceBytes??0;}
+    get iblCPUBytes(){return this.preparedHDR?.iblCPUBytes??this.preparedHDR?.cube?.reduce((n,l)=>n+l.faces.reduce((sum,f)=>sum+f.byteLength,0),0)??0;}
+    get skyView(){const p=this.skyPrepared;return p?.background?.projection==='cube'||p?.background?.format&&p.background.format!=='rgba8uint'?this.skyFallback:p?.skyView??this.skyFallback;}
+    get skyFloatView(){
+        const p=this.skyPrepared;
+        return p?.background?.projection!=='cube'&&['bc6h-rgb-ufloat','rgba8unorm-srgb','rgba16float'].includes(p?.background?.format)?p.skyView??this.skyFloatFallback:this.skyFloatFallback;
+    }
+    get skyCubeView(){return this.skyPrepared?.background?.projection==='cube'&&this.skyPrepared.skyView||this.independentSky?.view||this.view;}
+    get skyDrawable(){return this.skyVisible&&(this.backgroundPrepared===undefined||!!this.skyPrepared?.skyView||!!this.independentSky);}
+    get backgroundReport(){
+        const p=this.skyPrepared,b=p?.background;if(!b||this.backgroundPrepared===undefined||p.videoSource!==undefined||!this.skyVisible||p.skyView)return b??null;
+        if(this.independentSky)return {...b,status:'reduced',bytes:this.independentSky.bytes,reason:b.status};
+        const attempt=this.independentSkyAttempt;
+        return attempt?.status==='loading'?{...b,status:'loading'}:['loading','not-required'].includes(b.status)?b:{...b,status:'independent-sky-unavailable',reason:b.status,error:attempt?.error};
+    }
+
+    usePreparedHDR(prepared){
+        if(this.backgroundPrepared!==undefined){this.closeVideo(this.skyPrepared);this.discardReloadableSky();this.releaseIndependentSky();this.backgroundPrepared=undefined;}
+        this.replaceEnvironmentSource(prepared,prepared.dominant,prepared.iblProfileSize??prepared.size,prepared);
+        if(prepared.videoSource!==undefined){this.video=prepared.producer;prepared.videoError=null;this.data.fill(0,0,36);this.allocate(()=>[0,0,0],1);}
+
+    }
+    configureAtmosphere(input){
+        const settings=readAtmosphere(input),previous=this.atmosphereSettings;
+        if(previous&&Object.keys(settings).every(key=>settings[key]===previous[key]))return;
+        this.atmosphereSettings=settings;
+        const linked=settings.enabled&&settings.sunSource==='directional';
+        const sourceChanged=previous?.sunSource!==settings.sunSource;
+        if(!linked||sourceChanged){
+            this.atmosphereSun=null;
+            this.atmosphereUpdateTime=-Infinity;
+        }
+        const visual=atmosphereVisual(settings);
+        const oldVisual=previous&&atmosphereVisual(previous);
+        // Only optical changes invalidate the sky. Haze and hidden manual
+        // values must not regenerate the cubemap or reset the linked sun.
+        const skyChanged=previous?.enabled!==settings.enabled||settings.enabled&&(
+            sourceChanged||(!this.atmosphereSun&&(settings.sunElevation!==previous.sunElevation||settings.sunAzimuth!==previous.sunAzimuth))||
+            ['rayleigh','mie','turbidity','groundAlbedo','anisotropy'].some(key=>visual[key]!==oldVisual[key])
+        );
+        this.publishAtmosphere(settings,skyChanged);
+        if(!skyChanged&&settings.enabled&&atmosphereProcessing(previous,this.r.resourcePolicy).samples!==atmosphereProcessing(settings,this.r.resourcePolicy).samples){
+            if(this.source===this.proceduralSource)this.dirty=true;
+            if(this.backgroundPrepared===null)this.releaseIndependentSky();
+        }
+    }
+    publishAtmosphere(settings,rebuildSky=true){
+        const oldSource=this.proceduralSource,visual=atmosphereVisual(settings),sun=this.atmosphereSun;
+        const sunAzimuth=sun?Math.atan2(-sun.direction[0],-sun.direction[2])*180/PI:settings.sunAzimuth;
+        if(rebuildSky){
+            const sunElevation=sun?Math.asin(Math.max(-1,Math.min(1,-sun.direction[1])))*180/PI:settings.sunElevation;
+            const sunRadiance=sun?sun.color.map(v=>Math.max(0,v*sun.intensity)):[1,1,1];
+            this.proceduralSource=settings.enabled?daylightSky({...settings,...visual,sunElevation,sunAzimuth,sunRadiance}):proceduralSky;
+        }
+        // Publish the atmospheric haze as a separate weatherFog medium, preserving
+        // authored distance Fog. Sample away from the forward solar lobe.
+        const azimuth=sunAzimuth*PI/180;
+        this.atmosphereMedium=settings.enabled&&settings.hazeEnabled&&visual.hazeDensity>0?{
+            enabled:true,mode:'atmosphere',density:visual.hazeDensity,anisotropy:visual.anisotropy,
+            color:this.proceduralSource([Math.cos(azimuth),0,-Math.sin(azimuth)]),intensity:1,start:0,end:1
+        }:null;
+        if(oldSource===this.proceduralSource)return;
+        if(this.source===oldSource){this.source=this.proceduralSource;this.dirty=true;}
+        if(this.backgroundPrepared===null)this.releaseIndependentSky();
+    }
+    // Presentation cadence only: no second simulation clock or bake queue.
+    syncAtmosphereSun(direction,color,intensity,now){
+        const settings=this.atmosphereSettings;
+        if(!settings?.enabled||settings.sunSource!=='directional'&&!settings.cycleEnabled)return;
+        const previous=this.atmosphereSun;
+        if(!direction||!(Math.hypot(...direction)>.5)){
+            if(previous){
+                this.atmosphereSun=null;
+                this.atmosphereUpdateTime=-Infinity;
+                this.publishAtmosphere(settings);
+            }
+            return;
+        }
+        if(previous&&direction.every((v,i)=>Math.abs(v-previous.direction[i])<.001)&&color.every((v,i)=>Math.abs(v-previous.color[i])<.001)&&Math.abs(intensity-previous.intensity)<.001)return;
+        const {hz}=atmosphereProcessing(settings,this.r.resourcePolicy);
+        if(now-this.atmosphereUpdateTime<1000/hz)return;
+        this.atmosphereSun={direction:Array.from(direction),color:Array.from(color),intensity};
+        this.atmosphereUpdateTime=now;
+        this.publishAtmosphere(settings);
+    }
+    useProcedural(){this.backgroundRequest?.abort();this.replaceEnvironmentSource(this.proceduralSource,null,this.size);}
+    // Only recoverable panoramas may be evicted; callers supplying one-shot data
+    // retain their existing ownership. The IBL is independent of sky residency.
+    discardReloadableSky(){
+        const prepared=this.skyPrepared;if(!prepared?.reopenSky)return;
+        releaseEnvironmentSky(this.r,prepared);
+        prepared.background={...prepared.background,bytes:0,status:'not-required'};
+    }
+    updateHDRSky(){
+        const prepared=this.skyPrepared;if(!prepared?.reopenSky||!prepared.background)return;
+        if(!this.skyVisible){if(prepared.background.status!=='not-required')this.discardReloadableSky();return;}
+        if(prepared.background.status!=='not-required'||prepared.skyTask)return;
+        // Both consumers need the same source now: let the IBL job decode it once.
+        if(prepared===this.preparedHDR&&prepared.reopenCombined&&this.enabled&&(this.dirty||this.residentSize!==this.size)&&prepared.iblProfileSize!==this.size&&!this.iblTask&&!(this.iblAttempt?.prepared===prepared&&this.iblAttempt.size===this.size)){
+            this.updateHDRIBL(prepared,this.size,true);return;
+        }
+        const request=new AbortController();prepared.skyRequest=request;
+        prepared.background={...prepared.background,status:'loading'};
+        // One attempt per visibility transition. Failure is observable, not retried per frame.
+        const task=Promise.resolve().then(async()=>{await this.resources.waitForRetirements();request.signal.throwIfAborted();return prepared.reopenSky(request.signal);}).then(next=>{
+            if(request.signal.aborted||this.r.disposed||this.skyPrepared!==prepared||!this.skyVisible){
+                releaseEnvironmentSky(this.r,next);
+                if(prepared.skyRequest===request)prepared.background={...prepared.background,bytes:0,status:'not-required'};
+                return;
+            }
+            if(!sameEnvironmentSource(prepared,next)){releaseEnvironmentSky(this.r,next);throw Error('HDR dimensions changed; reload the environment asset');}
+            prepared.background=next.background;prepared.sky=next.sky;prepared.skyView=next.skyView;
+        }).catch(error=>{
+            if(!request.signal.aborted){prepared.background={...prepared.background,bytes:0,status:'reload-failed',error:String(error.message??error)};console.error('HDR background reload failed',error);}
+        }).finally(()=>{if(prepared.skyRequest===request)prepared.skyRequest=null;if(prepared.skyTask===task)prepared.skyTask=null;});
+        prepared.skyTask=task;
+    }
+    discardReloadableIBL(){
+        this.iblRequest?.abort();releaseEnvironmentIBL(this.preparedHDR);
+    }
+    // Reopen once per requested source/profile/activation. No idle-frame IO,
+    // and no simultaneous bakes when a request is superseded.
+    updateHDRIBL(prepared,size,includeSky=false){
+        const attempt=this.iblAttempt;
+        if(attempt?.prepared===prepared&&attempt.size===size)return;
+        if(this.iblTask){this.iblRequest?.abort();return;}
+        releaseEnvironmentIBL(prepared);
+        const request=new AbortController();this.iblRequest=request;
+        const nextAttempt={prepared,size,status:'loading'};this.iblAttempt=nextAttempt;
+        if(includeSky){prepared.skyRequest=request;prepared.background={...prepared.background,status:'loading'};}
+        const task=Promise.resolve().then(async()=>{
+            let next;
+            try{
+                await this.resources.waitForRetirements();request.signal.throwIfAborted();
+                next=await (includeSky?prepared.reopenCombined:prepared.reopenIBL)(size,request.signal);
+                request.signal.throwIfAborted();
+                if(this.r.disposed||this.preparedHDR!==prepared||this.size!==size||includeSky&&!this.skyVisible)return;
+                if(next.iblProfileSize!==size||!sameEnvironmentSource(prepared,next)||!next.sh?.every((value,i)=>value===prepared.sh[i]))throw Error('HDR source changed; reload the environment asset');
+                prepared.cube=next.cube;prepared.compressedCubes=next.compressedCubes;prepared.iblCPUBytes=next.iblCPUBytes;prepared.iblProfileSize=size;
+                if(includeSky){prepared.background=next.background;prepared.sky=next.sky;prepared.skyView=next.skyView;next=null;}
+                nextAttempt.status='ready';
+            }finally{if(includeSky&&next)releaseEnvironmentSky(this.r,next);}
+        }).catch(error=>{
+            if(!request.signal.aborted){
+                nextAttempt.status='reload-failed';
+                nextAttempt.error=String(error.message??error);
+                if(includeSky&&prepared.skyRequest===request)prepared.background={...prepared.background,bytes:0,status:'reload-failed',error:nextAttempt.error};
+                console.error('HDR IBL reload failed',error);
+            }
+        }).finally(()=>{
+            if(includeSky){
+                if(prepared.skyRequest===request){prepared.skyRequest=null;if(prepared.background.status==='loading')prepared.background={...prepared.background,bytes:0,status:'not-required'};}
+                if(prepared.skyTask===task)prepared.skyTask=null;
+            }
+            if(this.iblRequest===request)this.iblRequest=null;
+            if(this.iblTask===task)this.iblTask=null;
+            if(this.iblAttempt===nextAttempt&&(request.signal.aborted||nextAttempt.status==='loading'))this.iblAttempt=null;
+        });
+        this.iblTask=task;if(includeSky)prepared.skyTask=task;
+    }
+    get iblResidency(){
+        const prepared=this.preparedHDR;if(!prepared?.reopenIBL)return null;
+        const attempt=this.iblAttempt;
+        return {requestedSize:this.size,residentSize:this.residentSize,status:attempt?.prepared===prepared?attempt.status:this.residentReloadable&&this.residentSize===this.size&&!this.dirty?'resident':prepared.iblProfileSize!==undefined?'ready':'not-required',...(attempt?.prepared===prepared&&attempt.error?{error:attempt.error}:{})};
+    }
+    setProbes(probes,{baked=false}={}){
+        const next=prepareLocalProbes(probes);
+        if(baked&&next.some(p=>p.reflection))throw Error('Baked probe guard currently supports SH only');
+        if(baked&&next.length&&this.preparedHDR?.videoSource!==undefined)throw Error('Baked probes cannot capture a dynamic video environment');
+        if(baked&&next.length&&!this.enabled)throw Error('Enable environment before installing baked probes');
+        const lighting=baked&&next.length?captureBakeLighting(this.r):null;
+        if(this.probes.some(p=>p.reflection)||next.some(p=>p.reflection))this.dirty=true;this.probeLayers=new Array(next.length).fill(0);
+        this.probes=next;this.bakedProbeLighting=lighting;this.bakedProbesValid=lighting?this.enabled&&this.r.bakingLights!=='off':undefined;this.probeOrigin=null;
+    }
+    stageCube(next,sample,size,prepared,includeProbes=true){
+        const samples=sample===this.proceduralSource&&this.atmosphereSettings?.enabled?atmosphereProcessing(this.atmosphereSettings,this.r.resourcePolicy).samples:64;
+        const precompressed=prepared?.compressedCubes?.[size],baked=precompressed??(prepared?selectIBLCube(prepared.cube,size):bakeCube(sample,size,samples)),compressed=!!prepared&&supportsBC6H(this.device,size,size),cubeBytes=baked.reduce((n,l)=>n+6*(compressed?bc6hBytes(l.size,l.size):l.size*l.size*8),0),cubes=[baked],layers=[];
+        const limit=this.device.limits?.maxTextureArrayLayers??256,target=this.r.resourcePolicy?.plan.trackedTarget??Infinity,constrained=!!prepared?.reopenIBL||!includeProbes,pending=constrained?(this.r.resourcePolicy?.pendingLODBytes??0):0;
+        const probes=includeProbes&&this.enabled?this.probes:[];
+        for(const p of probes){
+            if(p.reflection?.[0].size===size&&(cubes.length+1)*6<=limit&&this.resources.bytes+pending+(cubes.length+1)*cubeBytes<=target){layers.push(cubes.length);cubes.push(p.reflection);}else layers.push(0);
+        }
+        const bytes=cubeBytes*cubes.length;
+        if(constrained&&this.resources.bytes+pending+bytes>target)throw Error('Environment cube exceeds tracked GPU budget');
+        const tex=next.texture=this.resources.texture('environment cube',{size:[size,size,6*cubes.length],mipLevelCount:baked.length,format:compressed?'bc6h-rgb-ufloat':'rgba16float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST},bytes);
+        const encodeNeeded=compressed&&(!precompressed||cubes.length>1),encoder=encodeNeeded?createBC6HEncoder():null,blocks=encodeNeeded?new Uint8Array(bc6hBytes(size,size)):null;
+        for(let layer=0;layer<cubes.length;layer++)for(let mip=0;mip<baked.length;mip++){const l=cubes[layer][mip];for(let face=0;face<6;face++){
+            const dst={texture:tex,mipLevel:mip,origin:[0,0,layer*6+face]};
+            if(compressed){
+                const data=layer===0&&precompressed?l.faces[face]:blocks.subarray(0,encoder.encode(l.faces[face],l.size,l.size,blocks)),extent=Math.ceil(l.size/4)*4;
+                this.device.queue.writeTexture(dst,data,{bytesPerRow:extent*4},[extent,extent,1]);
+            }
+            else this.device.queue.writeTexture(dst,l.faces[face],{bytesPerRow:l.size*8},[l.size,l.size,1]);}}
+        Object.assign(next,{view:tex.createView({dimension:'cube-array'}),bytes,cubeFormat:compressed?'bc6h-rgb-ufloat':'rgba16float',levels:baked.length,residentSize:size,residentReloadable:!!prepared?.reopenIBL,probeLayers:layers});
+    }
+    publishCube(next){
+        if(this.residentReloadable||next.residentReloadable)this.resources.releaseAfterQueue(this.texture,error=>console.error(error));else this.resources.release(this.texture);
+        Object.assign(this,next);this.probeOrigin=null;this.revision++;
+    }
+    allocate(sample,size,prepared=null){
+        const next={};
+        try{this.stageCube(next,sample,size,prepared);this.publishCube(next);}
+        catch(error){if(next.texture)this.resources.release(next.texture);throw error;}
+    }
+    // A recoverable cube is not visible to rendering until WebGPU validates
+    // the synchronous allocation/upload. Keep the active cube on failure.
+    uploadHDRIBL(prepared,size){
+        if(this.iblTask)return;
+        const request=new AbortController(),attempt={prepared,size,status:'uploading'},next={},source=this.source,probes=this.probes,enabled=this.enabled;
+        this.iblRequest=request;this.iblAttempt=attempt;
+        const current=()=>!request.signal.aborted&&!this.r.disposed&&this.preparedHDR===prepared&&this.size===size&&this.source===source&&this.probes===probes&&this.enabled===enabled&&(this.enabled||this.skyVisible&&this.skyPrepared===prepared&&!prepared.skyView);
+        const task=Promise.resolve().then(async()=>{
+            if(!current())return;
+            await checkedGPU(this.device,'HDR IBL upload',()=>{
+                try{this.stageCube(next,source,size,prepared);}
+                finally{releaseEnvironmentIBL(prepared);}
+            });
+            if(!current())return;
+            const policy=this.r.resourcePolicy;
+            if(policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('HDR IBL budget changed during upload');
+            this.publishCube(next);next.texture=null;
+            this.data.set(prepared.sh);this.dirty=false;this.iblAttempt=null;
+        }).catch(error=>{
+            if(current()){attempt.status='upload-failed';attempt.error=String(error.message??error);console.error('HDR IBL upload failed',error);}
+        }).finally(()=>{
+            if(next.texture&&this.resources.live.has(next.texture))this.resources.releaseAfterQueue(next.texture,error=>console.error(error));
+            if(this.iblRequest===request)this.iblRequest=null;
+            if(this.iblTask===task)this.iblTask=null;
+            if(this.iblAttempt===attempt&&(request.signal.aborted||attempt.status==='uploading'))this.iblAttempt=null;
+        });
+        this.iblTask=task;
+    }
+    prepare(){
+        if(this.skyPrepared?.reopenSky)this.updateHDRSky();
+        const sky=this.skyPrepared;
+        if(this.backgroundPrepared===null&&this.skyVisible){
+            if(!this.independentSky){
+                const next={};
+                try{
+                    this.stageCube(next,this.proceduralSource,32,null,false);
+                    this.independentSky=next;
+                }catch(error){
+                    if(next.texture)this.resources.releaseAfterQueue(next.texture,console.error);
+                    throw error;
+                }
+            }
+        }else if(this.backgroundPrepared!==undefined&&sky&&sky.videoSource===undefined&&this.skyVisible&&!sky.skyView)this.updateIndependentSky(sky);
+        else if(this.independentSky||this.independentSkyAttempt)this.releaseIndependentSky();
+        if(sky&&sky!==this.preparedHDR&&sky.skyView)releaseEnvironmentIBL(sky);
+        if(sky?.videoSource!==undefined&&sky!==this.preparedHDR){
+            if(!this.skyVisible)this.closeVideo(sky);else if(!sky.producer)this.reopenVideo(sky);
+        }
+        let lighting;
+        // Baked SH uses the same live lighting signature as imported lightmaps,
+        // excluding probe identity itself. Only transitions rewrite the existing uniform.
+        if(this.bakedProbeLighting){
+            const valid=this.enabled&&this.preparedHDR?.videoSource===undefined&&this.r.bakingLights!=='off'&&matchesBakeLighting(this.bakedProbeLighting,lighting=captureBakeLighting(this.r),true);
+            if(valid!==this.bakedProbesValid){this.bakedProbesValid=valid;this.probeOrigin=null;}
+        }
+        const dynamic=this.preparedHDR?.videoSource!==undefined;
+        if(dynamic){
+            const p=this.preparedHDR;
+            this.video=p.producer;
+            if(!this.enabled&&!(this.skyVisible&&sky===p)){this.releaseVideo();}
+            else if(!this.video)this.reopenVideo(p);
+            if(this.video&&this.enabled){
+                if(!this.video.ggx)this.video.ensureFilter();
+                if(this.video.ggx&&this.video.size!==this.size&&this.video.failedSize!==this.size){
+                    try{this.video.allocate(this.size);this.video.failedSize=null;}
+                    catch(error){
+                        this.video.failedSize=this.size;
+                        this.video.status='error';
+                        this.video.error=String(error.message??error);
+                        console.error('Video IBL allocation failed',error);
+                        if(!this.video.size)this.allocate(()=>[0,0,0],1);
+                    }
+                }
+            }else if(this.residentSize!==1||this.residentReloadable){this.video?.releaseScratch();this.allocate(()=>[0,0,0],1);}
+            this.dirty=false;
+        }
+        const needsCube=this.enabled||this.skyVisible&&this.backgroundPrepared===undefined&&!this.preparedHDR?.skyView;
+        const prepared=this.preparedHDR;
+        if(prepared?.reopenIBL&&this.iblAttempt&&(this.iblAttempt.prepared!==prepared||this.iblAttempt.size!==this.size)){
+            this.iblRequest?.abort();this.iblAttempt=null;
+            if(prepared.iblProfileSize!==this.size)releaseEnvironmentIBL(prepared);
+        }
+        const waitingForSky=!this.enabled&&this.skyVisible&&this.backgroundPrepared===undefined&&prepared?.reopenIBL&&prepared.background?.status==='loading';
+        if(dynamic){/* Dynamic producer encodes before the render graph. */}
+        else if(waitingForSky){
+            if(this.iblAttempt||prepared.iblProfileSize!==undefined){this.discardReloadableIBL();this.iblAttempt=null;}
+        }else if(!needsCube){
+            if(prepared?.reopenIBL&&(this.iblAttempt||prepared.iblProfileSize!==undefined)){this.discardReloadableIBL();this.iblAttempt=null;}
+            if(this.residentSize!==1||this.probeLayers?.some(Boolean)||this.residentReloadable){this.allocate(()=>[0,0,0],1);this.dirty=true;}
+        }else if(this.dirty||this.residentSize!==this.size){
+            if(prepared?.reopenIBL){
+                if(prepared.iblProfileSize===this.size)this.uploadHDRIBL(prepared,this.size);
+                else this.updateHDRIBL(prepared,this.size);
+            }else{this.allocate(this.source,this.size,prepared);this.data.set(prepared?.sh??diffuseSH(this.source));this.dirty=false;}
+        }
+        // SH coefficient alpha is unused by RGB lighting. Reuse it for weather even with IBL off.
+        const weather = this.weather.frame;
+        this.data[3] = weather?.wetness ?? 0;
+        this.data[7] = weather?.puddles ?? 0;
+        this.data[11] = weather?.snowCover ?? 0;
+        this.data[15] = weather?.clouds ?? 0;
+        this.data[19] = this.data[15] > 0 ? (this.weather.time % 3200) * .08 : 0;
+        this.data[31] = this.weather.processing?.cloudOctaves ?? 2;
+        // Periodic water waves are world-anchored across Floating Origin changes.
+        const origin=this.r?.world?.origin;this.data[23]=(origin?.[0]??0)%16;this.data[27]=(origin?.[2]??0)%16;
+        this.data[36]=this.enabled&&(!dynamic||!!this.video)?Math.max(0,this.intensity)*(this.weather.frame?.environmentScale??1):0;
+        this.data[37]=this.levels-1;
+        this.data[38]=this.skyVisible?(this.backgroundIntensity??this.intensity)*(this.weather.frame?.environmentScale??1):0;
+        this.data[39]=Number(this.enabled);
+        // Original environment parameters remain the only recurring upload when static.
+        if(this.probes){const origin=this.r.world.origin;if(this.probeOrigin!==origin||this.probesEnabled!==this.enabled){this.data.fill(0,40);const probes=this.enabled&&this.bakedProbesValid!==false?this.probes:[];this.data[40]=probes.length;
+            for(let i=0;i<probes.length;i++){
+                const p=probes[i],j=44+i*PROBE_WORDS;
+                const local=p.center.map((v,k)=>v-origin[k]);
+                if(!local.every(v=>Number.isFinite(Math.fround(v))))continue;
+                this.data.set(local,j);
+                this.data[j+3]=p.blendDistance;
+                this.data.set(p.halfExtent,j+4);
+                if(p.sh)this.data.set(p.sh,j+8);
+                this.data[j+44]=Number(!!p.sh);
+                this.data[j+45]=this.probeLayers[i]??0;
+            }
+            this.device.queue.writeBuffer(this.uniform,160,this.data.subarray(40));this.probeOrigin=origin;this.probesEnabled=this.enabled;}}
+        this.device.queue.writeBuffer(this.uniform,0,this.data.subarray(0,40));return lighting;}
+    inspectProbes(){
+        return {configured:this.probes.length,diffuse:this.enabled&&this.bakedProbesValid!==false?this.probes.filter(p=>p.sh).length:0,...(this.bakedProbeLighting?{bakedValid:this.bakedProbesValid}:{}),reflections:this.enabled?this.probeLayers.filter(Boolean).length:0,reflectionFallback:this.enabled?this.probes.filter(p=>p.reflection).length-this.probeLayers.filter(Boolean).length:0,reflectionBytes:this.enabled?this.bytes*this.probeLayers.filter(Boolean).length/(1+this.probeLayers.filter(Boolean).length):0};
+    }
+    bindings(sky=false){return [buf(this.uniform),sky?this.skyCubeView:this.view,this.sampler];}
+}
+export const skyWGSL=environmentType+CAMERA_TYPE+fogWGSL+/* wgsl */`
+struct CameraView { view:mat4x4f, grid:vec4u, projection:vec4f, viewport:vec4f }
+@group(0) @binding(0) var<uniform> c:CameraView;
+@group(0) @binding(1) var<uniform> env:Environment;
+@group(0) @binding(2) var sky:texture_cube_array<f32>;
+@group(0) @binding(3) var smp:sampler;
+@group(0) @binding(4) var<uniform> fogCamera:Camera;
+@group(0) @binding(5) var hdrSky:texture_2d<u32>;
+@group(0) @binding(6) var compressedSky:texture_2d<f32>;
+@group(0) @binding(7) var skySampler:sampler;
+// Interpolate decoded linear radiance, never the encoded RGBE exponent.
+fn hdrTexel(p:vec2i,dim:vec2i)->vec3f {
+ let q=vec2i((p.x%dim.x+dim.x)%dim.x,clamp(p.y,0,dim.y-1));
+ let v=textureLoad(hdrSky,q,0);
+ if(v.a==0u){return vec3f(0.0);}
+ return min(vec3f(v.rgb)*exp2(f32(v.a)-136.0),vec3f(65504.0));
+}
+fn hdrBackground(dir:vec3f,compressed:bool)->vec3f {
+ let uv=vec2f(atan2(dir.z,dir.x)/6.28318530718+0.5,acos(clamp(dir.y,-1.0,1.0))/3.14159265359);
+ if(compressed){return textureSampleLevel(compressedSky,skySampler,uv,0.0).rgb;}
+ let dim=vec2i(textureDimensions(hdrSky));
+ let pixel=uv*vec2f(dim)-0.5;let p=vec2i(floor(pixel));let t=fract(pixel);
+ return mix(mix(hdrTexel(p,dim),hdrTexel(p+vec2i(1,0),dim),t.x),mix(hdrTexel(p+vec2i(0,1),dim),hdrTexel(p+vec2i(1,1),dim),t.x),t.y);
+}
+struct Out { @builtin(position) pos:vec4f, @location(0) xy:vec2f }
+@vertex fn vs(@builtin(vertex_index) i:u32)->Out {let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));var o:Out;o.pos=vec4f(p[i],1.0,1.0);o.xy=p[i];return o;}
+// Periodic value noise keeps the sky drift continuous across the phase wrap.
+fn cloudHash(cell:vec2f)->f32 {
+ let p=fract(cell/256.0)*256.0;var q=fract(vec3f(p.x,p.y,p.x)*.1031);q+=vec3f(dot(q,q.yzx+vec3f(33.33)));return fract((q.x+q.y)*q.z);
+}
+fn cloudNoise(p:vec2f)->f32 {
+ let i=floor(p);let f=fract(p);let t=f*f*(vec2f(3.0)-2.0*f);
+ return mix(mix(cloudHash(i),cloudHash(i+vec2f(1,0)),t.x),mix(cloudHash(i+vec2f(0,1)),cloudHash(i+vec2f(1,1)),t.x),t.y);
+}
+@fragment fn fs(v:Out)->@location(0) vec4f {let ray=vec3f(v.xy/c.projection.xy,-1.0);let rot=mat3x3f(c.view[0].xyz,c.view[1].xyz,c.view[2].xyz);let dir=normalize(transpose(rot)*ray);var color:vec3f;
+ if(textureDimensions(compressedSky).x>1u){color=hdrBackground(dir,true);}else if(textureDimensions(hdrSky).x>1u){color=hdrBackground(dir,false);}else{color=textureSampleLevel(sky,smp,dir,0,0.0).rgb;}
+ color=min(color*env.params.z,vec3f(65504.0));
+ let cover=env.sh[3].w;
+ if(cover>0.0&&dir.y>.08){
+  let p=dir.xz*(3.0/max(dir.y,.15))+vec2f(env.sh[4].w);
+  var density=cloudNoise(p);
+  if(env.sh[7].w>=2.0){density=density*.7+cloudNoise(p*2.0+vec2f(17.0,31.0))*.3;}
+  if(env.sh[7].w>=3.0){density=density*.85+cloudNoise(p*4.0+vec2f(43.0,19.0))*.15;}
+  let opacity=smoothstep(.9-cover,1.1-cover,density)*min(1.0,cover*4.0)*smoothstep(.08,.23,dir.y);
+  let luminance=dot(color,vec3f(.2126,.7152,.0722));
+  color=mix(color,vec3f(luminance*(1.05+.85*density)),opacity);
+ }
+ color=mix(color,fogCamera.weatherFog.rgb,fogAmount(c.projection.w*length(ray),c.projection.w,fogCamera.weatherFog,fogCamera.weatherFogParams));
+ if(fogCamera.fogParams.x==1.0||fogCamera.fogParams.x==3.0){let amount=fogAmount(c.projection.w*length(ray),c.projection.w,fogCamera.fog,fogCamera.fogParams);color=mix(color,fogCamera.fog.rgb,amount);}return vec4f(color,1.0);}
+`;
+
+export const videoSkyWGSL=videoRadianceWGSL.replaceAll('@group(0)','@group(1)')+skyWGSL.replace(
+    'if(textureDimensions(compressedSky).x>1u){color=hdrBackground(dir,true);}else if(textureDimensions(hdrSky).x>1u){color=hdrBackground(dir,false);}else{color=textureSampleLevel(sky,smp,dir,0,0.0).rgb;}',
+    'color=videoRadiance(dir);');
+
+export const backgroundFields=freezeSchema({type:choice('solid',['solid','procedural','hdr','video']),color:color([.035,.055,.09,1]),asset:{value:'',assetKind:'environmentHDR'},intensity:number(1,0,64),videoLoop:{value:true},videoFrameRate:integer(0,0,60)});
+// Processing controls update cadence and prefilter samples; appearance is a separate authored choice.
+const ATMOSPHERE_PROCESSING=freezeSchema({performance:{hz:.5,samples:16},balanced:{hz:1,samples:32},realistic:{hz:2,samples:64}});
+const ATMOSPHERE_VISUAL=freezeSchema({normal:{turbidity:2,groundAlbedo:.2,rayleigh:1,mie:1,anisotropy:.76,hazeDensity:.002},cinematic:{turbidity:3.5,groundAlbedo:.25,rayleigh:1.15,mie:1.2,anisotropy:.8,hazeDensity:.006}});
+export const atmosphereFields=freezeSchema({
+    enabled:{value:false},sunSource:choice('directional',['directional','manual']),
+    cycleEnabled:{value:false},timeOfDay:number(12,0,24),dayDurationSeconds:number(600,0,864000),
+    sunElevation:number(35,5,90),sunAzimuth:number(0,-180,180),
+    processPreset:processPresetField,updateHz:manual(number(1,.1,4)),bakeSamples:manual(choice(64,[16,32,64])),
+    visualPreset:choice('normal',['normal','cinematic','manual']),hazeEnabled:{value:true},
+    turbidity:manual(number(2,1,8),'visualPreset'),groundAlbedo:manual(number(.2,0,1),'visualPreset'),
+    rayleigh:manual(number(1,0,4),'visualPreset'),mie:manual(number(1,0,4),'visualPreset'),
+    anisotropy:manual(number(.76,-.9,.9),'visualPreset'),hazeDensity:manual(number(.002,0,2),'visualPreset')
+});
+export function atmosphereProcessing(settings,policy){
+    const profile=resolveProcessPreset(settings.processPreset,policy);
+    return profile==='manual'?{hz:settings.updateHz,samples:settings.bakeSamples}:ATMOSPHERE_PROCESSING[profile];
+}
+export function atmosphereVisual(settings){return ATMOSPHERE_VISUAL[settings.visualPreset]??settings;}
+export function readAtmosphere(data={}){
+    if(!data||Object.getPrototypeOf(data)!==Object.prototype||Object.keys(data).some(key=>!Object.hasOwn(atmosphereFields,key)))throw Error('Invalid atmosphere settings');
+    return Object.fromEntries(Object.entries(atmosphereFields).map(([key,d])=>{
+        const value=Object.hasOwn(data,key)?data[key]:d.value;
+        if(!fieldValid(d,value))throw Error('Invalid atmosphere setting '+key);
+        return [key,value];
+    }));
+}
+export const lightingFields=freezeSchema({
+    mode:choice('ambient',['none','ambient','ibl']),
+    source:choice('background',['background','asset','procedural']),
+    asset:{value:'',assetKind:'environmentHDR'},
+    videoUpdateHz:integer(0,0,60),
+    color:color([.12,.14,.19]),
+    intensity:number(1,0,64),
+    processPreset:processPresetField,
+    cubeSize:manual(choice(IBL_SIZES[1],IBL_SIZES))
+});
+export const weatherFields=freezeSchema({
+    enabled:{value:false},
+    weatherPreset:choice('clear',Object.keys(WEATHER_PRESETS)),
+    processPreset:processPresetField,
+    rainCount:manual(integer(weatherQualityDefaults.rainCount,0,8192)),
+    snowCount:manual(integer(weatherQualityDefaults.snowCount,0,8192)),
+    cloudOctaves:manual(integer(weatherQualityDefaults.cloudOctaves,1,3))
+});
+
+export function applyEnvironmentSettings(r,settings,assets){
+    const {background:b,lighting:l,fog,weather,wind,atmosphere}=settings,e=r.environment;
+    e.configureAtmosphere?.(atmosphere);
+    const background=b.asset?assets.get(b.asset):null;
+    const source=l.source==='asset'?assets.get(l.asset):l.source==='procedural'?null:background;
+    if(e.setSources){
+        if(!source&&!e.preparedHDR&&e.source!==e.proceduralSource)e.useProcedural();
+        e.setSources(background,source);
+    }else if(source){if(e.preparedHDR!==source)e.usePreparedHDR(source);}else if(e.preparedHDR||e.source!==e.proceduralSource)e.useProcedural();
+    e.setVideoFrameRate?.(b.videoFrameRate);
+    if(e.enabled!==(l.mode==='ibl')&&e.probes?.some(p=>p.reflection))e.dirty=true;
+    e.enabled=l.mode==='ibl';e.background=b.type!=='solid';e.backgroundOnly=e.background;e.backgroundIntensity=b.intensity;
+    e.configureLightingQuality?.(l.processPreset,l.cubeSize);
+    if(source?.videoSource!==undefined){
+        source.authoredVideoHz=l.videoUpdateHz;source.videoOptions.loop=b.videoLoop;
+        if(e.video){e.video.media.video.loop=b.videoLoop;e.video.options.loop=b.videoLoop;}e.refreshLightingQuality();
+    }
+    if(background?.videoSource!==undefined){background.videoOptions.loop=b.videoLoop;if(background.producer){background.producer.options.loop=b.videoLoop;background.producer.media.video.loop=b.videoLoop;}}
+    e.ambient.color=l.color;e.ambient.intensity=l.mode==='ambient'?l.intensity:0;e.intensity=l.intensity;
+    r.clearColor=b.color;r.fog=fog;
+    e.weather.configureQuality(weather.processPreset,r.resourcePolicy,{rainCount:weather.rainCount,snowCount:weather.snowCount,cloudOctaves:weather.cloudOctaves});
+    if(weather.enabled)e.weather.transitionTo(weather.weatherPreset,{duration:0});else e.weather.disable();
+    e.wind.configure(wind);
+}
+
+=== src/renderer/environment-video.js ===
+import {buf,makeGroup} from '../gpu/bindings.js';
+
+// A native media element owns decoder buffers. No JS pixel arrays, persistent
+// derived files, or extra full-resolution GPU texture. SDR sRGB -> linear.
+export const videoRadianceWGSL=/* wgsl */`
+@group(0) @binding(0) var video:texture_external;
+@group(0) @binding(1) var videoSampler:sampler;
+fn videoRadiance(d:vec3f)->vec3f {
+ let uv=vec2f(atan2(d.z,d.x)/6.28318530718+0.5,acos(clamp(d.y,-1.0,1.0))/3.14159265359);
+ let dim=vec2f(textureDimensions(video));
+ let x=uv.x*dim.x-0.5;
+ // External textures clamp, so explicitly blend across the panorama seam.
+ let a=textureSampleBaseClampToEdge(video,videoSampler,vec2f(uv.x,uv.y)).rgb;
+ var c=a;
+ if(x<0.0||x>dim.x-1.0){
+  let l=textureSampleBaseClampToEdge(video,videoSampler,vec2f((dim.x-0.5)/dim.x,uv.y)).rgb;
+  let r=textureSampleBaseClampToEdge(video,videoSampler,vec2f(0.5/dim.x,uv.y)).rgb;
+  c=mix(l,r,fract(x));
+ }
+ return select(pow((max(c,vec3f(0.0))+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
+}`;
+const filterWGSL=videoRadianceWGSL+/* wgsl */`
+@group(0) @binding(2) var output:texture_storage_2d_array<rgba16float,write>;
+@group(0) @binding(3) var<uniform> roughness:vec4f;
+@group(0) @binding(4) var<storage,read_write> sh:array<vec4f,9>;
+fn direction(face:u32,p:vec2f)->vec3f {
+ let u=p.x;let v=p.y;
+ return normalize(array<vec3f,6>(vec3f(1,-v,-u),vec3f(-1,-v,u),vec3f(u,1,v),vec3f(u,-1,-v),vec3f(u,-v,1),vec3f(-u,-v,-1))[face]);
+}
+@compute @workgroup_size(8,8) fn ggx(@builtin(global_invocation_id) id:vec3u){
+ let dim=textureDimensions(output);if(any(id.xy>=dim)||id.z>=6u){return;}
+ let n=direction(id.z,2.0*(vec2f(id.xy)+0.5)/vec2f(dim)-1.0);
+ var c=vec3f(0.0);var weight=0.0;
+ if(roughness.x==0.0){c=videoRadiance(n);weight=1.0;}else{
+  var t:vec3f;if(abs(n.y)>=0.99){t=normalize(vec3f(0,-n.z,n.y));}else{t=normalize(vec3f(n.z,0,-n.x));}
+  let b=cross(n,t);let a=pow(roughness.x,4.0);
+  for(var i=0u;i<64u;i++){
+   let p=6.28318530718*(f32(i)+0.5)/64.0;let q=f32(reverseBits(i))*2.3283064365386963e-10;
+   let z=sqrt((1.0-q)/(1.0+(a-1.0)*q));let r=sqrt(max(0.0,1.0-z*z));let w=2.0*z*z-1.0;
+   if(w>0.0){c+=videoRadiance(normalize(n*w+t*(2.0*z*r*cos(p))+b*(2.0*z*r*sin(p))))*w;weight+=w;}
+  }
+ }
+ textureStore(output,vec2i(id.xy),i32(id.z),vec4f(c/max(weight,0.00001),1.0));
+}
+var<workgroup> shScratch:array<vec3f,64>;
+@compute @workgroup_size(64) fn diffuse(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+ let j=group.x;var c=vec3f(0.0);
+ for(var i=lane;i<2048u;i+=64u){
+  let y=1.0-2.0*(f32(i)+0.5)/2048.0;let phi=f32(i)*2.399963229728653;let r=sqrt(max(0.0,1.0-y*y));let x=r*cos(phi);let z=r*sin(phi);
+  let basis=array<f32,9>(0.2820947918,0.4886025119*y,0.4886025119*z,0.4886025119*x,1.092548431*x*y,1.092548431*y*z,0.3153915653*(3.0*z*z-1.0),1.092548431*x*z,0.5462742153*(x*x-y*y));
+  c+=videoRadiance(vec3f(x,y,z))*basis[j];
+ }
+ shScratch[lane]=c;workgroupBarrier();
+ for(var stride=32u;stride>0u;stride/=2u){if(lane<stride){shScratch[lane]+=shScratch[lane+stride];}workgroupBarrier();}
+ if(lane==0u){let k=select(select(0.25,2.0/3.0,j<4u),1.0,j==0u);sh[j]=vec4f(shScratch[0]*(12.56637061436/2048.0)*k,0.0);}
+}`;
+export function videoOptions({size=32,updateHz=2,loop=true}={}){
+ if(![32,64,128].includes(size)||!Number.isInteger(updateHz)||updateHz<1||updateHz>60||typeof loop!=='boolean')throw Error('Invalid video environment options');
+ return {size,updateHz,loop};
+}
+export function videoCubeBytes(size){let bytes=0;for(let n=size;n;n>>=1)bytes+=n*n*6*8;return bytes;}
+export async function openEnvironmentVideo(source,{signal,loop=true}={}){
+ signal?.throwIfAborted();
+ if(typeof document==='undefined'||typeof document.createElement!=='function')throw Error('Native video requires a browser');
+ if(!(source instanceof Blob)&&!(source instanceof URL)&&typeof source!=='string')throw Error('Expected video URL or Blob');
+ const video=document.createElement('video'),url=source instanceof Blob?URL.createObjectURL(source):String(source);
+ let closed=false;
+ const close=()=>{if(closed)return;closed=true;video.pause();video.removeAttribute('src');video.load();if(source instanceof Blob)URL.revokeObjectURL(url);};
+ video.muted=true;video.defaultMuted=true;video.playsInline=true;video.loop=loop;video.preload='auto';video.crossOrigin='anonymous';
+ try{
+  await new Promise((resolve,reject)=>{
+   const cleanup=()=>{clearTimeout(timer);video.removeEventListener('loadeddata',ready);video.removeEventListener('error',fail);signal?.removeEventListener('abort',abort);};
+   const ready=()=>{cleanup();resolve();},fail=()=>{cleanup();reject(Error('Video decode failed: '+(video.error?.message??'unsupported media')));},abort=()=>{cleanup();reject(signal.reason??Error('Video cancelled'));};
+   const timer=setTimeout(()=>{cleanup();reject(Error('Video first frame timeout'));},15000);
+   video.addEventListener('loadeddata',ready,{once:true});video.addEventListener('error',fail,{once:true});signal?.addEventListener('abort',abort,{once:true});video.src=url;
+  });
+  signal?.throwIfAborted();if(!video.videoHeight||video.videoWidth!==2*video.videoHeight)throw Error('Video panorama must be 2:1');
+  return {video,close};
+ }catch(error){close();throw error;}
+}
+
+// Only the dynamic producer differs from the static CPU baker. The renderer
+// consumes the same cube-array + SH uniform. Queue ordering permits in-place
+// writes before rendering, without a second cube or per-frame fences.
+export class VideoIBL {
+ constructor(env,media,options){this.env=env;this.media=media;this.options=options;this.lastTime=-Infinity;this.lastFrame=null;this.updates=0;this.status='ready';this.sampler=env.device.createSampler({magFilter:'linear',minFilter:'linear'});this.playRequested=false;
+  const v=media.video;this.frameRevision=0;this.onSeek=()=>{this.frameRevision++;};v.addEventListener('seeked',this.onSeek);
+  if(typeof v.requestVideoFrameCallback==='function'){const onFrame=()=>{if(this.status==='closed')return;this.frameRevision++;this.frameCallback=v.requestVideoFrameCallback(onFrame);};this.frameCallback=v.requestVideoFrameCallback(onFrame);}
+ }
+ async init(){const r=this.env.r,d=this.env.device;
+  r.videoFilterTask??=(async()=>{const module=await r.compileModule(filterWGSL,'Dynamic environment SH/GGX');const [ggx,diffuse]=await Promise.all([d.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'ggx'}}),d.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'diffuse'}})]);return {ggx,diffuse};})().catch(error=>{r.videoFilterTask=null;throw error;});
+  Object.assign(this,await r.videoFilterTask);
+ }
+ ensureFilter(){
+  if(this.ggx||this.filterPending||this.filterError||this.status==='closed')return;
+  this.filterPending=this.init().catch(error=>{this.filterError=String(error.message??error);this.error=this.filterError;this.status='error';console.error('Video IBL pipeline failed',error);}).finally(()=>{this.filterPending=null;});
+ }
+ allocate(size){
+  const e=this.env,r=e.resources,d=e.device,bytes=videoCubeBytes(size),levels=Math.log2(size)+1;
+  if(r.bytes+bytes+144+levels*16+(e.r.resourcePolicy?.pendingLODBytes??0)>(e.r.resourcePolicy?.plan.trackedTarget??Infinity))throw Error('Video IBL exceeds tracked GPU budget');
+  const next={};let sh;const params=[];
+  try{
+   next.texture=r.texture('environment video cube',{size:[size,size,6],format:'rgba16float',mipLevelCount:levels,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING},bytes);
+   next.view=next.texture.createView({dimension:'cube-array'});
+   sh=r.buffer('environment video SH',144,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+   for(let mip=0;mip<levels;mip++)params.push(r.buffer('environment video roughness',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,new Float32Array([mip/(levels-1),0,0,0])));
+   const views=params.map((_,mip)=>next.texture.createView({dimension:'2d-array',baseMipLevel:mip,mipLevelCount:1}));
+   this.releaseScratch();Object.assign(this,{sh,params,views,size,lastFrame:null,lastTime:-Infinity});
+   e.publishCube({...next,bytes,cubeFormat:'rgba16float',levels,residentSize:size,residentReloadable:true,probeLayers:e.probes.map(()=>0)});
+  }catch(error){for(const resource of [next.texture,sh,...params])if(resource)r.releaseAfterQueue(resource,console.error);throw error;}
+ }
+ releaseScratch(){const r=this.env.resources;for(const resource of [this.sh,...(this.params??[])])if(resource)r.releaseAfterQueue(resource,console.error);this.sh=null;this.params=null;this.views=null;this.size=0;this.diffuseGroup=null;this.diffuseLive=null;}
+ pause(){this.media.video.pause();this.playRequested=false;}
+ close(){if(this.status==='closed')return;this.status='closed';const v=this.media.video;if(this.frameCallback!==undefined)v.cancelVideoFrameCallback?.(this.frameCallback);v.removeEventListener('seeked',this.onSeek);this.releaseFrame();this.media.close();this.releaseScratch();this.external=null;this.diffuseGroup=null;this.diffuseLive=null;}
+ copySH(encoder){if(this.sh&&this.lastFrame!==null)for(let j=0;j<9;j++)encoder.copyBufferToBuffer(this.sh,j*16,this.env.uniform,j*16,12);}
+ releaseFrame(){this.heldFrame?.close();this.heldFrame=null;this.heldExternal=null;this.skyBindGroup=null;this.heldRevision=null;this.heldTime=-Infinity;}
+ prepare(encoder,time,{lighting=this.env.enabled,sky=this.env.skyVisible,frameRate=0}={}){
+  const e=this.env,v=this.media.video,d=e.device;this.external=null;
+  if(this.status==='closed')return;
+  if(v.error){this.status='error';this.error=v.error.message??'Video decode failed';if(lighting)this.copySH(encoder);return;}
+  const hold=sky&&typeof VideoFrame!=='undefined';
+  if(!hold)this.releaseFrame();
+  if(!lighting&&!sky){this.pause();return;}
+  if(!this.playRequested){this.playRequested=true;void v.play().catch(error=>{if(this.status!=='closed'&&this.playRequested){this.status='error';this.error=String(error.message??error);console.error('Environment video playback failed',error);}});}
+  if(v.seeking||v.readyState<2){if(!this.error)this.status='buffering';if(sky&&this.heldFrame)this.external=this.heldExternal;if(lighting)this.copySH(encoder);return;}
+  if(v.videoWidth!==2*v.videoHeight){this.status='error';this.error='Video dimensions changed';this.pause();if(lighting)this.copySH(encoder);return;}
+  const frame=this.frameCallback===undefined?v.currentTime:this.frameRevision+(v.getVideoPlaybackQuality?.().totalVideoFrames??0);
+  const due=lighting&&!!this.sh&&(this.lastFrame===null||frame!==this.lastFrame&&(time<this.lastTime||time-this.lastTime>=1/this.options.updateHz));
+  // The held background frame never throttles the independent IBL clock.
+  // Native playback may still decode all source frames.
+  let live;
+  if(due||sky&&!hold&&!frameRate)live=d.importExternalTexture({source:v,colorSpace:'srgb'});
+  if(sky){
+   if(!hold&&!frameRate){this.external=live;if(this.lastSkyRevision!==frame){this.skyUpdates=(this.skyUpdates??0)+1;this.lastSkyRevision=frame;}}
+   else if(!hold){this.status='error';this.error='Capped video requires VideoFrame';}
+   else{
+    if(!this.heldFrame||frame!==this.heldRevision&&(time<this.heldTime||(!frameRate||time-this.heldTime>=1/frameRate))){
+     let next;try{next=new VideoFrame(v);const external=d.importExternalTexture({source:next,colorSpace:'srgb'});this.releaseFrame();this.heldFrame=next;this.heldExternal=external;next=null;this.heldRevision=frame;this.heldTime=time;this.skyUpdates=(this.skyUpdates??0)+1;}catch(error){next?.close();this.status='error';this.error='Video frame capture failed: '+String(error.message??error);}
+    }
+    if(this.heldFrame)this.external=this.heldExternal;
+   }
+  }
+
+  if(due){
+   const pass=encoder.beginComputePass({label:'Dynamic environment SH/GGX'});
+   pass.setPipeline(this.ggx);
+   for(let mip=0;mip<this.params.length;mip++){
+    const n=this.size>>mip;pass.setBindGroup(0,makeGroup(d,this.ggx,0,[live,this.sampler,this.views[mip],buf(this.params[mip])]));pass.dispatchWorkgroups(Math.ceil(n/8),Math.ceil(n/8),6);
+   }
+   if(this.diffuseLive!==live||!this.diffuseGroup){
+    this.diffuseGroup=d.createBindGroup({layout:this.diffuse.getBindGroupLayout(0),entries:[{binding:0,resource:live},{binding:1,resource:this.sampler},{binding:4,resource:buf(this.sh)}]});
+    this.diffuseLive=live;
+   }
+   pass.setPipeline(this.diffuse);pass.setBindGroup(0,this.diffuseGroup);pass.dispatchWorkgroups(9);pass.end();
+   this.lastFrame=frame;this.lastTime=time;this.updates++;if(!this.error)this.status='resident';
+  }
+  if(!this.error&&!lighting)this.status='sky-only';
+  // CPU uploads weather in the unused alpha components of SH. Preserve them.
+  if(lighting)this.copySH(encoder);
+ }
+ report(){return {status:this.status,error:this.error,width:this.media.video.videoWidth,height:this.media.video.videoHeight,updateHz:this.options.updateHz,updates:this.updates,skyUpdates:this.skyUpdates??0,heldFrames:Number(!!this.heldFrame),bytes:this.size?videoCubeBytes(this.size)+144+16*(Math.log2(this.size)+1):0,decoderBytes:null};}
+}
+
+=== src/renderer/fog.js ===
+import {processPresetField,resolveProcessPreset} from '../gpu/resource-policy.js';
+import {number as numberField,choice,color,freezeSchema} from '../core/settings-schema.js';
+// Native fog, shared between geometry and sky. Distances for the distance mode
+// are fractions of the active camera far plane, not fixed world distances.
+import {MAX_WIND_ZONES,WIND_WORDS} from './wind.js';
+import {clamp} from '../core/math.js';
+export const CAMERA_BASE_BYTES=288, CAMERA_BYTES=CAMERA_BASE_BYTES+WIND_WORDS*4+32;
+export const CAMERA_TYPE=`struct WindZoneGPU { centerRadius:vec4f, velocity:vec4f }
+struct Camera { vp:mat4x4f, eye:vec4f, planes:array<vec4f,6>, sun:vec4f, sunColor:vec4f, ambient:vec4f, options:vec4u, fog:vec4f, fogParams:vec4f, timing:vec4f, windVelocity:vec4f, windPhase:vec4f, windOptions:vec4f, windZones:array<WindZoneGPU,${MAX_WIND_ZONES}>, weatherFog:vec4f, weatherFogParams:vec4f }`;
+export const FOG_MODES=Object.freeze({global:1,distance:2,dense:3});
+const number=(v,fallback)=>Number.isFinite(v)?v:fallback;
+// A preset seeds the optical controls. Changing the project budget never
+// changes an authored horizon or the independent climate layer.
+const fogProfiles = {
+    performance:{density:.002, dense:.035, start:.5},
+    balanced:{density:.004, dense:.055, start:.65},
+    realistic:{density:.006, dense:.075, start:.75}
+};
+export function fogPreset(mode='global', processPreset='global', policy) {
+    if (!Object.hasOwn(FOG_MODES, mode)) throw Error('Invalid fog mode');
+    // A scene can be normalized without a device, including on the server.
+    const inherited = processPreset === 'global' || processPreset === 'auto';
+    const resolved = inherited && !policy ? 'balanced' : resolveProcessPreset(processPreset, policy);
+    const profile = resolved === 'manual' ? fogProfiles.balanced : fogProfiles[resolved];
+    const dense = mode === 'dense';
+    return {
+        mode, processPreset,
+        color: dense ? [.48,.49,.47] : [.38,.46,.53],
+        density: dense ? profile.dense : profile.density,
+        start: profile.start, end:.97, intensity:1
+    };
+}
+export function fogUniform(fog,far,clear,sky){
+    const mode=fog.mode==='atmosphere'?4:FOG_MODES[fog.mode??'global']??1, intensity=fog.enabled?clamp(number(fog.intensity,1),0,1):0;
+    const start=clamp(number(fog.start,.65),0,.98),end=clamp(number(fog.end,.97),start+.001,1);
+    const color=(mode===2&&!sky?clear:fog.color??[.42,.48,.54]).slice(0,3).map(v=>Math.max(0,number(v,0)));
+    return {color:[...color,intensity>0?clamp(number(fog.density,.006),0,10):0],params:[intensity>0?mode:0,start*far,end*far,intensity]};
+}
+// Camera's distance and climate fog occupy independent, fixed uniform slots.
+// Keep both layers populated when weather and authored fog are enabled together.
+export function packCameraFog(cameraF, fogSettings, weather, haze, far, clearColor, skyVisible) {
+    const fog = fogUniform(fogSettings, far, clearColor, skyVisible);
+    cameraF.set(fog.color, 60);
+    cameraF.set(fog.params, 64);
+
+    const weatherOffset = (CAMERA_BYTES - 32) / 4;
+    const climateDensity = (weather?.fogDensity ?? 0) + (haze?.density ?? 0);
+    if (climateDensity > 0) {
+        const tint = weather?.fogDensity > 0 ? weather.fogColor : haze.color;
+        cameraF.set([tint[0], tint[1], tint[2], Math.min(10, climateDensity), 1, 0, far, 1], weatherOffset);
+    } else {
+        cameraF.fill(0, weatherOffset, weatherOffset + 8);
+    }
+    return fog;
+}
+
+export function fogAmount(distance,depth,color,params){const [mode,start,end,intensity]=params;let a=0;const x=Math.max(0,distance)*color[3];if(mode===1||mode===4)a=1-Math.exp(-x);else if(mode===2){const t=clamp((depth-start)/Math.max(.0001,end-start),0,1);a=t*t*(3-2*t);}else if(mode===3)a=1-Math.exp(-x*x);return a*intensity;}
+export const fogWGSL=`
+fn fogAmount(distance:f32,depth:f32,color:vec4f,params:vec4f)->f32 {
+ var amount=0.0;
+ if(params.x==1.0||params.x==4.0){amount=1.0-exp(-distance*color.w);}
+ else if(params.x==2.0){amount=smoothstep(params.y,params.z,depth);}
+ else if(params.x==3.0){let optical=distance*color.w;amount=1.0-exp(-optical*optical);}
+ return amount*params.w;
+}`;
+
+const fog=fogPreset('global','balanced');
+export const fogFields=freezeSchema({
+    enabled:{value:false},
+    mode:choice(fog.mode,Object.keys(FOG_MODES)),
+    processPreset:processPresetField,
+    color:color(fog.color),
+    density:numberField(fog.density,0,10),
+    start:numberField(fog.start,0,.98),
+    end:numberField(fog.end,.001,1),
+    intensity:numberField(1,0,1)
+});
+
+=== src/renderer/gaussian-radix.js ===
+// Stable LSD radix sort, 4 bits per pass. One histogram per 256 records;
+// scan the group histograms in digit-major order, then scatter disjoint ranks.
+export const SPLAT_RADIX_GROUP=256,SPLAT_RADIX_BINS=16,SPLAT_RADIX_PASSES=8;
+export const splatRadixStages=Object.freeze(Array.from({length:SPLAT_RADIX_PASSES},(_,i)=>i*4));
+export const gaussianSortWGSL=/* wgsl */`
+struct Key { depth:u32,index:u32 }
+struct RadixParams { groups:u32,shift:u32,pad:vec2u }
+@group(0) @binding(0) var<storage,read> src:array<Key>;
+@group(0) @binding(1) var<storage,read_write> dst:array<Key>;
+@group(0) @binding(2) var<storage,read_write> histogram:array<u32>;
+@group(0) @binding(3) var<uniform> p:RadixParams;
+var<workgroup> bins:array<atomic<u32>,16>;
+var<workgroup> totals:array<u32,256>;
+var<workgroup> masks:array<atomic<u32>,128>;
+fn digit(key:Key)->u32{return (key.depth>>p.shift)&15u;}
+@compute @workgroup_size(256)
+fn countDigits(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u){
+ if(lane<16u){atomicStore(&bins[lane],0u);}
+ workgroupBarrier();
+ atomicAdd(&bins[digit(src[group.x*256u+lane])],1u);
+ workgroupBarrier();
+ if(lane<16u){histogram[lane*p.groups+group.x]=atomicLoad(&bins[lane]);}
+}
+// Each lane scans one contiguous section of one digit. Prefixing the 256
+// section totals gives both the global digit base and all group offsets.
+@compute @workgroup_size(256)
+fn scanDigits(@builtin(local_invocation_index) lane:u32){
+ let d=lane/16u;let span=(p.groups+15u)/16u;
+ let start=min((lane%16u)*span,p.groups);let end=min(start+span,p.groups);
+ var sum=0u;
+ for(var block=start;block<end;block++){let i=d*p.groups+block;let n=histogram[i];histogram[i]=sum;sum+=n;}
+ totals[lane]=sum;
+ workgroupBarrier();
+ var offset=0u;
+ for(var i=0u;i<lane;i++){offset+=totals[i];}
+ for(var block=start;block<end;block++){let i=d*p.groups+block;histogram[i]+=offset;}
+}
+// A bit mask per digit and 32-lane segment supplies a deterministic local
+// rank using population counts. No subgroup extensions or atomic scatter order.
+@compute @workgroup_size(256)
+fn scatterDigits(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u){
+ if(lane<128u){atomicStore(&masks[lane],0u);}
+ workgroupBarrier();
+ let key=src[group.x*256u+lane];let d=digit(key);
+ let word=lane/32u;let bit=lane%32u;let base=d*8u;
+ atomicOr(&masks[base+word],1u<<bit);
+ workgroupBarrier();
+ var rank=0u;
+ for(var w=0u;w<word;w++){rank+=countOneBits(atomicLoad(&masks[base+w]));}
+ rank+=countOneBits(atomicLoad(&masks[base+word])&((1u<<bit)-1u));
+ dst[histogram[d*p.groups+group.x]+rank]=key;
+}
+`;
+
+// Dispatch boundaries make each histogram/scan/scatter visible to the next
+// stage. Eight even ping-pong passes leave the sorted keys in the input buffer.
+export function encodeSplatRadix(pass,pipelines,sortGroups,alignment,groups){
+ for(let i=0;i<splatRadixStages.length;i++){
+  pass.setPipeline(pipelines.countDigits);pass.setBindGroup(0,sortGroups[i&1],[i*alignment]);pass.dispatchWorkgroups(groups);
+  pass.setPipeline(pipelines.scanDigits);pass.dispatchWorkgroups(1);
+  pass.setPipeline(pipelines.scatterDigits);pass.dispatchWorkgroups(groups);
+ }
+}
+
+=== src/renderer/gaussian-splat.js ===
+import {CAMERA_TYPE,fogWGSL} from './fog.js';
+import {shadowSampling} from './shaders.js';
+import {buf,makeGroup} from '../gpu/bindings.js';
+import {sphereVisible,frustumPlanes,matrixScaleBound} from '../core/math.js';
+import {resolveProcessPreset} from '../gpu/resource-policy.js';
+import {SPLAT_WORDS,SPLAT_DISTANCE_LEVELS,SPLAT_ANTIALIAS_FLAG} from '../assets/gaussian-splat.js';
+import {gaussianSplatSettings,splatModelMatrix} from './gaussian-splat-settings.js';
+import {gaussianSortWGSL,splatRadixStages,encodeSplatRadix,SPLAT_RADIX_GROUP,SPLAT_RADIX_BINS} from './gaussian-radix.js';
+// Native compact input, GPU covariance projection, exact global depth-key sort
+// and indirect draw. All active assets share one transparent splat batch.
+const RECORD_WORDS=SPLAT_WORDS+1,PROJECTED_BYTES=48,ACTOR_WORDS=24;
+// Profile ceilings, not guarantees. Native buffer/device/scene budgets further
+// constrain them. Large captures can retain the full source on capable GPUs.
+export const SPLAT_LIMITS=Object.freeze({
+ small:Object.freeze({performance:65536,balanced:131072,realistic:262144}),
+ medium:Object.freeze({performance:131072,balanced:262144,realistic:524288}),
+ large:Object.freeze({performance:262144,balanced:1048576,realistic:2097152})
+});
+const KEY_BYTES=8,HISTOGRAM_BYTES=SPLAT_RADIX_BINS*4;
+const FRAME_SLOT_BYTES=RECORD_WORDS*4+PROJECTED_BYTES+2*KEY_BYTES+HISTOGRAM_BYTES/SPLAT_RADIX_GROUP;
+const roundSlots=n=>Math.ceil(n/SPLAT_RADIX_GROUP)*SPLAT_RADIX_GROUP;
+const floorSlots=n=>Math.max(0,Math.floor(n/SPLAT_RADIX_GROUP)*SPLAT_RADIX_GROUP);
+export function splatWorkingBytes(capacity,actors,alignment){return capacity*FRAME_SLOT_BYTES+actors*ACTOR_WORDS*4+splatRadixStages.length*alignment+32;}
+export function splatBudget({profile,tier,freeBytes,limits,actors=1,currentCapacity=0,actorCapacity=0}){
+ const alignment=limits.minUniformBufferOffsetAlignment??256,ceiling=(SPLAT_LIMITS[tier]??SPLAT_LIMITS.medium)[profile]??SPLAT_LIMITS.medium.balanced;
+ const binding=Math.min(limits.maxStorageBufferBindingSize??134217728,limits.maxBufferSize??268435456);
+ if(actors*ACTOR_WORDS*4>binding)return 0;
+ const deviceCap=floorSlots(Math.min(binding/PROJECTED_BYTES,binding/(RECORD_WORDS*4),(limits.maxComputeWorkgroupsPerDimension??65535)*128));
+ const possible=floorSlots((freeBytes-splatWorkingBytes(0,actors,alignment))/FRAME_SLOT_BYTES);
+ return Math.max(0,Math.min(ceiling,deviceCap,Math.max(possible,actorCapacity>=actors?currentCapacity:0)));
+}
+
+const shared=/* wgsl */`
+${CAMERA_TYPE}
+struct Actor { model:mat4x4f, wind:vec4f, options:vec4f }
+struct Projected { clip:vec4f, axes:vec4f, color:vec4f }
+struct Key { depth:u32, index:u32 }
+struct DrawArgs { vertices:u32, instances:atomic<u32>, firstVertex:u32, firstInstance:u32 }
+struct Params { count:u32, capacity:u32, width:f32, height:f32 }
+@group(0) @binding(0) var<uniform> camera:Camera;
+@group(0) @binding(1) var<storage,read> packed:array<u32>;
+@group(0) @binding(2) var<storage,read> actors:array<Actor>;
+fn signed16(x:u32)->f32{return f32(bitcast<i32>(x<<16u)>>16);}
+fn rotate(q:vec4f,v:vec3f)->vec3f{return v+2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
+fn worldCenter(j:u32,a:Actor)->vec3f{
+ let p=vec3f(bitcast<f32>(packed[j]),bitcast<f32>(packed[j+1u]),bitcast<f32>(packed[j+2u]));
+ let weight=f32(packed[j+4u]>>16u)/65535.0;
+ let pos=(a.model*vec4f(p,1.0)).xyz;
+ return pos+a.wind.xyz*weight*(0.65+0.35*sin(dot(pos,vec3f(0.83,0.21,0.57))+a.wind.w));
+}
+fn axes(j:u32,a:Actor)->mat3x3f{
+ let q=normalize(unpack4x8snorm(packed[j+5u]));
+ let s=exp(vec3f(signed16(packed[j+3u]),signed16(packed[j+3u]>>16u),signed16(packed[j+4u]))/1024.0);
+ return mat3x3f((a.model*vec4f(rotate(q,vec3f(s.x,0,0)),0)).xyz,(a.model*vec4f(rotate(q,vec3f(0,s.y,0)),0)).xyz,(a.model*vec4f(rotate(q,vec3f(0,0,s.z)),0)).xyz);
+}
+// Jacobian is evaluated only where the Gaussian's 3-sigma depth support
+// stays in front of the eye. Perspective linearization is invalid otherwise.
+struct Projection { covariance:vec3f, determinant:f32, valid:bool }
+fn screenCovariance(vp:mat4x4f,clip:vec4f,basis:mat3x3f,pixelScale:vec2f)->Projection{
+ let x=vp*vec4f(basis[0],0);let y=vp*vec4f(basis[1],0);let z=vp*vec4f(basis[2],0);
+ let depthVariance=dot(vec3f(x.w,y.w,z.w),vec3f(x.w,y.w,z.w));
+ if(clip.w<=0.00001||clip.w*clip.w<=9.0*depthVariance){return Projection(vec3f(0),0.0,false);}
+ let inv=1.0/clip.w;let ndc=clip.xy*inv;
+ let dx=vec3f(x.x-ndc.x*x.w,y.x-ndc.x*y.w,z.x-ndc.x*z.w)*(inv*pixelScale.x);
+ let dy=vec3f(x.y-ndc.y*x.w,y.y-ndc.y*y.w,z.y-ndc.y*z.w)*(inv*pixelScale.y);
+ // Reject non-finite/unrepresentably large derivatives before squaring.
+ if(!(all(abs(dx)<vec3f(1e8))&&all(abs(dy)<vec3f(1e8)))){return Projection(vec3f(0),0.0,false);}
+ let area=cross(dx,dy);
+ return Projection(vec3f(dot(dx,dx),dot(dx,dy),dot(dy,dy)),dot(area,area),true);
+}
+// Stable minor eigenvalue from determinant, not the cancellation-prone
+// subtraction of two almost equal eigenvalues for thin, rotated splats.
+fn ellipse(c:vec3f,det:f32)->vec4f{
+ let mid=(c.x+c.z)*0.5;let spread=length(vec2f((c.x-c.z)*0.5,c.y));
+ let major=max(mid+spread,1e-16);let minor=max(det/major,1e-16);
+ var direction=vec2f(1,0);if(abs(c.y)>1e-16){let v=select(vec2f(c.y,major-c.x),vec2f(major-c.z,c.y),c.x>=c.z);direction=normalize(v);}else if(c.z>c.x){direction=vec2f(0,1);}
+ return vec4f(direction*sqrt(major)*3.0,vec2f(-direction.y,direction.x)*sqrt(minor)*3.0);
+}
+`;
+export const gaussianProjectWGSL=shared+shadowSampling.replaceAll('@group(2)','@group(1)')+fogWGSL+/* wgsl */`
+fn applyWeatherFog(color:vec3f,distance:f32,depth:f32)->vec3f {
+ let amount=fogAmount(distance,depth,camera.weatherFog,camera.weatherFogParams);
+ return mix(color,camera.weatherFog.rgb,amount);
+}
+
+@group(0) @binding(3) var<storage,read_write> projected:array<Projected>;
+@group(0) @binding(4) var<storage,read_write> keys:array<Key>;
+@group(0) @binding(5) var<storage,read_write> args:DrawArgs;
+@group(0) @binding(6) var<uniform> params:Params;
+@compute @workgroup_size(128) fn project(@builtin(global_invocation_id) gid:vec3u){
+ let i=gid.x;if(i>=params.capacity){return;}keys[i]=Key(0xffffffffu,i);if(i>=params.count){return;}
+ let j=i*9u;let a=actors[packed[j+8u]];let color=unpack4x8unorm(packed[j+6u]);if(color.a<0.004){return;}
+ let p=worldCenter(j,a);let clip=camera.vp*vec4f(p,1.0);if(clip.w<=0.00001||clip.z<0.0||clip.z>clip.w){return;}
+ let basis=axes(j,a);let pixelScale=vec2f(params.width,params.height)*0.5;
+ let projection=screenCovariance(camera.vp,clip,basis,pixelScale);if(!projection.valid){return;}
+ var cov=projection.covariance;let det=projection.determinant;
+ let antialiased=(packed[j+7u]&${SPLAT_ANTIALIAS_FLAG}u)!=0u;
+ let dilation=select(0.3,0.1,antialiased);
+ let filteredDet=det+dilation*(cov.x+cov.z)+dilation*dilation;
+ cov.x+=dilation;cov.z+=dilation;
+ var opacity=color.a;if(antialiased){opacity*=sqrt(det/max(filteredDet,1e-30));}if(opacity<0.004){return;}
+ // Cull by integrated screen contribution only for lower presets.
+ if(a.options.w>0.0&&opacity*sqrt(filteredDet)*6.2831853<a.options.w){return;}
+ let pixelShape=ellipse(cov,filteredDet);let shape=pixelShape/vec4f(pixelScale,pixelScale);
+ let extent=abs(shape.xy)+abs(shape.zw);
+ if(any(abs(clip.xy/clip.w)-extent>vec2f(1.0))){return;}
+ var rgb=pow(color.rgb,vec3f(2.2));
+ if(a.options.x>0.5||a.options.y>0.5){
+  let src=unpack4x8snorm(packed[j+7u]);var n:vec3f;
+  if((packed[j+7u]&0x7f000000u)!=0u){let m=a.model;n=cross(m[1].xyz,m[2].xyz)*src.x+cross(m[2].xyz,m[0].xyz)*src.y+cross(m[0].xyz,m[1].xyz)*src.z;}else{
+   let lens=vec3f(dot(basis[0],basis[0]),dot(basis[1],basis[1]),dot(basis[2],basis[2]));
+   n=cross(basis[1],basis[2]);if(lens.y<lens.x&&lens.y<=lens.z){n=cross(basis[2],basis[0]);}else if(lens.z<lens.x&&lens.z<lens.y){n=cross(basis[0],basis[1]);}
+  }
+  n=n*inverseSqrt(max(dot(n,n),1e-30));if(dot(n,camera.eye.xyz-p)<0.0){n=-n;}
+  let l=-camera.sun.xyz;var shade=1.0;if(a.options.y>0.5){shade=sunShadowFactor(camera.options.z,p,n,l);}
+  if(a.options.x>0.5){rgb*=camera.ambient.rgb+camera.sunColor.rgb*camera.sun.w*max(0.0,dot(n,l))*shade;}else{rgb*=shade;}
+ }
+ rgb=applyWeatherFog(rgb,distance(camera.eye.xyz,p),clip.w);
+ rgb=mix(rgb,camera.fog.rgb,fogAmount(distance(camera.eye.xyz,p),clip.w,camera.fog,camera.fogParams));
+ projected[i]=Projected(clip,shape,vec4f(rgb,opacity));keys[i]=Key(~bitcast<u32>(clip.w),i);atomicAdd(&args.instances,1u);
+}`;
+export const gaussianDrawWGSL=/* wgsl */`
+struct Projected { clip:vec4f, axes:vec4f, color:vec4f }
+struct Key { depth:u32,index:u32 }
+@group(0) @binding(0) var<storage,read> projected:array<Projected>;
+@group(0) @binding(1) var<storage,read> keys:array<Key>;
+struct Out { @builtin(position) clip:vec4f,@location(0) uv:vec2f,@location(1) color:vec4f }
+@vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Out{
+ let a=projected[keys[i].index];let corners=array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(-1,1),vec2f(-1,1),vec2f(1,-1),vec2f(1,1));let uv=corners[v];
+ let offset=a.axes.xy*uv.x+a.axes.zw*uv.y;return Out(a.clip+vec4f(offset*a.clip.w,0,0),uv,a.color);
+}
+@fragment fn fs(v:Out)->@location(0) vec4f{
+ let r=dot(v.uv,v.uv);if(r>1.0){discard;}let alpha=min(0.995,v.color.a*exp(-4.5*r));if(alpha<0.004){discard;}return vec4f(v.color.rgb*alpha,alpha);
+}`;
+export const gaussianShadowWGSL=shared+/* wgsl */`
+struct ShadowOut { @builtin(position) clip:vec4f,@location(0) uv:vec2f,@location(1) opacity:f32 }
+@vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->ShadowOut{
+ let j=i*9u;let a=actors[packed[j+8u]];let alpha=unpack4x8unorm(packed[j+6u]).a;
+ if(a.options.z<0.5||alpha<0.35){return ShadowOut(vec4f(2,2,2,1),vec2f(0),0.0);}
+ let p=worldCenter(j,a);let clip=camera.vp*vec4f(p,1);if(clip.w<=0.00001){return ShadowOut(vec4f(2,2,2,1),vec2f(0),0.0);}
+ let projection=screenCovariance(camera.vp,clip,axes(j,a),vec2f(1));if(!projection.valid){return ShadowOut(vec4f(2,2,2,1),vec2f(0),0.0);}let shape=ellipse(projection.covariance,projection.determinant);let corners=array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(-1,1),vec2f(-1,1),vec2f(1,-1),vec2f(1,1));let uv=corners[v];
+ return ShadowOut(clip+vec4f((shape.xy*uv.x+shape.zw*uv.y)*clip.w,0,0),uv,alpha);
+}
+@fragment fn fs(v:ShadowOut){if(v.opacity*exp(-4.5*dot(v.uv,v.uv))<0.35){discard;}}
+`;
+export function selectSplatPages(pages,m,eye,planes,pixelScale,profile,lod,windResponse=0){
+ const scale=matrixScaleBound(m);const targetSpacing=profile==='performance'?1.1:profile==='realistic'?.45:.7,out=[];
+ for(const page of pages){const [x,y,z]=page.center,center=[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14]],radius=page.radius*scale+windResponse;
+  if(planes&&!sphereVisible(planes,center,radius+1e-4*(1+radius)))continue;
+  const distance=Math.hypot(center[0]-eye[0],center[1]-eye[1],center[2]-eye[2]);const lodRadius=Math.max(page.extent*.5,1e-5)*scale+windResponse,pixels=lodRadius*pixelScale/Math.max(distance-lodRadius,.01);
+  const n=page.count??page.levels[0].length/SPLAT_WORDS;
+  const spacing=pixels/Math.sqrt(n);
+  const level=lod?Math.min(SPLAT_DISTANCE_LEVELS-1,page.levels.length-1,Math.max(0,Math.floor(2*Math.log2(targetSpacing/Math.max(spacing,.001))))):0;
+  out.push({page,level,distance,center,pixels});
+ }return out;
+}
+// Preserve visible spatial coverage before refining nearby pages. Distance LOD
+// is unchanged when affordable. Additional coarse levels are only used under
+// count pressure. Off-camera shadow-only pages use the remaining budget.
+export function planSplatPages(pages,limit){
+ const selected=[];let count=0;
+ const cost=(p,l)=>p.page.levels[l].length/SPLAT_WORDS;
+ for(const shadowOnly of [false,true]){
+  const group=pages.filter(p=>!!p.shadowOnly===shadowOnly);
+  let desired=0;for(const p of group)desired+=cost(p,p.level);
+  if(desired<=limit-count){for(const p of group)selected.push({...p,chosenLevel:p.level});count+=desired;continue;}
+  const start=selected.length;
+  for(const p of group){const level=p.lod===false?p.level:p.page.levels.length-1,n=cost(p,level);if(n>limit-count)continue;selected.push({...p,chosenLevel:level});count+=n;}
+  // Refine one step per page in near-first order; each step is bounded and
+  // can never evict a previously admitted region.
+  let refined=true;while(refined&&count<limit){refined=false;for(let i=start;i<selected.length;i++){const p=selected[i],l=p.chosenLevel;if(l<=p.level)continue;const delta=cost(p,l-1)-cost(p,l);if(delta>limit-count)continue;p.chosenLevel--;count+=delta;refined=true;}}
+ }
+ return selected;
+}
+export function splatAssetBounds(pages){
+ const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+ for(const p of pages)for(let k=0;k<3;k++){low[k]=Math.min(low[k],p.center[k]-p.radius);high[k]=Math.max(high[k],p.center[k]+p.radius);}
+ return {low,high};
+}
+// Framing is an editor convenience, not a visibility bound. Ignore isolated
+// outlier pages when zooming to a large dense capture; never discard their data.
+export function splatFramingBounds(pages){
+ const bounds=splatAssetBounds(pages);if(pages.length<64)return bounds;
+ const weight=p=>p.count??p.levels[0].length/SPLAT_WORDS,total=pages.reduce((n,p)=>n+weight(p),0),low=[],high=[];
+ for(let k=0;k<3;k++){
+  const ordered=[...pages].sort((a,b)=>a.center[k]-b.center[k]);let n=0;
+  for(const p of ordered){n+=weight(p);if(n>=total*.02){low[k]=p.center[k];break;}}
+  n=0;for(let i=ordered.length-1;i>=0;i--){const p=ordered[i];n+=weight(p);if(n>=total*.02){high[k]=p.center[k];break;}}
+  const padding=Math.max(.05,(high[k]-low[k])*.1);low[k]-=padding;high[k]+=padding;
+ }
+ return {low,high};
+}
+export class GaussianSplatRenderer{
+ constructor(r){this.r=r;this.imports=new Map();this.splatMatrices=new WeakMap();this.assets=new Map();this.stats={splatDraws:0,splatDispatches:0};this.count=0;this.selection=[];this.resident=new Map();this.pending=new Map();this.wanted=new Set();this.streamErrors=new Map();}
+ get sourceBytes(){let n=0;for(const a of this.assets.values())n+=a.bytes;for(const x of this.resident.values())n+=x.data.byteLength;return n;}
+ get cpuBytes(){return (this.actorData?.byteLength??0)+(this.inputData?.byteLength??0);}
+ async init(){if(this.pipeline)return;if(this.initializing)return this.initializing;const r=this.r,d=r.device;
+  this.initializing=(async()=>{const module=async(code,label)=>{const m=d.createShaderModule({code,label});const info=await m.getCompilationInfo();const errors=info.messages.filter(x=>x.type==='error');if(errors.length)throw Error(label+': '+errors.map(x=>x.message).join('; '));return m;};
+   const [proj,sort,draw,shadow]=await Promise.all([module(gaussianProjectWGSL,'Gaussian projection'),module(gaussianSortWGSL,'Gaussian sort'),module(gaussianDrawWGSL,'Gaussian draw'),module(gaussianShadowWGSL,'Gaussian shadow')]);
+   const sortLayout=d.createBindGroupLayout({entries:[
+    {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},
+    {binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},
+    {binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},
+    {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform',hasDynamicOffset:true,minBindingSize:16}}
+   ]});const layout=d.createPipelineLayout({bindGroupLayouts:[sortLayout]});
+   const compute=entryPoint=>d.createComputePipelineAsync({layout,compute:{module:sort,entryPoint}});
+   const [project,countDigits,scanDigits,scatterDigits,pipeline,shadowPipeline]=await Promise.all([d.createComputePipelineAsync({layout:'auto',compute:{module:proj,entryPoint:'project'}}),compute('countDigits'),compute('scanDigits'),compute('scatterDigits'),d.createRenderPipelineAsync({layout:'auto',vertex:{module:draw,entryPoint:'vs'},fragment:{module:draw,entryPoint:'fs',targets:[{format:'rgba16float',blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha',operation:'add'},alpha:{srcFactor:'zero',dstFactor:'one',operation:'add'}}}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth32float',depthWriteEnabled:false,depthCompare:'less'}}),d.createRenderPipelineAsync({layout:'auto',vertex:{module:shadow,entryPoint:'vs'},fragment:{module:shadow,entryPoint:'fs',targets:[]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'less'}})]);
+   if(r.disposed)throw Error('Gaussian renderer disposed');Object.assign(this,{project,countDigits,scanDigits,scatterDigits,pipeline,shadowPipeline,sortLayout});
+  })();try{await this.initializing;}finally{this.initializing=null;}
+ }
+ abortImports(reason){for(const work of this.imports.values())work.abort(reason);}
+ async register(id,asset,signal){
+  if(asset.kind!=='gaussianSplat')throw Error('Invalid Gaussian asset');
+  await this.init();
+  signal?.throwIfAborted();
+  if(this.r.disposed)throw Error('Gaussian renderer disposed');
+  if(this.assets.has(id))throw Error('Duplicate Gaussian asset');
+  // Another import may have committed while this one was decoding.
+  if(asset.bytes>this.r.resourcePolicy.streamingSourceBudget(this.sourceBytes))throw Error('Gaussian asset exceeds source budget');
+  asset.bounds=splatAssetBounds(asset.pages);
+  asset.framingBounds=splatFramingBounds(asset.pages);
+  this.assets.set(id,asset);
+  return asset;
+ }
+ unregister(id){
+  const asset=this.assets.get(id);
+  if(!asset)return;
+  asset.close?.();
+  this.assets.delete(id);
+  this.streamErrors.delete(asset);
+  for(const [level,owner] of this.pending)if(owner===asset){this.pending.delete(level);this.wanted.delete(level);}
+  for(const [level,entry] of this.resident)if(entry.asset===asset)this.resident.delete(level);
+  this.selection=[];
+  if(!this.assets.size)this.release();
+ }
+ async requestPage(asset,page,descriptor){
+  this.pending.set(descriptor,asset);
+  try{
+   const data=await asset.readPage(page,descriptor);
+   if(!this.wanted.has(descriptor)||!this.pending.has(descriptor))return;
+   const available=this.r.resourcePolicy?.streamingSourceBudget(this.sourceBytes)??Infinity;
+   if(data.byteLength>available)throw Error('Gaussian page exceeds remaining source budget');
+   this.resident.set(descriptor,{asset,data});
+  }catch(error){
+   if(this.pending.has(descriptor))this.streamErrors.set(asset,error);
+  }finally{
+   this.pending.delete(descriptor);
+  }
+ }
+ pageData(asset,page,level){
+  const descriptor=page.levels[level];
+  if(!asset.readPage)return descriptor;
+  this.wanted.add(descriptor);
+  const current=this.resident.get(descriptor);
+  if(current)return current.data;
+  if(this.streamErrors.has(asset))throw this.streamErrors.get(asset);
+  if(!this.pending.has(descriptor)&&this.pending.size<2)void this.requestPage(asset,page,descriptor);
+  // Keep the last resident LOD while the requested page is loading.
+  for(const alternative of page.levels){
+   const old=this.resident.get(alternative);
+   if(old){this.wanted.add(alternative);return old.data;}
+  }
+  return null;
+ }
+ retire(b){if(b)this.r.resources.releaseAfterQueue(b,console.error);}
+ release(){for(const b of Object.values(this.buffers??{}))this.retire(b);this.buffers=null;this.actorData=null;this.inputData=null;this.capacity=0;this.actorCapacity=0;this.sortCount=0;this.selection=[];this.count=0;this.projectGroup=null;this.sortGroups=null;this.drawGroup=null;this.shadowGroup=null;this.shadowView=null;this.shadowGroups=new Map();}
+ allocate(capacity,actors){const r=this.r,d=r.device,u=GPUBufferUsage;
+  if(this.capacity>=capacity&&this.actorCapacity>=actors)return false;
+  const alignment=d.limits.minUniformBufferOffsetAlignment??256,bytes=splatWorkingBytes(capacity,actors,alignment);
+  // Old buffers still count until their GPU fence; admission includes them.
+  if(r.resources.bytes+r.resourcePolicy.pendingLODBytes+bytes>r.resourcePolicy.plan.trackedTarget)throw Error('Gaussian GPU working set exceeds resource budget');
+  this.release();const b={};
+  try{const make=(name,size,usage,data)=>b[name]=r.resources.buffer('Gaussian '+name,size,usage,data);
+   make('input',capacity*RECORD_WORDS*4,u.STORAGE|u.COPY_DST);make('actors',actors*ACTOR_WORDS*4,u.STORAGE|u.COPY_DST);make('projected',capacity*PROJECTED_BYTES,u.STORAGE);
+   make('keys',capacity*KEY_BYTES,u.STORAGE|u.COPY_SRC);make('scratchKeys',capacity*KEY_BYTES,u.STORAGE);make('histogram',capacity/SPLAT_RADIX_GROUP*HISTOGRAM_BYTES,u.STORAGE);
+   make('args',16,u.STORAGE|u.INDIRECT|u.COPY_DST|u.COPY_SRC,new Uint32Array([6,0,0,0]));make('params',16,u.UNIFORM|u.COPY_DST);make('sort',splatRadixStages.length*alignment,u.UNIFORM|u.COPY_DST);
+   this.projectGroup=makeGroup(d,this.project,0,[buf(r.cameraBuffer),buf(b.input),buf(b.actors),buf(b.projected),buf(b.keys),buf(b.args),buf(b.params)]);
+   const group=(src,dst)=>d.createBindGroup({layout:this.sortLayout,entries:[{binding:0,resource:buf(src)},{binding:1,resource:buf(dst)},{binding:2,resource:buf(b.histogram)},{binding:3,resource:{buffer:b.sort,size:16}}]});
+   this.sortGroups=[group(b.keys,b.scratchKeys),group(b.scratchKeys,b.keys)];this.drawGroup=makeGroup(d,this.pipeline,0,[buf(b.projected),buf(b.keys)]);
+  }catch(error){for(const x of Object.values(b))r.resources.release(x);throw error;}
+  Object.assign(this,{buffers:b,capacity,actorCapacity:actors,alignment});this.actorData=new Float32Array(actors*ACTOR_WORDS);
+  // writeBuffer copies synchronously; keep only bounded reusable staging.
+  this.inputData=new Uint32Array(Math.min(capacity,16384)*RECORD_WORDS);return true;
+ }
+ uploadSelection(selected,count){
+  const q=this.r.device.queue,input=this.inputData;let used=0,written=0;
+  const flush=()=>{if(!used)return;q.writeBuffer(this.buffers.input,written*4,input,0,used);written+=used;used=0;};
+  for(const {data,index} of selected)for(let j=0;j<data.length;j+=SPLAT_WORDS){
+   for(let k=0;k<SPLAT_WORDS;k++)input[used+k]=data[j+k];input[used+SPLAT_WORDS]=index;used+=RECORD_WORDS;
+   if(used===input.length)flush();
+  }
+  flush();if(written!==count*RECORD_WORDS)throw Error('Gaussian upload length mismatch');
+ }
+ prepare(time){const r=this.r,s=this.stats;Object.assign(s,{splatAssets:this.assets.size,splatRegistered:0,splatCandidates:0,splatAdmitted:0,splatPages:0,splatVisiblePages:0,splatPlannedPages:0,splatBudgetCoarsened:0,splatBudgetOmittedPages:0,splatDraws:0,splatShadowDraws:0,splatDispatches:0,splatUploadBytes:0,splatSourceBytes:this.sourceBytes,splatCPUBytes:0,splatStreamPending:0,splatStreamResidentPages:0,splatBudget:0,splatGPUCapacity:0,splatSortRecords:0});this.count=0;
+  if(!this.pipeline||!this.assets.size){this.invalidateShadow(null);return;}this.wanted.clear();
+  const profile=resolveProcessPreset('global',r.resourcePolicy),actors=[],pages=[],eye=r.cameraF.subarray(16,19),planes=r.culling?r.cameraF.subarray(20,44):null,pixelScale=r.height*Math.abs(r.proj[5]);
+  for(const c of r.world.query('gaussianSplat')){const settings=gaussianSplatSettings(c);if(!settings.asset)continue;const asset=this.assets.get(settings.asset);if(!asset)throw Error('Unloaded Gaussian asset '+settings.asset);const world=c.actant.transform.update(),m=splatModelMatrix(world,settings.sourceAxes,this.splatMatrices.get(c));
+   if(m!==world&&!this.splatMatrices.has(c))this.splatMatrices.set(c,m);
+   const index=actors.length,quality=settings.processPreset==='global'?profile:settings.processPreset;
+   actors.push({c,m,settings,quality});s.splatRegistered+=asset.count;
+   const visible=selectSplatPages(asset.pages,m,eye,planes,pixelScale,quality,settings.lod,settings.windResponse);
+   for(const item of visible)pages.push({...item,index,asset,lod:settings.lod});
+   if(settings.castShadows&&r.shadows.pending.length){const included=new Set(visible.map(x=>x.page));for(const view of r.shadows.pending){for(const item of selectSplatPages(asset.pages,m,eye,frustumPlanes(view.vp),pixelScale,quality,true,settings.windResponse)){if(included.has(item.page))continue;included.add(item.page);pages.push({...item,index,asset,level:Math.min(SPLAT_DISTANCE_LEVELS-1,item.page.levels.length-1),lod:true,shadowOnly:true});}}}
+  }
+  // Near-first refinement. Canonical upload ordering
+  // below is independent of camera motion and depth-sort order.
+  pages.sort((a,b)=>Number(!!a.shadowOnly)-Number(!!b.shadowOnly)||a.distance-b.distance||a.index-b.index);
+  for(const item of pages)s.splatCandidates+=item.page.levels[item.level].length/SPLAT_WORDS;
+  const policy=r.resourcePolicy,limit=splatBudget({profile,tier:policy.plan.tier,freeBytes:policy.plan.trackedTarget-r.resources.bytes-policy.pendingLODBytes,limits:r.device.limits,actors:Math.max(1,actors.length),currentCapacity:this.capacity,actorCapacity:this.actorCapacity});
+  s.splatBudget=limit;
+  const planned=planSplatPages(pages,limit);s.splatVisiblePages=pages.filter(p=>!p.shadowOnly).length;s.splatPlannedPages=planned.filter(p=>!p.shadowOnly).length;s.splatBudgetOmittedPages=s.splatVisiblePages-s.splatPlannedPages;s.splatBudgetCoarsened=planned.filter(p=>!p.shadowOnly&&p.chosenLevel>p.level).length;
+  let slack=limit-planned.reduce((n,item)=>n+item.page.levels[item.chosenLevel].length/SPLAT_WORDS,0);
+  const selected=[];let count=0;for(const item of planned){const data=this.pageData(item.asset,item.page,item.chosenLevel),desired=item.page.levels[item.chosenLevel].length/SPLAT_WORDS;
+   if(data&&data.length/SPLAT_WORDS<=desired+slack){selected.push({data,index:item.index,first:item.page.first??0});count+=data.length/SPLAT_WORDS;slack+=desired-data.length/SPLAT_WORDS;}
+  }
+  for(const level of this.resident.keys())if(!this.wanted.has(level))this.resident.delete(level);
+  s.splatStreamPending=this.pending.size;s.splatStreamResidentPages=this.resident.size;s.splatSourceBytes=this.sourceBytes;
+  if(!count){if(this.buffers)this.release();this.invalidateShadow(null);return;}
+  selected.sort((a,b)=>a.index-b.index||a.first-b.first);
+  const capacity=roundSlots(count),allocation=Math.min(limit,2**Math.ceil(Math.log2(capacity))),changed=this.allocate(this.capacity>=capacity&&this.actorCapacity>=actors.length?this.capacity:allocation,Math.max(1,actors.length));
+  const selectionChanged=changed||selected.length!==this.selection.length||selected.some((p,i)=>p.data!==this.selection[i].data||p.index!==this.selection[i].index);
+  const b=this.buffers,q=r.device.queue;
+  if(selectionChanged){this.uploadSelection(selected,count);s.splatUploadBytes=count*RECORD_WORDS*4;this.selection=selected;}
+  // Only an actor-sized upload each frame, not a CPU iteration over Gaussians.
+  actors.forEach(({m,settings,quality},i)=>{const o=i*ACTOR_WORDS;this.actorData.set(m,o);const wind=r.environment.wind,v=settings.windResponse&&wind.frameSettings.enabled?wind.sample([m[12],m[13],m[14]]):[0,0,0],mag=Math.max(10,Math.hypot(...v));this.actorData.set([v[0]/mag*settings.windResponse,v[1]/mag*settings.windResponse,v[2]/mag*settings.windResponse,(settings.windResponse&&Math.hypot(...v)>0?time%4096:0),Number(settings.relighting),Number(settings.receiveShadows),Number(settings.castShadows),quality==='performance'?.25:quality==='balanced'?.05:0],o+16);});
+  q.writeBuffer(b.actors,0,this.actorData,0,actors.length*ACTOR_WORDS);s.splatUploadBytes+=actors.length*ACTOR_WORDS*4;
+  const params=new ArrayBuffer(16);new Uint32Array(params).set([count,capacity]);new Float32Array(params).set([r.width,r.height],2);q.writeBuffer(b.params,0,params);s.splatUploadBytes+=16;
+  if(this.sortCount!==capacity){const stageBytes=new Uint32Array(splatRadixStages.length*this.alignment/4);splatRadixStages.forEach((shift,i)=>stageBytes.set([capacity/SPLAT_RADIX_GROUP,shift,0,0],i*this.alignment/4));q.writeBuffer(b.sort,0,stageBytes);s.splatUploadBytes+=stageBytes.byteLength;this.sortCount=capacity;}
+  s.splatGPUCapacity=this.capacity;s.splatSortRecords=capacity;
+  const cast=actors.some(a=>a.settings.castShadows);this.casts=cast;
+  this.invalidateShadow(cast?Array.from(this.actorData.subarray(0,actors.length*ACTOR_WORDS)):null,selectionChanged);
+  this.count=count;s.splatAdmitted=count;s.splatPages=selected.length;s.splatDraws=1;s.splatCPUBytes=this.cpuBytes;
+ }
+ invalidateShadow(key,selectionChanged=false){const before=this.shadowKey;if((before||key)&&(selectionChanged||!before||!key||before.length!==key.length||key.some((v,i)=>v!==before[i])))this.r.casterRevision++;this.shadowKey=key;this.casts=!!key;}
+ drawShadow(pass,view){if(!this.count||!this.casts)return false;const b=this.buffers,r=this.r;this.shadowGroups??=new Map();for(const camera of this.shadowGroups.keys())if(!r.shadows.views.some(v=>v.camera===camera))this.shadowGroups.delete(camera);
+  let group=this.shadowGroups.get(view.camera);if(!group){group=makeGroup(r.device,this.shadowPipeline,0,[buf(view.camera),buf(b.input),buf(b.actors)]);this.shadowGroups.set(view.camera,group);}pass.setPipeline(this.shadowPipeline);pass.setBindGroup(0,group);pass.draw(6,this.count);this.stats.splatShadowDraws++;return true;
+ }
+ encode(encoder){if(!this.count)return;const r=this.r,b=this.buffers,shadow=r.shadows;if(this.shadowView!==shadow.arrayView){this.shadowGroup=makeGroup(r.device,this.project,1,[buf(shadow.uniform),shadow.arrayView,shadow.sampler]);this.shadowView=shadow.arrayView;}
+  encoder.clearBuffer(b.args,4,4);const pass=encoder.beginComputePass({label:'Gaussian projection and radix sorting'});pass.setPipeline(this.project);pass.setBindGroup(0,this.projectGroup);pass.setBindGroup(1,this.shadowGroup);pass.dispatchWorkgroups(this.sortCount/128);
+  const groups=this.sortCount/SPLAT_RADIX_GROUP;
+  encodeSplatRadix(pass,this,this.sortGroups,this.alignment,groups);
+  pass.end();this.stats.splatDispatches=1+splatRadixStages.length*3;
+ }
+ draw(pass){if(!this.count)return;pass.setPipeline(this.pipeline);pass.setBindGroup(0,this.drawGroup);pass.drawIndirect(this.buffers.args,0);}
+ dispose(){this.abortImports();for(const id of [...this.assets.keys()])this.unregister(id);this.release();this.resident.clear();this.wanted.clear();this.streamErrors.clear();}
+}
+
+=== src/renderer/gaussian-splat-settings.js ===
+import {fixedProcessField} from '../gpu/resource-policy.js';
+import {assetIdValid} from '../assets/asset-input.js';
+export const gaussianSplatPresets=fixedProcessField.options;
+export const defaultSplatAxes='3dgs';
+export const splatSourceAxes=Object.freeze([defaultSplatAxes,'native']);
+// Postmultiply by Rz(pi) in capture space. Only the splat's basis changes.
+// Missing sourceAxes preserves scenes authored before 0.10.54.
+export function splatModelMatrix(world,sourceAxes='native',out){
+ if(sourceAxes==='native')return world;
+ if(sourceAxes!=='3dgs')throw Error('Invalid Gaussian source axes');
+ const m=out??new Float32Array(16);
+ for(let i=0;i<8;i++)m[i]=-world[i];
+ for(let i=8;i<16;i++)m[i]=world[i];
+ return m;
+}
+export function gaussianSplatSettings(value={}){
+ const o={sourceAxes:value.sourceAxes??'native',asset:value.asset??'',processPreset:value.processPreset??fixedProcessField.value,lod:value.lod??true,relighting:value.relighting??false,castShadows:value.castShadows??false,receiveShadows:value.receiveShadows??true,windResponse:value.windResponse??0};
+ if(!splatSourceAxes.includes(o.sourceAxes)||o.asset!==''&&!assetIdValid(o.asset)||!gaussianSplatPresets.includes(o.processPreset)||typeof o.lod!=='boolean'||typeof o.relighting!=='boolean'||typeof o.castShadows!=='boolean'||typeof o.receiveShadows!=='boolean'||!Number.isFinite(o.windResponse)||o.windResponse<0||o.windResponse>4)throw Error('Invalid Gaussian splat settings');return o;
+}
+
+=== src/renderer/geometry.js ===
+// Local AABB of the interleaved position/normal/UV geometry; computed at upload, not per frame.
+export function geometryBounds(geometry,bounds={low:[Infinity,Infinity,Infinity],high:[-Infinity,-Infinity,-Infinity]},start=0,end=geometry.vertices.length){
+    const {low,high}=bounds,v=geometry.vertices;
+    for(let i=start;i<end;i+=8)for(let a=0;a<3;a++){low[a]=Math.min(low[a],v[i+a]);high[a]=Math.max(high[a],v[i+a]);}
+    return bounds;
+}
+const solidBoxes=new WeakSet();
+// Only the built-in, closed box primitive is eligible; verify its arrays at upload.
+export function isSolidBoxGeometry(g){if(!solidBoxes.has(g))return false;const canonical=boxGeometry();return g.radius>=canonical.radius&&g.vertices.length===canonical.vertices.length&&g.indices.length===canonical.indices.length&&g.vertices.every((v,i)=>v===canonical.vertices[i])&&g.indices.every((v,i)=>v===canonical.indices[i]);}
+export function boxGeometry() {
+    const v = [], i = [];
+    const faces = [[[1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 1, 0]], [[-1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 1, 0]], [[0, 1, 0], [0, 1, 0], [1, 0, 0], [0, 0, -1]], [[0, -1, 0], [0, -1, 0], [1, 0, 0], [0, 0, 1]], [[0, 0, 1], [0, 0, 1], [1, 0, 0], [0, 1, 0]], [[0, 0, -1], [0, 0, -1], [-1, 0, 0], [0, 1, 0]]];
+    for (const [p, n, u, w] of faces) {
+        const base = v.length / 8;
+        for (const [a, b] of [[-1, -1], [1, -1], [1, 1], [-1, 1]])
+            v.push(...p.map((q, k) => (q + a * u[k] + b * w[k]) * .5), ...n, (a + 1) / 2, (b + 1) / 2);
+        i.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    const g={ vertices: new Float32Array(v), indices: new Uint16Array(i), radius: Math.sqrt(3) / 2 };solidBoxes.add(g);return g;
+}
+export function sphereGeometry(segments = 24, rings = 16) {
+    if (segments < 3 || rings < 2 || (segments + 1) * (rings + 1) > 65535)
+        throw Error('Invalid sphere geometry');
+    const v = [], i = [];
+    for (let y = 0; y <= rings; y++) {
+        const t = y / rings * Math.PI;
+        for (let x = 0; x <= segments; x++) {
+            const a = x / segments * 2 * Math.PI, n = [Math.sin(t) * Math.cos(a), Math.cos(t), Math.sin(t) * Math.sin(a)];
+            v.push(...n.map(q => q * .5), ...n, x / segments, y / rings);
+        }
+    }
+    for (let y = 0; y < rings; y++)
+        for (let x = 0; x < segments; x++) {
+            const a = y * (segments + 1) + x, b = a + segments + 1;
+            i.push(a, a + 1, b, b, a + 1, b + 1);
+        }
+    return { vertices: new Float32Array(v), indices: new Uint16Array(i), radius: .5 };
+}
+// Upright capsule, centered at origin. A separate equator ring at each end
+// of the cylindrical section preserves both the silhouette and normals.
+export function capsuleGeometry(radius=.35,height=1.8,segments=16,hemisphereRings=6){
+    if(!Number.isFinite(radius)||!Number.isFinite(height)||radius<=0||height<2*radius||!Number.isInteger(segments)||segments<3||!Number.isInteger(hemisphereRings)||hemisphereRings<2||(segments+1)*(2*hemisphereRings+2)>65535)throw Error('Invalid capsule geometry');
+    const v=[],indices=[],segment=height/2-radius,rows=2*hemisphereRings+2;
+    for(let y=0;y<rows;y++){
+        const upper=y<=hemisphereRings,t=(upper?y:y-1)/hemisphereRings*Math.PI/2;
+        for(let x=0;x<=segments;x++){
+            const a=x/segments*2*Math.PI,n=[Math.sin(t)*Math.cos(a),Math.cos(t),Math.sin(t)*Math.sin(a)];
+            v.push(n[0]*radius,n[1]*radius+(upper?segment:-segment),n[2]*radius,...n,x/segments,y/(rows-1));
+        }
+    }
+    for(let y=0;y<rows-1;y++)for(let x=0;x<segments;x++){const a=y*(segments+1)+x,b=a+segments+1;indices.push(a,a+1,b,b,a+1,b+1);}
+    return {vertices:new Float32Array(v),indices:new Uint16Array(indices),radius:height/2};
+}
+
+=== src/renderer/gizmos.js ===
+const MAX_VERTICES=16384, STRIDE=8;
+function clip(m,p){return [0,1,2,3].map(i=>m[i]*p[0]+m[4+i]*p[1]+m[8+i]*p[2]+m[12+i]);}
+const planes=[p=>p[3]+p[0],p=>p[3]-p[0],p=>p[3]+p[1],p=>p[3]-p[1],p=>p[2],p=>p[3]-p[2],p=>p[3]-1e-6];
+const screen=(p,w,h)=>[(p[0]/p[3]+1)*w*.5,(1-p[1]/p[3])*h*.5,p[2]/p[3]];
+export function projectPoint(vp,p,w,h){const q=clip(vp,p);return q[3]>1e-6&&q[2]>=0&&q[2]<=q[3]?screen(q,w,h):null;}
+// Clip in homogeneous coordinates before dividing by W (including near plane).
+export function projectSegment(vp,a,b,w,h){
+    a=clip(vp,a);b=clip(vp,b);let lo=0,hi=1;
+    for(const f of planes){const u=f(a),v=f(b);if(u<0&&v<0)return null;if(u<0)lo=Math.max(lo,u/(u-v));else if(v<0)hi=Math.min(hi,u/(u-v));if(lo>hi)return null;}
+    const at=t=>screen(a.map((v,i)=>v+(b[i]-v)*t),w,h);
+    return [at(lo),at(hi)];
+}
+const shader=`
+@group(0) @binding(0) var sceneDepth: texture_depth_2d;
+struct VertexOut { @builtin(position) pos:vec4f, @location(0) color:vec4f, @location(1) uv:vec2f, @location(2) @interpolate(flat) depthTest:f32 };
+@vertex fn vs(@location(0) p:vec4f, @location(1) color:vec4f)->VertexOut {
+ var o:VertexOut; o.pos=vec4f(p.xyz,1); o.color=color; o.uv=p.xy*vec2f(.5,-.5)+vec2f(.5); o.depthTest=p.w; return o;
+}
+@fragment fn fs(i:VertexOut)->@location(0) vec4f {
+ if(i.depthTest>.5){let dim=vec2i(textureDimensions(sceneDepth));let p=clamp(vec2i(i.uv*vec2f(dim)),vec2i(0),dim-vec2i(1));if(i.pos.z>textureLoad(sceneDepth,p,0)+.00005){discard;}}
+ return i.color;
+}`;
+// Optional GPU overlay; the caller supplies transient primitives without changing the scene.
+export class Gizmos {
+    static async create(renderer){
+        if(renderer.disposed||renderer.gizmos)throw Error('Gizmos already attached or renderer unavailable');
+        const g=new this(renderer),d=renderer.device,m=d.createShaderModule({label:'Gizmo overlay',code:shader});
+        g.pipeline=await d.createRenderPipelineAsync({label:'Gizmo overlay',layout:'auto',vertex:{module:m,entryPoint:'vs',buffers:[{arrayStride:32,attributes:[{shaderLocation:0,offset:0,format:'float32x4'},{shaderLocation:1,offset:16,format:'float32x4'}]}]},fragment:{module:m,entryPoint:'fs',targets:[{format:renderer.format,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology:'triangle-list'}});
+        if(renderer.disposed||renderer.gizmos)throw Error('Gizmo attachment cancelled');
+        renderer.gizmos=g;return g;
+    }
+    constructor(renderer){
+        this.renderer=renderer;this.enabled=true;this.data=new Float32Array(MAX_VERTICES*STRIDE);this.count=0;this.stats={draws:0,vertices:0,uploadedBytes:0,bufferBytes:0};
+    }
+    projectPoint(p){return projectPoint(this.vp,p,this.w,this.h);}
+    vertex(p,color,depth){if(this.count>=MAX_VERTICES)return;this.data.set([p[0]*2/this.w-1,1-p[1]*2/this.h,Math.max(0,Math.min(1,p[2])),depth?1:0,...color],this.count++*STRIDE);}
+    line(a,b,color,width=1,depth=false){
+        if(!a||!b||this.count+6>MAX_VERTICES)return;const dx=b[0]-a[0],dy=b[1]-a[1],l=Math.hypot(dx,dy);if(l<.001)return;
+        const ox=-dy/l*width*.5,oy=dx/l*width*.5,A=[a[0]+ox,a[1]+oy,a[2]],B=[a[0]-ox,a[1]-oy,a[2]],C=[b[0]+ox,b[1]+oy,b[2]],D=[b[0]-ox,b[1]-oy,b[2]];
+        for(const p of [A,B,C,C,B,D])this.vertex(p,color,depth);
+    }
+    worldLine(a,b,color,width=1,depth=false){const s=projectSegment(this.vp,a,b,this.w,this.h);if(s)this.line(...s,color,width,depth);return s;}
+    screenCircle(p,r,color,width=1,n=20){for(let i=0;i<n;i++){const a=i*2*Math.PI/n,b=(i+1)*2*Math.PI/n;this.line([p[0]+Math.cos(a)*r,p[1]+Math.sin(a)*r,p[2]],[p[0]+Math.cos(b)*r,p[1]+Math.sin(b)*r,p[2]],color,width);}}
+    encode(encoder,output){
+        this.stats.draws=this.stats.vertices=this.stats.uploadedBytes=0;if(!this.enabled){return;}
+        if(!this.count)return;const r=this.renderer,d=r.device,bytes=this.count*32;
+        if(!this.buffer||bytes>this.stats.bufferBytes){const size=Math.min(MAX_VERTICES*32,Math.max(4096,2**Math.ceil(Math.log2(bytes))));const next=r.resources.buffer('Gizmo overlay vertices',size,GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST);r.resources.release(this.buffer);this.buffer=next;this.stats.bufferBytes=size;}
+        if(this.depthView!==r.depthView){this.group=d.createBindGroup({layout:this.pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:r.depthView}]});this.depthView=r.depthView;}
+        d.queue.writeBuffer(this.buffer,0,this.data.subarray(0,this.count*STRIDE));
+        const pass=encoder.beginRenderPass({label:'Gizmo overlay',colorAttachments:[{view:output,loadOp:'load',storeOp:'store'}]});pass.setPipeline(this.pipeline);pass.setBindGroup(0,this.group);pass.setVertexBuffer(0,this.buffer);pass.draw(this.count);pass.end();
+        Object.assign(this.stats,{draws:1,vertices:this.count,uploadedBytes:bytes});
+    }
+    dispose(){this.renderer.resources.release(this.buffer);this.buffer=null;this.group=null;this.depthView=null;this.pipeline=null;this.enabled=false;this.stats.bufferBytes=0;if(this.renderer.gizmos===this)this.renderer.gizmos=null;}
+}
+
+=== src/renderer/graph.js ===
+export class RenderGraph {
+    constructor() {
+        this.passes = new Map();
+        this.order = [];
+        this.dirty = true;
+    }
+    add(name, { after = [], run, enabled = () => true }) {
+        if (this.passes.has(name))
+            throw Error(`Duplicate pass ${name}`);
+        this.passes.set(name, { name, after, run, enabled });
+        this.dirty = true;
+        return this;
+    }
+    compile() {
+        const visiting = new Set(), done = new Set(), out = [];
+        const visit = name => {
+            if (done.has(name))
+                return;
+            if (visiting.has(name))
+                throw Error('Render graph cycle');
+            const p = this.passes.get(name);
+            if (!p)
+                throw Error(`Missing pass ${name}`);
+            visiting.add(name);
+            for (const d of p.after)
+                visit(d);
+            visiting.delete(name);
+            done.add(name);
+            out.push(p);
+        };
+        for (const n of this.passes.keys())
+            visit(n);
+        this.order = out;
+        this.dirty = false;
+        return out.map(p => p.name);
+    }
+    execute(ctx) {
+        if (this.dirty)
+            this.compile();
+        for (const p of this.order)
+            if (p.enabled(ctx))
+                p.run(ctx);
+    }
+}
+
+=== src/renderer/impostors.js ===
+import {createVertexVariants,meshPipeline,vertexLayouts} from '../gpu/vertex-layout.js';
+import {SPECULAR_MODE} from './material-policy.js';
+import {releaseStaticMesh} from '../gpu/resources.js';
+import { lodFlags } from './mobility.js';
+import { materialWGSL, normalWGSL, ormWGSL } from './shaders.js';
+import { lookAt, multiply, orthographic } from '../core/math.js';
+import { buf, makeGroup } from '../gpu/bindings.js';
+
+const FORMATS=['rgba8unorm-srgb','rgba8unorm','rgba8unorm'];
+const FACES=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+const TILE=64, GUTTER=4, MIPS=3, SLOTS=4;
+const VERTEX=vertexLayouts[32];
+export function atlasSlot(slot){if(!Number.isInteger(slot)||slot<0||slot>=SLOTS)throw Error('Impostor slot invÃ¡lido');return [slot%2*3,Math.floor(slot/2)*2];}
+export function atlasMipRegion(slot,level){
+ if(!Number.isInteger(level)||level<0||level>=MIPS)throw Error('Impostor mip invÃ¡lido');
+ const [x,y]=atlasSlot(slot);return [x*TILE>>level,y*TILE>>level,3*TILE>>level,2*TILE>>level];
+}
+export function atlasBytes(tile=TILE){let n=0;for(let i=0;i<MIPS;i++)n+=(6*tile>>i)*(4*tile>>i)*12;return n;}
+export function captureMatrix(radius,face){
+    if(!(radius>0)||!FACES[face])throw Error('Impostor captura invÃ¡lida');
+    const d=FACES[face],eye=d.map(x=>x*radius*2);
+    return multiply(orthographic(-radius,radius,-radius,radius,radius*.5,radius*3.5),lookAt(eye,[0,0,0],face===2||face===3?[0,0,1]:[0,1,0]));
+}
+export function appendImpostor(base,quad,threshold=12){
+    const spec=base.lod??{meshes:[base],thresholds:[]};
+    if(!Number.isFinite(threshold)||threshold<=0||spec.meshes.length>=5||spec.meshes.at(-1).indexCount<=quad.indexCount)return null;
+    const limit=spec.thresholds.at(-1)??Infinity;
+    return {meshes:[...spec.meshes,quad],thresholds:[...spec.thresholds,spec.distanceMode?(spec.impostorDistance??threshold):Math.min(threshold,limit*.5)],impostor:true};
+}
+const bakeWGSL=materialWGSL+normalWGSL+ormWGSL+/* wgsl */`
+@group(0) @binding(0) var<uniform> vp:mat4x4f;
+struct Out { @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,@location(2) uv:vec2f }
+@vertex fn vs(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) uv:vec2f)->Out{var o:Out;o.clip=vp*vec4f(p,1);o.p=p;o.n=n;o.uv=uv;return o;}
+struct Targets {@location(0) albedo:vec4f,@location(1) normal:vec4f,@location(2) orm:vec4f}
+@fragment fn fs(v:Out)->Targets{var o:Targets;o.albedo=vec4f(textureSample(baseTexture,baseSampler,v.uv).rgb,1);o.normal=vec4f(surfaceNormal(v.n,v.p,v.uv)*.5+.5,1);o.orm=vec4f(surfaceORM(v.uv),1);return o;}
+`;
+const mipWGSL=/* wgsl */`
+@group(0) @binding(0) var albedo:texture_2d<f32>;
+@group(0) @binding(1) var normals:texture_2d<f32>;
+@group(0) @binding(2) var orm:texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));return vec4f(p[i],0,1);}
+struct Targets {@location(0) albedo:vec4f,@location(1) normal:vec4f,@location(2) orm:vec4f}
+@fragment fn fs(@builtin(position) p:vec4f)->Targets{
+ let origin=vec2i(p.xy)*2;var a=vec3f(0);var n=vec3f(0);var m=vec3f(0);var coverage=0.0;
+ for(var y=0;y<2;y++){for(var x=0;x<2;x++){let q=origin+vec2i(x,y);let s=textureLoad(albedo,q,0);a+=s.rgb*s.a;n+=textureLoad(normals,q,0).rgb*s.a;m+=textureLoad(orm,q,0).rgb*s.a;coverage+=s.a;}}
+ let divisor=max(coverage,0.0001);var o:Targets;o.albedo=vec4f(a/divisor,coverage*.25);o.normal=vec4f(n/divisor,coverage*.25);o.orm=vec4f(m/divisor,coverage*.25);return o;
+}`;
+export class ImpostorManager {
+ constructor(r){
+     this.r=r;
+     this._enabled=true;
+     this.auto=true;
+     this.threshold=null;
+     this.minInstances=2;
+     this.singleInstanceTriangles=256;
+     this.minTriangles=64;
+     this.budgetBytes=16*1024*1024;
+     this.jobsPerFrame=1;
+     this.pages=[];
+     this.records=new Map();
+     this.pending=new Map();
+     this.failed=new Set();
+     this.revision=-1;
+     this.baked=0;
+     this.error=null;
+ }
+ get enabled(){return this._enabled;}
+ set enabled(value){value=!!value;if(this._enabled===value)return;this._enabled=value;if(!value)this.clear();this.revision=-1;}
+ async init(module){
+     const d=this.r.device,targets=FORMATS.map(format=>({format}));
+     const a=await module(bakeWGSL,'Impostor baker'),b=await module(mipWGSL,'Impostor atlas mips');
+     this.baker=await createVertexVariants(this.r,{layout:d.createPipelineLayout({bindGroupLayouts:[d.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX,buffer:{type:'uniform'}}]}),this.r.pipeline.getBindGroupLayout(1)]}),vertex:{module:a,entryPoint:'vs',buffers:[VERTEX]},fragment:{module:a,entryPoint:'fs',targets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'less'}});
+     this.mip=await d.createRenderPipelineAsync({layout:'auto',vertex:{module:b,entryPoint:'vs'},fragment:{module:b,entryPoint:'fs',targets}});
+ }
+ key(mesh,material){return `${mesh.id}:${material.id}`;}
+ request(mesh,material){
+     if(material.data?.[SPECULAR_MODE]>0||material.lightmap||material.water||material.emissiveMap||material.customPipeline||(material.alphaMode??'opaque')!=='opaque'||!this.enabled||!this.r.meshes.has(mesh)||!this.r.materials.has(material)||mesh.radius<=0||mesh.indexCount<=6)return false;
+     const key=this.key(mesh,material);
+     if(this.records.has(key)||this.pending.has(key))return true;
+     this.failed.delete(key);
+     this.pending.set(key,{key,mesh,material});
+     return true;
+ }
+ discover(){
+     const r=this.r;
+     if(!this.enabled||!this.auto||this.revision===r.world.revision)return;
+     this.revision=r.world.revision;
+     const counts=new Map();
+     for(const b of r.batches.values()){
+         if(b.mesh.indexCount/3<this.minTriangles)continue;
+         const n=b.impostorEligible??b.items.reduce((a,c)=>a+Number(lodFlags(c)===0),0);
+         const key=this.key(b.mesh,b.material),v=counts.get(key)??{mesh:b.mesh,material:b.material,n:0};
+         v.n+=n;
+         counts.set(key,v);
+     }
+     for(const [key,v] of counts){
+         const triangles=v.mesh.indexCount/3;
+         const eligible=v.n>=this.minInstances||(v.n===1&&triangles>=this.singleInstanceTriangles);
+         if(eligible&&!this.failed.has(key))this.request(v.mesh,v.material);
+     }
+ }
+ createPage(){
+     const r=this.r;
+     if((this.pages.length+1)*atlasBytes()>this.budgetBytes)return null;
+     if(r.device.limits.maxTextureDimension2D<TILE*6)return null;
+     const u=GPUTextureUsage;
+     const textures=FORMATS.map(format=>r.resources.texture('impostor atlas '+format,{size:[TILE*6,TILE*4],format,mipLevelCount:MIPS,usage:u.RENDER_ATTACHMENT|u.TEXTURE_BINDING|u.COPY_DST},atlasBytes()/3));
+     const page={textures,slots:Array(SLOTS).fill(null)};
+     this.pages.push(page);
+     return page;
+ }
+ getSlot(){let page=this.pages.find(p=>p.slots.includes(null));if(!page)page=this.createPage();return page?{page,slot:page.slots.indexOf(null)}:null;}
+ createScratch(){
+     if(this.scratch)return this.scratch;
+     const r=this.r,u=GPUTextureUsage,size=[TILE*3,TILE*2],bytes=size[0]*size[1]*4;
+     const textures=FORMATS.map(format=>r.resources.texture('impostor bake scratch',{size,format,usage:u.RENDER_ATTACHMENT|u.COPY_SRC},bytes));
+     const depth=r.resources.texture('impostor bake depth',{size,format:'depth32float',usage:u.RENDER_ATTACHMENT},bytes);
+     const matrices=FACES.map(()=>r.resources.buffer('impostor view',64,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST));
+     const groups=matrices.map(matrix=>makeGroup(r.device,this.baker,0,[buf(matrix)]));
+     return this.scratch={textures,depth,matrices,groups,bytes:bytes*4+384};
+ }
+ quad(){
+     if(!this.proxy)this.proxy=this.r.createMesh({vertices:new Float32Array([-1,-1,0,0,0,1,0,0, 1,-1,0,0,0,1,1,0, 1,1,0,0,0,1,1,1, -1,1,0,0,0,1,0,1]),indices:new Uint16Array([0,1,2,0,2,3]),radius:Math.SQRT2});
+     return this.proxy;
+ }
+ bake(job,slotInfo){const r=this.r,d=r.device,{page,slot}=slotInfo,{mesh,material,key}=job;const [x,y]=atlasSlot(slot),scratch=this.createScratch();const encoder=d.createCommandEncoder({label:'Impostor bake'});const pass=encoder.beginRenderPass({label:'Six-view impostor capture',colorAttachments:scratch.textures.map(t=>({view:t.createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0]})),depthStencilAttachment:{view:scratch.depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}});pass.setPipeline(meshPipeline(r,this.baker,mesh));pass.setBindGroup(1,material.group);pass.setVertexBuffer(0,mesh.vertex);pass.setIndexBuffer(mesh.index,mesh.indexFormat);
+  for(let i=0;i<6;i++){
+      d.queue.writeBuffer(scratch.matrices[i],0,captureMatrix(mesh.radius,i));
+      pass.setBindGroup(0,scratch.groups[i]);
+      pass.setViewport(i%3*TILE+GUTTER,Math.floor(i/3)*TILE+GUTTER,TILE-GUTTER*2,TILE-GUTTER*2,0,1);
+      pass.drawIndexed(mesh.indexCount);
+  }
+  pass.end();
+  for(let i=0;i<3;i++)encoder.copyTextureToTexture({texture:scratch.textures[i]},{texture:page.textures[i],origin:[x*TILE,y*TILE,0]},[TILE*3,TILE*2,1]);
+  for(let i=1;i<MIPS;i++){
+      const view=(t,level)=>t.createView({baseMipLevel:level,mipLevelCount:1});
+      const p=encoder.beginRenderPass({label:'Impostor atlas mip',colorAttachments:page.textures.map(t=>({view:view(t,i),loadOp:'load',storeOp:'store'}))});
+      p.setPipeline(this.mip);
+      p.setScissorRect(...atlasMipRegion(slot,i));
+      p.setBindGroup(0,makeGroup(d,this.mip,0,page.textures.map(t=>view(t,i-1))));
+      p.draw(3);
+      p.end();
+  }
+  const data=material.data.slice();
+  data[8]=-1;
+  data[9]=1;
+  data.set([mesh.radius,x,y,TILE],12);
+  const buffer=r.resources.buffer('impostor material',data.byteLength,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,data);
+  const group=r.bindMaterial({buffer,textures:page.textures});
+  d.queue.submit([encoder.finish()]);
+  const rec={key,mesh,material,page,slot,buffer,group};
+  page.slots[slot]=rec;
+  this.records.set(key,rec);
+  this.baked++;
+  return rec;
+ }
+ tick(){
+     if(!this.enabled||!this.r.lod.enabled)return;
+     this.discover();
+     let n=0;
+     const limit=Math.min(this.jobsPerFrame,this.pending.size);
+     for(const [key,job] of this.pending){
+         if(n>=limit)break;
+         this.pending.delete(key);
+         n++;
+         if(!this.r.meshes.has(job.mesh)||!this.r.materials.has(job.material)||job.material.emissiveMap)continue;
+         if(this.r.textureStreamingEnabled&&this.r.materialStreamingEnabled&&job.material.textureStreaming&&job.material.textures.some(h=>!h.pinned&&h.baseMip>h.requestedMip)){this.pending.set(key,job);continue;}
+         try{
+             const slot=this.getSlot();
+             if(!slot){
+                 this.failed.add(key);
+                 this.error='Presupuesto o lÃ­mite de atlas alcanzado';
+                 continue;
+             }
+             this.bake(job,slot);
+         }catch(e){
+             this.failed.add(key);
+             this.error=String(e.message||e);
+             break;
+         }
+     }
+     if(!this.pending.size)this.releaseScratch();
+ }
+ spec(b){
+     const base=b.mesh.lod;
+     if(!this.enabled||b.material.emissiveMap||b.items&&!(b.impostorEligible??b.items.some(c=>lodFlags(c)===0)))return base;
+     const rec=this.records.get(this.key(b.mesh,b.material));
+     if(!rec)return base;
+     if(rec.baseSpec!==base||rec.threshold!==this.threshold||!rec.initialized){
+         rec.baseSpec=base;
+         rec.threshold=this.threshold;
+         rec.initialized=true;
+         rec.spec=appendImpostor(b.mesh,this.quad(),this.threshold??24);
+         if(rec.spec){
+             rec.spec.impostorGroup=rec.group;
+             rec.spec.automatic=base?.automatic??true;
+             rec.spec.impostorManual=this.threshold;
+             rec.spec.distanceMode=base?.distanceMode??false;
+             rec.spec.impostorDistance=base?.impostorDistance??null;
+         }
+     }
+     return rec.spec??base;
+ }
+ invalidate(material){for(const [key,rec] of this.records)if(rec.material===material){this.r.resources.release(rec.buffer);rec.page.slots[rec.slot]=null;this.records.delete(key);}this.revision=-1;}
+ releaseScratch(){if(!this.scratch)return;for(const t of [...this.scratch.textures,this.scratch.depth,...this.scratch.matrices])this.r.resources.release(t);this.scratch.groups.length=0;this.scratch=null;}
+ clear(){
+     for(const rec of this.records.values())this.r.resources.release(rec.buffer);
+     for(const page of this.pages)for(const t of page.textures)this.r.resources.release(t);
+     this.pages=[];
+     this.records.clear();
+     this.pending.clear();
+     this.failed.clear();
+     this.releaseScratch();
+     this.revision=-1;
+     this.error=null;
+     if(this.proxy){releaseStaticMesh(this.r,this.proxy);this.proxy=null;}
+ }
+ stats(){
+     return {impostorAssets:this.records.size,impostorPages:this.pages.length,impostorAtlasSlotsUsed:this.records.size,impostorAtlasSlotsCapacity:this.pages.length*SLOTS,impostorAtlasBytes:this.pages.length*atlasBytes(),impostorScratchBytes:this.scratch?.bytes??0,impostorPending:this.pending.size,impostorBakes:this.baked,impostorError:this.error};
+ }
+}
+

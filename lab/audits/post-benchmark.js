@@ -15,11 +15,11 @@ export async function benchmarkPost(engine,camera,{samples=48,resume=()=>engine.
  if(!p.supported)throw Error('La GPU no ofrece timestamp-query; FPS no sustituye tiempos GPU.');
  if(!post.available)throw Error(post.error||'Postprocessing no disponible');
  if(!Number.isInteger(samples)||samples<4||samples>60||samples%2)throw Error('Cantidad de muestras par entre 4 y 60');
- const saved={running:engine.running,interval:p.interval,metrics:r.geometryMetricsInterval,enabled:post.enabled,debug:post.debug,lodDebug:r.lod.debug,settings:effects.filter(k=>post[k]).map(k=>[k,Object.fromEntries(Object.keys(k==='lut'?{enabled:0,intensity:0,preset:0,resolution:0,look:0}:post[k]).map(prop=>[prop,post[k][prop]]))])};
+ const saved={running:engine.running,interval:p.interval,metrics:r.geometryMetricsInterval,enabled:post.enabled,debug:post.debug,lodDebug:r.lod.debug,settings:effects.filter(k=>post[k]).map(k=>[k,Object.fromEntries(Object.keys(k==='lut'?{enabled:0,intensity:0,processPreset:0,resolution:0,look:0}:post[k]).map(prop=>[prop,post[k][prop]]))])};
  const restore=()=>{for(const [k,settings] of saved.settings)Object.assign(post[k],settings);};
  const wait=()=>waitForGPUProfile(r);
  const modes=['off','performance','current'],records=Object.fromEntries(modes.map(mode=>[mode,[]]));
- const configure=mode=>{restore();post.lastAdaptTime=null;post.enabled=mode!=='off';if(mode==='performance')post.preset('performance');};
+ const configure=mode=>{restore();post.lastAdaptTime=null;post.enabled=mode!=='off';if(mode==='performance')post.setProcessPreset('performance');};
  engine.stop();r.geometryMetricsInterval=0;post.debug='none';r.lod.debug=false;
  try{
   await wait();r.resize();const width=r.width,height=r.height,outputWidth=r.canvas.width,outputHeight=r.canvas.height;

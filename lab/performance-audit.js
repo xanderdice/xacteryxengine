@@ -59,10 +59,11 @@ export async function performanceSource(spec){
   mesh('floor',[0,-3,12],[14,.3,14],idFor(0));
   settings.environment.lighting.mode='ibl';settings.environment.lighting.source='procedural';
   // Fixed probe resolution permits identical authored local probes across profiles.
-  Object.assign(settings.environment.lighting,{qualityPreset:'manual',cubeSize:32});
-  Object.assign(settings.globalIllumination,{enabled:true,qualityPreset:'global'});
-  Object.assign(settings.volumetricLighting,{enabled:true,qualityPreset:'global'});
-  Object.assign(settings.rendering,{ambientOcclusion:true,bloom:true});
+  Object.assign(settings.environment.lighting,{processPreset:'manual',cubeSize:32});
+  Object.assign(settings.globalIllumination,{enabled:true,processPreset:'global'});
+  Object.assign(settings.volumetricLighting,{enabled:true,processPreset:'global'});
+  settings.rendering.ao.enabled=true;
+  settings.rendering.bloom.enabled=true;
   Object.assign(doc.entities.sun.components.light,{castShadows:true,volumetric:true,volumetricIntensity:1});
  }
  source.manifest={...source.manifest,assets,settings:{quality:'balanced',fps:60,resolution:[W,H],adaptiveQuality:false}};
@@ -176,13 +177,13 @@ export async function auditPerformance(onProgress,soakMode='development'){
     for(const profile of ['performance','realistic']){e.setQuality(profile);e.quality.configure({enabled:false});await ab(profile,r=>{r.setResolutionScale(1);});}
     e.setQuality('balanced');e.quality.configure({enabled:false});
     const gradient=await timedCase(game,canvas,'gradientRepeat');row.cases.push(gradient.report);
-    const env=r.environment,oldSource=env.proceduralSource,oldRevision=env.revision,settings={enabled:true,sunElevation:12,sunAzimuth:35,turbidity:3,groundAlbedo:.2};
+    const env=r.environment,oldSource=env.proceduralSource,oldRevision=env.revision,settings={enabled:true,sunSource:'manual',visualPreset:'manual',processPreset:'manual',hazeEnabled:false,sunElevation:12,sunAzimuth:35,turbidity:3,groundAlbedo:.2};
     env.configureAtmosphere(settings);const daylight=await timedCase(game,canvas,'daylight');row.cases.push(daylight.report);
     const c=compare(gradient,daylight);row.comparisons.push(c);const source=env.proceduralSource,revision=env.revision;
     env.configureAtmosphere(settings);r.render(e.camera);await e.device.queue.onSubmittedWorkDone();
     row.daylight={pixelMAE:c.pixelMAE,sourceChanged:source!==oldSource,rebaked:revision>oldRevision,sourceStable:source===env.proceduralSource,revisionStable:revision===env.revision};
     row.daylight.passed=row.daylight.pixelMAE>0&&row.daylight.sourceChanged&&row.daylight.rebaked&&row.daylight.sourceStable&&row.daylight.revisionStable;correct&&=row.daylight.passed;
-    const linked={enabled:true,sunSource:'directional',visualPreset:'normal',qualityPreset:'performance',hazeEnabled:true};
+    const linked={enabled:true,sunSource:'directional',visualPreset:'normal',processPreset:'performance',hazeEnabled:true};
     env.configureAtmosphere(linked);
     const normal=await timedCase(game,canvas,'atmosphereNormal');row.cases.push(normal.report);
     const solar=env.atmosphereSun,normalSource=env.source,normalRevision=env.revision,normalDensity=env.atmosphereMedium?.density;
@@ -215,7 +216,7 @@ export async function auditPerformance(onProgress,soakMode='development'){
      env.configureAtmosphere({enabled:false});env.weather.disable();
      r.fog={enabled:false};
      const clear=await captureFog();
-     r.fog={enabled:true,mode:'global',color:[.85,.15,.12],density:.035,start:0,end:.8,intensity:1};
+     r.fog={enabled:true,processPreset:'manual',mode:'global',color:[.85,.15,.12],density:.035,start:0,end:.8,intensity:1};
      const distance=await captureFog();
      const distanceUniform=Array.from(r.cameraF.subarray(60,68));
      // Partial extinction at the fixture's ~16-unit viewing distance; distinct
@@ -226,7 +227,7 @@ export async function auditPerformance(onProgress,soakMode='development'){
      const weatherDensity=r.cameraF[weatherOffset+3];
      r.fog={enabled:false};
      const weatherOnly=await captureFog();
-     r.fog={enabled:true,mode:'global',color:[.85,.15,.12],density:.035,start:0,end:.8,intensity:1};
+     r.fog={enabled:true,processPreset:'manual',mode:'global',color:[.85,.15,.12],density:.035,start:0,end:.8,intensity:1};
      env.weather.disable();
      const restored=await captureFog();
      const restoredUniform=Array.from(r.cameraF.subarray(60,68));
@@ -238,7 +239,7 @@ export async function auditPerformance(onProgress,soakMode='development'){
     const visual=compare(normal,cinematic);row.comparisons.push(visual);
     const cinematicDensity=env.atmosphereMedium?.density;
     const cinematicSource=env.source,skyBefore=cinematicSource([0,1,0]);
-    env.configureAtmosphere({...linked,visualPreset:'cinematic',qualityPreset:'realistic'});
+    env.configureAtmosphere({...linked,visualPreset:'cinematic',processPreset:'realistic'});
     r.render(e.camera);await e.device.queue.onSubmittedWorkDone();
     const processingIndependent=env.source===cinematicSource&&skyBefore.every((v,i)=>v===env.source([0,1,0])[i])&&env.atmosphereMedium?.density===cinematicDensity;
     await game.editActant('sun',{enabled:false});r.render(e.camera);await e.device.queue.onSubmittedWorkDone();

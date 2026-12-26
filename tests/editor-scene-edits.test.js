@@ -83,8 +83,8 @@ test('scene AA persists without changing project scale; old scene scales are acc
 test('adding or removing FX invalidates hierarchy rows; toggling enabled or editing the preset does not',()=>{
  const doc=newDocument(),id=doc.entities[doc.root].children[0];
  for(const type of ['particleSystem','volumeEffect']){
-  const added=edit(doc,d=>{d.entities[id].components[type]={enabled:true,preset:'fire'};});
+  const added=edit(doc,d=>{d.entities[id].components[type]={enabled:true,effectPreset:'fire'};});
   assert.equal(hierarchyChanged(doc,added),true);assert.equal(hierarchyChanged(added,doc),true);
-  assert.equal(hierarchyChanged(added,edit(added,d=>{d.entities[id].components[type].enabled=false;d.entities[id].components[type].preset='smoke';})),false);
+  assert.equal(hierarchyChanged(added,edit(added,d=>{d.entities[id].components[type].enabled=false;d.entities[id].components[type].effectPreset='smoke';})),false);
  }
 });

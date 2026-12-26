@@ -33,3 +33,18 @@ test('finishDrag stores a dragged cursor in scene.metadata and persists the scen
     assert.equal(remembered,1);
     assert.equal(context.dragJob,null);
 });
+
+test('finishDrag accepts a legacy drag job without ids and does not crash',async()=>{
+    const source=await readFile(new URL('../editor/public/main.js',import.meta.url),'utf8');
+    const start=source.indexOf('async function finishDrag(cancel=false){');
+    const end=source.indexOf("for(const button of document.querySelectorAll('[data-mode]'))",start);
+    const authored={entities:{group:{position:[0,0,0]}}};
+    const job={finishing:false,initial:[],accepted:null,work:null,running:false,previous:{}};
+    const context={dragJob:job,authored,cursorId:'cursor',transformKeys:['position'],dirty:false,busy:true,
+        gizmos:{end(){}},gestureEntries:()=>[],drainDrag:async j=>{j.accepted=[{guid:'group',transform:{position:[3,4,5]}}];},
+        remember(){},persist:async()=>{},document:{hidden:false},controls(){},renderInspector(){},syncSelection(){},
+        error:e=>{throw e;},game:{editActants:async()=>{throw Error('Unexpected recovery');}}};
+    const finishDrag=runInNewContext(`${source.slice(start,end)}\nfinishDrag`,context);
+    await finishDrag();
+    assert.deepEqual(Array.from(authored.entities.group.position),[3,4,5]);
+});

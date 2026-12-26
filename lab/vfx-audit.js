@@ -13,7 +13,7 @@ export async function auditVFX(){
   delete doc.entities.cube;root.children=root.children.filter(x=>x!=='cube');
   doc.settings.environment.background.color=[.25,.25,.25,1];doc.settings.rendering.tonemap='none';
   for(const [i,preset] of ['fire','smoke','fireball','sparks'].entries()){
-   const id='particleSystem-'+preset;root.children.push(id);doc.entities[id]={...structuredClone(template),resource_id:id,name:id,enabled:false,position:[(i-1.5)*1.3,-.4,2],components:{particleSystem:{enabled:true,preset,...(preset==='smoke'?{color:[.06,.06,.06,.65]}:{})}}};
+   const id='particleSystem-'+preset;root.children.push(id);doc.entities[id]={...structuredClone(template),resource_id:id,name:id,enabled:false,position:[(i-1.5)*1.3,-.4,2],components:{particleSystem:{enabled:true,effectPreset:preset,...(preset==='smoke'?{color:[.06,.06,.06,.65]}:{})}}};
   }
   source.manifest.settings={quality:'performance',fps:30,resolution:[480,270],adaptiveQuality:false};source.readScene=async()=>structuredClone(doc);
   game=await openProjectGame(canvas,null,{source,systems:{scripts:false,physics:false,animation:false,audio:false}});

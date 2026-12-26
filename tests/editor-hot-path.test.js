@@ -27,7 +27,7 @@ test('scene edit planner classifies transforms, effects, settings and no-op',()=
     const pose=change(doc,d=>{d.entities[id].position=[1,2,3];});
     assert.equal(planSceneEdit(doc,pose).kind,'transforms');
     assert.equal(hierarchyChanged(doc,pose),false);
-    const effects=change(doc,d=>{d.entities[id].components.volumeEffect={enabled:true,preset:'fog'};});
+    const effects=change(doc,d=>{d.entities[id].components.volumeEffect={enabled:true,effectPreset:'smoke'};});
     assert.equal(planSceneEdit(doc,effects).kind,'transforms');
     assert.equal(hierarchyChanged(doc,effects),true);
     const graphics=change(doc,d=>{d.settings.rendering.exposure=2;});

@@ -13,7 +13,7 @@ export function snapshotJSON(document){
 import {t} from './i18n.js';
 import {componentSection,labelControl,selectControl,colorControl,axisControl} from './fields.js';
 import {properties,formatBytes} from './panel-tools.js';
-const sectionIcons=Object.freeze({environment:'sphere',background:'image',lighting:'sun',atmosphere:'weather',fog:'fog',weather:'weather',wind:'wind',physics:'box',rendering:'camera',lightmapping:'light',globalIllumination:'sun',shadows:'sun',volumetricLighting:'light',streak:'light',flare:'sun',vignette:'frame',autoExposure:'eye',grading:'settings',lut:'image',aa:'grid',sharpen:'frame'});
+const sectionIcons=Object.freeze({environment:'sphere',background:'image',lighting:'sun',atmosphere:'weather',fog:'fog',weather:'weather',wind:'wind',physics:'box',rendering:'camera',lightmapping:'light',globalIllumination:'sun',shadows:'sun',volumetricLighting:'light',ao:'sphere',bloom:'light',streak:'light',flare:'sun',vignette:'frame',autoExposure:'eye',grading:'settings',lut:'image',aa:'grid',sharpen:'frame'});
 // A mode change and its asset reference are one authored operation. A null
 // result means the inspector must wait for the user to select a compatible asset.
 export function backgroundModeChange(background,type,assetPath){
@@ -152,10 +152,10 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 row.append(name,input);
                 parent.append(row);
             }else labelControl(parent,key==='videoFrameRate'?t('FPS del fondo (0 = original)'):key==='videoUpdateHz'?t('Frecuencia IBL (Hz, 0 = auto)'):isLighting&&key==='asset'?t('Imagen IBL independiente'):key,input);
-            if(sectionPath==='rendering.geometryLOD'&&key==='profile'){
+            if(sectionPath==='rendering.geometryLOD'&&key==='processPreset'){
                 const explanation=doc.createElement('p');
                 explanation.className='readonly';
-                explanation.textContent=t('Global hereda la calidad del proyecto. Auto adapta el perfil al hardware. Performance, Balanced y Quality fijan el perfil; Realistic utiliza Quality. Manual habilita los umbrales de error e impostores en píxeles.');
+                explanation.textContent=t('processPreset en global hereda la calidad del proyecto. Auto se adapta al hardware. Realistic usa el perfil Quality. Manual habilita los umbrales en píxeles.');
                 parent.append(explanation);
             }
             if(sectionPath==='rendering.geometryLOD'&&key==='mode'){
@@ -172,6 +172,12 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 parent.append(info);
             }
             if(input===modeInput)parent.append(note);
+            if (sectionPath === 'environment.weather' && key === 'weatherPreset') {
+                const info = doc.createElement('p');
+                info.className = 'readonly';
+                info.textContent = t('weatherPreset elige el clima. processPreset ajusta la cantidad de partículas y el detalle de las nubes.');
+                parent.append(info);
+            }
             if(isAtmosphere&&key==='enabled'){
                 const info=doc.createElement('p');
                 info.className='readonly';
@@ -187,7 +193,7 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
             if(isAtmosphere&&key==='hazeEnabled'){
                 const info=doc.createElement('p');
                 info.className='readonly';
-                info.textContent=t('Haze reutiliza fog y comparte densidad y anisotropía con la volumetría activa. Weather tiene prioridad; desactivá haze para usar los ajustes independientes de fog y volumetricLighting.');
+                info.textContent=t('Haze y weather comparten la capa atmosférica cercana. La niebla de distancia se configura por separado en fog.');
                 parent.append(info);
             }
             if(path.join('.')==='rendering.aa'&&key==='mode'){

@@ -2,14 +2,14 @@
 
 ## Runtime contract
 
-The engine owns the scene schema, validation, camera grid, streaming decisions, visibility proofs, GPU commands and diagnostics. They are available without the editor. The editor uses the same public entry point as a game. Existing scene files inherit defaults.
+The engine owns the scene schema, validation, camera grid, streaming decisions, visibility proofs, GPU commands and diagnostics. They are available without the editor. The editor uses the same public entry point as a game. Omitted fields inherit defaults.
 
 ```js
 import {sceneSettings} from './src/index.js';
 
 const settings = sceneSettings({
     world: {worldChunkSize: 64, subdivision: 'auto', maxSubdivisionDepth: 4},
-    occlusion: {mode: 'hybrid', processing: 'global', persistentCache: true}
+    occlusion: {mode: 'hybrid', processPreset: 'global', persistentCache: true}
 });
 documentData.settings = settings;
 // Open documentData through the normal scene API, then present a frame.

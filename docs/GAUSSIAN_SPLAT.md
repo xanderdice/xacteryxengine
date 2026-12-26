@@ -1,4 +1,4 @@
-# Native Gaussian splatting — experimental feature (documented for 0.10.127)
+# Native Gaussian splatting — experimental feature (documented for 0.10.131)
 
 The 0.10.44 physical checkpoint remains the rollback. This is an initial integration, not a low-end certification or a complete PlayCanvas-compatible importer.
 
@@ -56,7 +56,7 @@ Project profile ceilings by resource tier (not performance guarantees):
 | Medium | 131,072 | 262,144 | 524,288 |
 | Large | 262,144 | 1,048,576 | 2,097,152 |
 
-Actual admission also obeys native binding/dispatch limits, available tracked allocation budget and deferred resource retirement. Per-component quality selects LOD and screen contribution thresholds, not the global cap. GPU buffers cost 100.25 bytes per allocated slot (36 input, 48 projected, 16 ping-pong keys, 0.25 histogram), plus actor uniforms and indirect/parameter buffers; allocations may round up. Bounded reusable input staging holds at most 16,384 records; only changed selections upload record data, actor data still uploads per frame. Source residency and import reservations are distinct limits; neither tracked count nor allocation represents measured total VRAM.
+Actual admission also obeys native binding/dispatch limits, available tracked allocation budget and deferred resource retirement. Per-component `processPreset` defaults to `global` and selects LOD and screen contribution thresholds, not the global cap. GPU buffers cost 100.25 bytes per allocated slot (36 input, 48 projected, 16 ping-pong keys, 0.25 histogram), plus actor uniforms and indirect/parameter buffers; allocations may round up. Bounded reusable input staging holds at most 16,384 records; only changed selections upload record data, actor data still uploads per frame. Source residency and import reservations are distinct limits; neither tracked count nor allocation represents measured total VRAM.
 
 Native WebGPU computes anisotropic projection in pixel units, rejects Gaussian three-sigma support crossing the eye plane (where local perspective linearization is invalid), and evaluates the determinant from projected axes for numerical stability. Ordinary assets retain 0.3 pixel² covariance dilation; antialiased training uses 0.1 pixel² with matching opacity compensation. Performance and Balanced can reject negligible screen contributions. Eight stable GPU radix passes (histogram, section scan, stable scatter) order global depth keys, with culled sentinels last. A single indirect premultiplied HDR draw spans all components; shadow views draw separately. Center-depth sorting is approximate for intersecting transparency and mixed particles/meshes. TAA uses spatial fallback while splats are admitted. Editor framing uses weighted page-center quantiles in dense captures, while true conservative culling still includes outliers. No splat-specific Hi-Z or fragment-overdraw solver; the eye-plane guard can remove part of a Gaussian that intersects the camera.
 

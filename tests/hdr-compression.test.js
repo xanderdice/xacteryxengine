@@ -195,7 +195,7 @@ test('project history retains only reopenable HDR metadata and restores IBL by a
     const {renderer,resources}=fixture(),source=hdr(),env=new EnvironmentManager(renderer);renderer.environment=env;
     const id='asset-00000000-0000-0000-0000-000000000001';let reads=0;
     const project=new ProjectResources({renderer},new Map(),async key=>{assert.equal(key,id);reads++;return {path:'sky.hdr',stream:stream(source)};});
-    const scene={version:1,nodes:[],settings:{environment:{background:{type:'solid',asset:id},lighting:{mode:'ibl',qualityPreset:'performance'}}}};
+    const scene={version:1,nodes:[],settings:{environment:{background:{type:'solid',asset:id},lighting:{mode:'ibl',processPreset:'performance'}}}};
     await project.prepare(scene);const prepared=project.assets.get(id);assert.equal(prepared.iblProfileSize,32);assert.equal(reads,1);
     // The asset may enter history before its first GPU upload.
     project.releaseUnused({version:1,nodes:[]},[[id]]);assert.equal(project.assets.get(id),prepared);assert.equal(prepared.compressedCubes,undefined);assert.equal(prepared.iblProfileSize,undefined);

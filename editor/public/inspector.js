@@ -21,7 +21,7 @@ function fieldDisabled(type, key, component) {
 function fieldRequired(type, key) {
     if (key === 'enabled' || key === 'asset' || key === 'bindings') return true;
     if (key === 'type') return type === 'light' || type === 'rigidbody';
-    return key === 'preset' || sceneComponentSchemas[type][key] === 'asset';
+    return key === 'effectPreset' || key === 'processPreset' || sceneComponentSchemas[type][key] === 'asset';
 }
 
 export function componentFields(type, components) {
@@ -296,7 +296,7 @@ export function renderComponents(parent,nodes,{edit,pick,remove,copy,paste,clipb
                 }
             }
         }
-        if(type==='particleSystem'){const note=body.ownerDocument.createElement('p');note.className='readonly';note.textContent=t('Partículas procedurales: los valores del preset son heredados. Fijá un campo para personalizarlo.');body.append(note);}
+        if(type==='particleSystem'||type==='volumeEffect'){const note=body.ownerDocument.createElement('p');note.className='readonly';note.textContent=t('effectPreset define los valores heredados. processPreset controla el procesamiento. Fijá un campo para personalizarlo.');body.append(note);}
         if(type==='light'&&components.some(c=>c.type==='directional')){const note=body.ownerDocument.createElement('p');note.className='readonly';note.textContent=t('Luz directional: el motor usa la primera luz direccional activa como sol principal. Ilumina directamente los objetos y puede generar sombras según castShadows y la configuración de escena. direction indica hacia dónde viaja la luz y prevalece sobre la orientación del Actante cuando está definido. Si atmosphere.sunSource = directional, también controla el cielo y el IBL procedural vinculados.');body.append(note);}
         if(type==='script'&&nodes.length>1){const note=body.ownerDocument.createElement('p');note.textContent='Seleccioná un solo Actante para editar sus bindings.';body.append(note);}
         if(type==='script'&&project&&nodes.length===1)scriptFields(body,components[0],{pick,commit:fn=>edit(type,'bindings',fn)});

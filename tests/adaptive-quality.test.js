@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { QualityPolicy, AdaptiveQuality, qualityPlan } from '../src/renderer/adaptive-quality.js';
 import {applyPresentationQuality} from '../src/assets/project-settings.js';
 import { LODManager } from '../src/renderer/lod.js';
-const make=()=>({renderSerial:0,canvas:{clientWidth:1280,clientHeight:720},pixelRatio:1,resolutionScale:1,shadows:{enabled:true,resolution:1024},lod:{enabled:true,mode:'auto',profile:'balanced'},postprocessing:{enabled:true,ao:{enabled:true,quality:'high',preset:'realistic',strength:.7},bloom:{enabled:true,quality:'high',preset:'manual',intensity:.2},aa:{enabled:false,quality:'high',preset:'realistic'}},profiler:{supported:true,interval:0,sample:null},stats:{cpuSubmitMs:1},render(){this.renderSerial++;this.actual={scale:this.resolutionScale,shadow:this.shadows.resolution,lod:this.lod.adaptiveProfile,ao:this.postprocessing.ao.quality,bloom:this.postprocessing.bloom.quality,interval:this.profiler.interval};}});
+const make=()=>({renderSerial:0,canvas:{clientWidth:1280,clientHeight:720},pixelRatio:1,resolutionScale:1,shadows:{enabled:true,resolution:1024},lod:{enabled:true,mode:'auto',profile:'balanced'},postprocessing:{enabled:true,ao:{enabled:true,quality:'high',processPreset:'realistic',strength:.7},bloom:{enabled:true,quality:'high',processPreset:'manual',intensity:.2},aa:{enabled:false,quality:'high',processPreset:'realistic'}},profiler:{supported:true,interval:0,sample:null},stats:{cpuSubmitMs:1},render(){this.renderSerial++;this.actual={scale:this.resolutionScale,shadow:this.shadows.resolution,lod:this.lod.adaptiveProfile,ao:this.postprocessing.ao.quality,bloom:this.postprocessing.bloom.quality,interval:this.profiler.interval};}});
 function feed(policy,ms,n,clock,source='gpu'){const events=[];for(let i=0;i<n;i++){clock.now+=600;const e=policy.observe({ms,budget:1000/60,now:clock.now,source});if(e)events.push(e);}return events;}
 test('adaptive quality reduces in steps and recovers slowly with GPU headroom',()=>{const p=new QualityPolicy(),c={now:0};assert.equal(feed(p,25,2,c).length,0);assert.equal(feed(p,25,1,c).length,1);assert.equal(p.level,1);assert.equal(feed(p,25,4,c).length,0);feed(p,25,25,c);assert.equal(p.level,4);feed(p,4,80,c);assert.equal(p.level,0);});
 test('adaptive quality ignores isolated spikes, deadband and long sample gaps',()=>{const p=new QualityPolicy(),c={now:0};for(let i=0;i<8;i++){feed(p,25,1,c);feed(p,12,1,c);}assert.equal(p.level,0);feed(p,25,2,c);c.now+=5000;feed(p,25,1,c);assert.equal(p.level,0);assert.equal(p.observe({ms:NaN,budget:16,now:c.now}),null);});
@@ -64,13 +64,13 @@ test('supported but unresolved GPU samples cannot hide sustained presentation pr
 });
 test('adaptive optical budgets lower GI, volume and temporal workload without rewriting authored settings',()=>{
  const r=make(),q=new AdaptiveQuality(r),p=r.postprocessing;
- Object.assign(p,{gi:{enabled:true,qualityPreset:'realistic',samples:16,resolutionDivisor:2},volume:{enabled:true,qualityPreset:'realistic',steps:32,resolutionDivisor:2,maxLocalLights:4},aa:{enabled:true,mode:'temporal',preset:'realistic',quality:'high'}});
+ Object.assign(p,{gi:{enabled:true,processPreset:'realistic',samples:16,resolutionDivisor:2},volume:{enabled:true,processPreset:'realistic',steps:32,resolutionDivisor:2,maxLocalLights:4},aa:{enabled:true,mode:'temporal',processPreset:'realistic',quality:'high'}});
  const authored=structuredClone(p);q.configure({enabled:true});q.policy.level=4;
  const expected={gi:{samples:4,resolutionDivisor:4},volume:{steps:8,resolutionDivisor:4,maxLocalLights:1},aa:{mode:'spatial'}};
  assert.deepEqual(q.report().postCaps,expected);
  r.render=()=>{assert.equal(p.gi.samples,4);assert.equal(p.volume.steps,8);assert.equal(p.aa.mode,'spatial');throw Error('render failure');};
  assert.throws(()=>q.render(null,{now:0}),/render failure/);assert.deepEqual(p,authored);
- p.gi.qualityPreset=p.volume.qualityPreset=p.aa.preset='manual';assert.equal(qualityPlan(r,4).postCaps,undefined);
+ p.gi.processPreset=p.volume.processPreset=p.aa.processPreset='manual';assert.equal(qualityPlan(r,4).postCaps,undefined);
  assert.equal(qualityPlan(r,4,{adaptPost:false}).postCaps,undefined);
 });
 test('packaged quality preserves initial constrained-hardware light start',()=>{

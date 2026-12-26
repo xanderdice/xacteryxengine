@@ -1,6 +1,6 @@
 import {VideoIBL,openEnvironmentVideo,videoOptions,videoRadianceWGSL} from './environment-video.js';
 import {number,integer,choice,color,manual,freezeSchema,fieldValid} from '../core/settings-schema.js';
-import {resolveQualityPreset,subsystemQualityField} from '../gpu/resource-policy.js';
+import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
 import {WindField} from './wind.js';
 import {captureBakeLighting,matchesBakeLighting} from './mobility.js';
 import { CAMERA_TYPE, fogWGSL } from './fog.js';
@@ -141,8 +141,8 @@ function prefilter(sample,n,kernel){if(!kernel)return sample(n);const t=Math.abs
 }
 export const IBL_SIZES=Object.freeze([32,64,128]);
 const cubeSizes=[1,2,4,8,16,...IBL_SIZES];
-export function iblSize(preset,policy,manual=IBL_SIZES[1]){
-    const resolved=resolveQualityPreset(preset,policy);
+export function iblSize(processPreset,policy,manual=IBL_SIZES[1]){
+    const resolved=resolveProcessPreset(processPreset,policy);
     if(resolved==='manual'){
         if(!IBL_SIZES.includes(manual))throw Error('Invalid IBL size');
         return manual;
@@ -307,14 +307,14 @@ function weatherState(base,options){
 const WEATHER_QUALITY=Object.freeze({performance:Object.freeze({rainCount:800,snowCount:400,cloudOctaves:1}),balanced:Object.freeze({rainCount:2400,snowCount:1200,cloudOctaves:2}),realistic:Object.freeze({rainCount:3600,snowCount:1800,cloudOctaves:3})});
 export const weatherQualityDefaults=WEATHER_QUALITY.balanced;
 export class WeatherController {
- configureQuality(preset,policy,manual=weatherQualityDefaults){
-  const effective=resolveQualityPreset(preset,policy),values=effective==='manual'?manual:WEATHER_QUALITY[effective];
+ configureQuality(processPreset,policy,manual=weatherQualityDefaults){
+  const effective=resolveProcessPreset(processPreset,policy),values=effective==='manual'?manual:WEATHER_QUALITY[effective];
   if(!Number.isInteger(values.rainCount)||values.rainCount<0||values.rainCount>8192||!Number.isInteger(values.snowCount)||values.snowCount<0||values.snowCount>8192||!Number.isInteger(values.cloudOctaves)||values.cloudOctaves<1||values.cloudOctaves>3)throw Error('Invalid weather processing settings');
-  this.qualityPreset=preset;this.manualQuality=manual;this.processing=values;
+  this.processPreset=processPreset;this.manualQuality=manual;this.processing=values;
  }
- refreshQuality(policy){if(this.qualityPreset)this.configureQuality(this.qualityPreset,policy,this.manualQuality);}
+ refreshQuality(policy){this.configureQuality(this.processPreset,policy,this.manualQuality);}
 
- constructor(clock=null){this.clock=clock;this.enabled=false;this.current=WEATHER_CLEAR;this.from=this.target=WEATHER_CLEAR;this.time=0;this.start=0;this.duration=0;this.progress=1;this.frame=null;}
+ constructor(clock=null){this.processPreset=processPresetField.value;this.clock=clock;this.enabled=false;this.current=WEATHER_CLEAR;this.from=this.target=WEATHER_CLEAR;this.time=0;this.start=0;this.duration=0;this.progress=1;this.frame=null;}
  transitionTo(options,{duration=5,time=this.clock?.()??this.time}={}){
   if(!Number.isFinite(duration)||duration<0||duration>86400||!Number.isFinite(time)||time<0)throw Error('Invalid weather transition time');
   // Validate before changing any state, including in-flight transitions.
@@ -611,6 +611,7 @@ function sameEnvironmentSource(a,b){
 }
 export class EnvironmentManager {
     constructor(renderer){
+        this.processPreset=lightingFields.processPreset.value;
         this.wind=new WindField(renderer.world,renderer.resourcePolicy);
         this.weather=new WeatherController(()=>renderer.lastGameTime??0);
         this.r=renderer;
@@ -803,11 +804,11 @@ export class EnvironmentManager {
         }finally{signal?.removeEventListener('abort',abort);if(this.hdrRequest===request)this.hdrRequest=null;}
     }
     releaseDirectHDR(){this.hdrRequest?.abort();this.hdrRequest=null;if(this.directHDR){releaseEnvironmentSky(this.r,this.directHDR);this.directHDR=null;}}
-    configureLightingQuality(preset,manual=IBL_SIZES[1]){this.qualityPreset=preset;this.manualSize=manual;this.refreshLightingQuality();}
-    refreshLightingQuality(){if(!this.qualityPreset)return;const requested=iblSize(this.qualityPreset,this.r.resourcePolicy,this.manualSize);const size=Math.min(requested,this.preparedHDR?.size??(this.source===this.proceduralSource?32:requested));if(this.size!==size)this.size=size;
+    configureLightingQuality(processPreset,manual=IBL_SIZES[1]){this.processPreset=processPreset;this.manualSize=manual;this.refreshLightingQuality();}
+    refreshLightingQuality(){const requested=iblSize(this.processPreset,this.r.resourcePolicy,this.manualSize);const size=Math.min(requested,this.preparedHDR?.size??(this.source===this.proceduralSource?32:requested));if(this.size!==size)this.size=size;
         const p=this.preparedHDR;
         if(p?.videoSource!==undefined&&p.authoredVideoHz!==undefined){
-            const preset=resolveQualityPreset(this.qualityPreset,this.r.resourcePolicy),hz=p.authoredVideoHz||({performance:2,balanced:10,realistic:30,manual:10}[preset]??2);
+            const preset=resolveProcessPreset(this.processPreset,this.r.resourcePolicy),hz=p.authoredVideoHz||({performance:2,balanced:10,realistic:30,manual:10}[preset]??2);
             p.videoOptions.updateHz=hz;
             if(this.video)this.video.options.updateHz=hz;
         }
@@ -867,8 +868,8 @@ export class EnvironmentManager {
             const sunRadiance=sun?sun.color.map(v=>Math.max(0,v*sun.intensity)):[1,1,1];
             this.proceduralSource=settings.enabled?daylightSky({...settings,...visual,sunElevation,sunAzimuth,sunRadiance}):proceduralSky;
         }
-        // Reuse geometry fog for ambient aerial perspective. Sample away
-        // from the forward solar lobe; no second extinction pass is needed.
+        // Publish the atmospheric haze as a separate weatherFog medium, preserving
+        // authored distance Fog. Sample away from the forward solar lobe.
         const azimuth=sunAzimuth*PI/180;
         this.atmosphereMedium=settings.enabled&&settings.hazeEnabled&&visual.hazeDensity>0?{
             enabled:true,mode:'atmosphere',density:visual.hazeDensity,anisotropy:visual.anisotropy,
@@ -1209,22 +1210,19 @@ export const atmosphereFields=freezeSchema({
     enabled:{value:false},sunSource:choice('directional',['directional','manual']),
     cycleEnabled:{value:false},timeOfDay:number(12,0,24),dayDurationSeconds:number(600,0,864000),
     sunElevation:number(35,5,90),sunAzimuth:number(0,-180,180),
-    qualityPreset:subsystemQualityField,updateHz:manual(number(1,.1,4),'qualityPreset'),bakeSamples:manual(choice(64,[16,32,64]),'qualityPreset'),
+    processPreset:processPresetField,updateHz:manual(number(1,.1,4)),bakeSamples:manual(choice(64,[16,32,64])),
     visualPreset:choice('normal',['normal','cinematic','manual']),hazeEnabled:{value:true},
     turbidity:manual(number(2,1,8),'visualPreset'),groundAlbedo:manual(number(.2,0,1),'visualPreset'),
     rayleigh:manual(number(1,0,4),'visualPreset'),mie:manual(number(1,0,4),'visualPreset'),
     anisotropy:manual(number(.76,-.9,.9),'visualPreset'),hazeDensity:manual(number(.002,0,2),'visualPreset')
 });
 export function atmosphereProcessing(settings,policy){
-    const profile=resolveQualityPreset(settings.qualityPreset,policy);
+    const profile=resolveProcessPreset(settings.processPreset,policy);
     return profile==='manual'?{hz:settings.updateHz,samples:settings.bakeSamples}:ATMOSPHERE_PROCESSING[profile];
 }
 export function atmosphereVisual(settings){return ATMOSPHERE_VISUAL[settings.visualPreset]??settings;}
-// Old scenes keep their independent sun, authored optical parameters and fog.
-export function readAtmosphere(input={}){
-    if(!input||Object.getPrototypeOf(input)!==Object.prototype||Object.keys(input).some(key=>!Object.hasOwn(atmosphereFields,key)))throw Error('Invalid atmosphere settings');
-    const legacy=!Object.hasOwn(input,'sunSource')&&!Object.hasOwn(input,'visualPreset')&&['sunElevation','sunAzimuth','turbidity','groundAlbedo'].some(key=>Object.hasOwn(input,key));
-    const data=legacy?{sunSource:'manual',visualPreset:'manual',qualityPreset:'manual',hazeEnabled:false,...input}:input;
+export function readAtmosphere(data={}){
+    if(!data||Object.getPrototypeOf(data)!==Object.prototype||Object.keys(data).some(key=>!Object.hasOwn(atmosphereFields,key)))throw Error('Invalid atmosphere settings');
     return Object.fromEntries(Object.entries(atmosphereFields).map(([key,d])=>{
         const value=Object.hasOwn(data,key)?data[key]:d.value;
         if(!fieldValid(d,value))throw Error('Invalid atmosphere setting '+key);
@@ -1238,16 +1236,16 @@ export const lightingFields=freezeSchema({
     videoUpdateHz:integer(0,0,60),
     color:color([.12,.14,.19]),
     intensity:number(1,0,64),
-    qualityPreset:subsystemQualityField,
-    cubeSize:manual(choice(IBL_SIZES[1],IBL_SIZES),'qualityPreset')
+    processPreset:processPresetField,
+    cubeSize:manual(choice(IBL_SIZES[1],IBL_SIZES))
 });
 export const weatherFields=freezeSchema({
     enabled:{value:false},
-    preset:choice('clear',Object.keys(WEATHER_PRESETS)),
-    qualityPreset:subsystemQualityField,
-    rainCount:manual(integer(weatherQualityDefaults.rainCount,0,8192),'qualityPreset'),
-    snowCount:manual(integer(weatherQualityDefaults.snowCount,0,8192),'qualityPreset'),
-    cloudOctaves:manual(integer(weatherQualityDefaults.cloudOctaves,1,3),'qualityPreset')
+    weatherPreset:choice('clear',Object.keys(WEATHER_PRESETS)),
+    processPreset:processPresetField,
+    rainCount:manual(integer(weatherQualityDefaults.rainCount,0,8192)),
+    snowCount:manual(integer(weatherQualityDefaults.snowCount,0,8192)),
+    cloudOctaves:manual(integer(weatherQualityDefaults.cloudOctaves,1,3))
 });
 
 export function applyEnvironmentSettings(r,settings,assets){
@@ -1262,7 +1260,7 @@ export function applyEnvironmentSettings(r,settings,assets){
     e.setVideoFrameRate?.(b.videoFrameRate);
     if(e.enabled!==(l.mode==='ibl')&&e.probes?.some(p=>p.reflection))e.dirty=true;
     e.enabled=l.mode==='ibl';e.background=b.type!=='solid';e.backgroundOnly=e.background;e.backgroundIntensity=b.intensity;
-    e.configureLightingQuality?.(l.qualityPreset,l.cubeSize);
+    e.configureLightingQuality?.(l.processPreset,l.cubeSize);
     if(source?.videoSource!==undefined){
         source.authoredVideoHz=l.videoUpdateHz;source.videoOptions.loop=b.videoLoop;
         if(e.video){e.video.media.video.loop=b.videoLoop;e.video.options.loop=b.videoLoop;}e.refreshLightingQuality();
@@ -1270,7 +1268,7 @@ export function applyEnvironmentSettings(r,settings,assets){
     if(background?.videoSource!==undefined){background.videoOptions.loop=b.videoLoop;if(background.producer){background.producer.options.loop=b.videoLoop;background.producer.media.video.loop=b.videoLoop;}}
     e.ambient.color=l.color;e.ambient.intensity=l.mode==='ambient'?l.intensity:0;e.intensity=l.intensity;
     r.clearColor=b.color;r.fog=fog;
-    e.weather.configureQuality(weather.qualityPreset,r.resourcePolicy,{rainCount:weather.rainCount,snowCount:weather.snowCount,cloudOctaves:weather.cloudOctaves});
-    if(weather.enabled)e.weather.transitionTo(weather.preset,{duration:0});else e.weather.disable();
+    e.weather.configureQuality(weather.processPreset,r.resourcePolicy,{rainCount:weather.rainCount,snowCount:weather.snowCount,cloudOctaves:weather.cloudOctaves});
+    if(weather.enabled)e.weather.transitionTo(weather.weatherPreset,{duration:0});else e.weather.disable();
     e.wind.configure(wind);
 }

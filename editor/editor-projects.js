@@ -35,7 +35,7 @@ import { parseKTX2, textureCacheRangeLimit, textureFormat } from '../src/gpu/tex
 import { readTextureRange } from './texture-cache-range.js';
 import {bc7KTX2Header} from '../src/gpu/bc7.js';
 import { decodeGLBLightmapPackage } from '../src/assets/glb-lightmap-package.js';
-import {parseGLBRanges} from '../src/assets/glb-data.js';
+import {parseGLBRanges,nodeMatrix} from '../src/assets/glb-data.js';
 import {CooperativeWork} from '../src/core/cooperative-work.js';
 import {buildFingerprint} from '../tools/build-fingerprint.js';
 import { planGLBPackage, validateGLBReimport } from './glb-package.js';
@@ -1324,6 +1324,32 @@ if errorlevel 1 (
             }
             if(registry.size!==before)await this.saveRegistry(p,registry);
             return items.sort((a,b)=>a.path.localeCompare(b.path));
+        }
+        if(op==='modelHierarchy'){
+            const source=registeredPath(registry,data.id);
+            if(!/\.glb$/i.test(source))throw Error('Expected GLB model');
+            const {json}=await modelMetadata(await inside(p.assets,source,false));
+            const scene=json.scenes?.[json.scene??0];
+            if(!scene||!Array.isArray(scene.nodes))throw Error('GLB scene missing');
+            const nodes=json.nodes??[],meshes=json.meshes??[],visited=new Set(),order=[],stack=scene.nodes.slice().reverse().map(index=>({index,parent:-1,depth:1}));
+            while(stack.length){
+                const {index,parent,depth}=stack.pop(),node=nodes[index];
+                if(!Number.isInteger(index)||!node||visited.has(index)||depth>sceneLimits.maxDepth-2)throw Error('Invalid GLB hierarchy');
+                visited.add(index);if(visited.size>sceneLimits.maxActants-2)throw Error('GLB exceeds scene hierarchy limit');
+                if(node.mesh!==undefined&&(!Number.isInteger(node.mesh)||!meshes[node.mesh]?.primitives?.length))throw Error('Invalid GLB mesh reference');
+                order.push({index,parent,name:node.name??`Node ${index}`,matrix:Array.from(nodeMatrix(node)),mesh:node.mesh??null});
+                for(const child of [...(node.children??[])].reverse())stack.push({index:child,parent:index,depth:depth+1});
+            }
+            // The native rigid loader publishes unique primitives in first-use traversal order.
+            const primitives=[],seen=new Set();
+            for(const node of order)if(node.mesh!==null)for(const [primitiveIndex,primitive] of meshes[node.mesh].primitives.entries()){
+                const key=`${node.mesh}:${primitiveIndex}`;
+                if(seen.has(key))continue;
+                seen.add(key);primitives.push({mesh:node.mesh,primitive:primitiveIndex,materialIndex:primitive.material??null});
+            }
+            const links=await this.modelLinks(p,registry,data.id),materials=new Map();
+            for(const descriptor of links)for(const [index,primitive] of descriptor.primitives.entries())materials.set(`${descriptor.index}:${index}`,primitive.material);
+            return {source:data.id,animated:!!(json.animations?.length||json.skins?.length||meshes.some(mesh=>mesh.primitives.some(primitive=>primitive.targets?.length))),nodes:order,primitives:primitives.map((primitive,index)=>({...primitive,handle:`${data.id}:mesh:${index}`,material:materials.get(`${primitive.mesh}:${primitive.primitive}`)??'matte'}))};
         }
         if(op==='modelLinks'){if(!/\.glb$/i.test(registeredPath(registry,data.id)))throw Error('Expected model asset');return this.modelLinks(p,registry,data.id);}
         if(op==='assetInfo')return this.describeAsset(p,data);

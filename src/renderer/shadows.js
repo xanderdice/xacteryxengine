@@ -1,5 +1,5 @@
 import {integer,choice,manual,freezeSchema} from '../core/settings-schema.js';
-import {resolveQualityPreset,subsystemQualityField} from '../gpu/resource-policy.js';
+import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
 import {meshPipeline} from '../gpu/vertex-layout.js';
 import { CAMERA_BASE_BYTES, CAMERA_BYTES } from './fog.js';
 import { INSTANCE, INDIRECT_BYTES, indirectData } from './visibility-metrics.js';
@@ -138,7 +138,7 @@ export class ShadowManager {
         this.sampler=this.device.createSampler({compare:'less-equal',magFilter:'linear',minFilter:'linear',addressModeU:'clamp-to-edge',addressModeV:'clamp-to-edge'});
     }
     configureQuality(settings){this.qualitySettings={...settings};this.enabled=settings.enabled;this.refreshQuality();}
-    refreshQuality(){const s=this.qualitySettings;if(!s)return;const profile=resolveQualityPreset(s.qualityPreset,this.renderer.resourcePolicy);Object.assign(this,profile==='manual'?{resolution:s.resolution,maxCascades:s.maxCascades,maxViews:s.maxViews,filter:s.filter}:SHADOW_PROFILES[profile]);this.cache=s.cache;this.coarseCulling=s.coarseCulling;}
+    refreshQuality(){const s=this.qualitySettings;if(!s)return;const profile=resolveProcessPreset(s.processPreset,this.renderer.resourcePolicy);Object.assign(this,profile==='manual'?{resolution:s.resolution,maxCascades:s.maxCascades,maxViews:s.maxViews,filter:s.filter}:SHADOW_PROFILES[profile]);this.cache=s.cache;this.coarseCulling=s.coarseCulling;}
     begin(center,far,camera=null) {
         this.center=center; this.far=far;this.camera=camera;this.cascades=[]; this.pending.length=0; this.dropped=0;
         const requested=finite(this.resolution,1024,128,this.device.limits.maxTextureDimension2D);
@@ -262,11 +262,11 @@ export class ShadowManager {
 
 export const shadowFields=freezeSchema({
     enabled:{value:true},
-    qualityPreset:subsystemQualityField,
-    resolution:manual(choice(SHADOW_PROFILES.balanced.resolution,[128,256,512,1024,2048,4096]),'qualityPreset'),
-    maxCascades:manual(integer(SHADOW_PROFILES.balanced.maxCascades,1,3),'qualityPreset'),
-    maxViews:manual(integer(SHADOW_PROFILES.balanced.maxViews,1,MAX_SHADOW_VIEWS),'qualityPreset'),
-    filter:manual(choice('light',['light','pcf','pcss']),'qualityPreset'),
+    processPreset:processPresetField,
+    resolution:manual(choice(SHADOW_PROFILES.balanced.resolution,[128,256,512,1024,2048,4096])),
+    maxCascades:manual(integer(SHADOW_PROFILES.balanced.maxCascades,1,3)),
+    maxViews:manual(integer(SHADOW_PROFILES.balanced.maxViews,1,MAX_SHADOW_VIEWS)),
+    filter:manual(choice('light',['light','pcf','pcss'])),
     cache:{value:true},
     coarseCulling:{value:true}
 });

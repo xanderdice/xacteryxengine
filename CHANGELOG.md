@@ -1,3 +1,11 @@
+## 0.10.131 — Processing and content presets
+
+- Standardize all scalable scene groups and components on `processPreset` with `global` inheritance. Group AO and bloom under `rendering.ao` and `rendering.bloom` and share the post-effect application path.
+- Separate `weatherPreset`, `visualPreset` and `effectPreset` from budgets. Use the same selectors in the renderer, Worker, editor, effects preview and Unified Update Lab.
+- Rename the post-processing setter to `setProcessPreset` and expose `volumeProcessPresets`. Keep the resolved mesh profile separate from authored geometry LOD settings.
+- Breaking change for scene v2 documents and scripts. Retired field names have no aliases or automatic conversion. See the [manual](src/manual.md#processing-and-content-presets).
+- Add regression coverage for defaults, manual fields, project inheritance, independent content, particle limits and rejected keys. Physical WebGPU validation remains pending for this release.
+
 ## 0.10.130 — Unified environment candidate (physical WebGPU validation pending)
 
 - Add independent distance and climate fog layers to the shared Camera uniform and existing geometry, sky, particle and Gaussian Splat WGSL passes; climate haze no longer disables authored far fog.

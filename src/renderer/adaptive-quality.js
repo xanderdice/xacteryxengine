@@ -1,6 +1,6 @@
 import {number,freezeSchema} from '../core/settings-schema.js';
 import {DEFAULT_PRESENTATION_FPS} from '../core/clock.js';
-import {GI_PROFILES} from './post-presets.js';
+import {GI_PROFILES,postEffectNames} from './post-presets.js';
 import {VOLUME_PROFILES} from './volumetric.js';
 
 // Optional feedback controller. No GPU readback beyond the existing asynchronous profiler.
@@ -49,9 +49,9 @@ export const QUALITY_LEVELS=Object.freeze([
  {scale:.70,postLow:true,shadowCap:512,lod:'performance'},
  {scale:.50,postLow:true,shadowCap:256,lod:'performance'}
 ].map(Object.freeze));
-const POST_SIGNATURE_EFFECTS=['ao','bloom','streak','flare','vignette','autoExposure','grading','lut','aa','sharpen','gi','volume'];
-const POST_SIGNATURE_FIELDS=['enabled','preset','quality','intensity','strength','resolution','radius','length','threshold','mode','look','qualityPreset','samples','resolutionDivisor','steps','maxLocalLights','density'];
-const SIGNATURE_GROUPS=[['canvas',['clientWidth','clientHeight']],['shadows',['enabled','resolution','softness']],['lod',['mode','profile']],['postprocessing',['enabled']]];
+const POST_SIGNATURE_EFFECTS=[...postEffectNames,'gi','volume'];
+const POST_SIGNATURE_FIELDS=['enabled','processPreset','quality','intensity','strength','resolution','radius','length','threshold','mode','look','samples','resolutionDivisor','steps','maxLocalLights','density'];
+const SIGNATURE_GROUPS=[['canvas',['clientWidth','clientHeight']],['shadows',['enabled','resolution','softness']],['lod',['mode','processPreset','profile']],['postprocessing',['enabled']]];
 const SIGNATURE_ROOT=['pixelRatio','resolutionScale','canvasResolution'];
 const valid=v=>Number.isFinite(v)&&v>0;
 
@@ -91,7 +91,7 @@ export function qualityPlan(renderer,level,{adaptPost=true,adaptShadows=true,ada
  const tier=QUALITY_LEVELS[level];if(!tier)throw Error('Nivel de calidad inválido');
  const post=renderer.postprocessing,changes=[];
  if(adaptPost&&tier.postLow&&post?.enabled!==false)for(const name of ['ao','bloom','streak','aa']){
-  const effect=post?.[name];if(effect?.enabled&&effect.preset!=='manual'&&effect.quality==='high')changes.push(name);
+  const effect=post?.[name];if(effect?.enabled&&effect.processPreset!=='manual'&&effect.quality==='high')changes.push(name);
  }
  const scale=bestEffort&&level>=LIGHT_QUALITY_LEVEL?(level===LIGHT_QUALITY_LEVEL?LIGHT_RESOLUTION_SCALE:MIN_BEST_EFFORT_RESOLUTION_SCALE):tier.scale;
  // Optional effects keep their authored settings; only automatic quality is capped.
@@ -99,7 +99,7 @@ export function qualityPlan(renderer,level,{adaptPost=true,adaptShadows=true,ada
  if(adaptPost&&level>=LIGHT_QUALITY_LEVEL&&post?.enabled!==false){
   for(const [name,profiles] of [['gi',GI_PROFILES],['volume',VOLUME_PROFILES]]){
    const effect=post?.[name];
-   if(!effect?.enabled||effect.qualityPreset==='manual'||effect.debug)continue;
+   if(!effect?.enabled||effect.processPreset==='manual'||effect.debug)continue;
    const cap=profiles[level===MIN_QUALITY_LEVEL?'performance':'balanced'],fields={};
    for(const [key,value] of Object.entries(cap)){
     const current=effect[key];
@@ -109,7 +109,7 @@ export function qualityPlan(renderer,level,{adaptPost=true,adaptShadows=true,ada
   }
   // The output-sized temporal history is expensive on shared-memory GPUs.
   // At maximum automatic pressure, use the existing spatial path, not a second TAA.
-  if(level===MIN_QUALITY_LEVEL&&post?.aa?.enabled&&post.aa.mode==='temporal'&&post.aa.preset!=='manual')caps.aa={mode:'spatial'};
+  if(level===MIN_QUALITY_LEVEL&&post?.aa?.enabled&&post.aa.mode==='temporal'&&post.aa.processPreset!=='manual')caps.aa={mode:'spatial'};
  }
  const ceiling=renderer.resolutionScale;
  return {...(Object.keys(caps).length?{postCaps:caps}:{}),scale:adaptResolution?Math.min(ceiling,Math.max(minResolutionScale,ceiling*scale)):ceiling,...(bestEffort?{shadowDistanceScale:adaptShadows?scale:1}:{}),shadowResolution:adaptShadows&&renderer.shadows?.enabled?Math.min(renderer.shadows.resolution,tier.shadowCap):renderer.shadows?.resolution,lodProfile:adaptLOD&&renderer.lod?.enabled&&renderer.lod.mode==='auto'?(renderer.resourcePolicy?.plan?.profile==='auto'?(level===0&&renderer.resourcePolicy.plan.tier==='large'?'quality':level<3?'balanced':'performance'):tier.lod):null,postLow:changes};

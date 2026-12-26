@@ -10,7 +10,7 @@ test('runtime modules and representative execution work in a distribution with n
     await cp(new URL('src/',root),join(dir,'src'),{recursive:true});
     await writeFile(join(dir,'package.json'),'{"type":"module"}');
     await mkdir(join(dir,'tests','fixtures'),{recursive:true});
-    const suites=['scene','scripts','environment','hdr-compression','shadows','postprocessing','adaptive-quality'];
+    const suites=['scene','scripts','environment','hdr-compression','shadows','postprocessing','adaptive-quality','process-presets'];
     for(const name of suites)await cp(new URL('tests/'+name+'.test.js',root),join(dir,'tests',name+'.test.js'));
     for(const name of ['engine-independence.mjs','simulation-worker-node.js'])await cp(new URL('tests/fixtures/'+name,root),join(dir,'tests','fixtures',name));
     const env={...process.env};delete env.NODE_TEST_CONTEXT;

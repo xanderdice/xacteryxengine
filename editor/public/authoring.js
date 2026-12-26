@@ -102,7 +102,7 @@ export function duplicateBranch(document,id){
 // A single detached TRS gesture, not a second World or a renderable Actant.
 // The mirror supplies the parent matrix; the Worker owns committed values.
 export function gestureTarget(node,mirror){
-    if(!node||!mirror||node.matrix||node.model||!node.position||!node.rotation||!node.scale)return null;
+    if(!node||!mirror||node.matrix||!node.position||!node.rotation||!node.scale)return null;
     const local=new Float32Array(16),matrix=new Float32Array(16),t={};
     for(const key of transformKeys)t[key]=[...node[key]];
     t.update=()=>{compose(t.position,t.rotation,t.scale,local);return mirror.parent?multiply(mirror.parent.transform.update(),local,matrix):local;};
@@ -186,4 +186,89 @@ export function splatInteriorPose(bounds,m){
 
 export function flipSplatZ([x,y,z]){
     return [x,y,z+(z>0?-Math.PI:Math.PI)];
+}
+
+// The engine imports GLB matrices in LH coordinates. Convert to editable TRS
+// only when an exact TRS representation exists; never silently lose shear.
+export function editableGLBTransform(matrix){
+    if(!Array.isArray(matrix)||matrix.length!==16||!matrix.every(Number.isFinite))throw Error('Invalid GLB node matrix');
+    const position=matrix.slice(12,15);
+    const scale=[Math.hypot(matrix[0],matrix[1],matrix[2]),Math.hypot(matrix[4],matrix[5],matrix[6]),Math.hypot(matrix[8],matrix[9],matrix[10])];
+    if(scale.some(value=>value<1e-9))throw Error('GLB node has a singular transform');
+    const determinant=matrix[0]*(matrix[5]*matrix[10]-matrix[6]*matrix[9])-matrix[4]*(matrix[1]*matrix[10]-matrix[2]*matrix[9])+matrix[8]*(matrix[1]*matrix[6]-matrix[2]*matrix[5]);
+    if(determinant<0)scale[0]=-scale[0];
+    const sine=Math.max(-1,Math.min(1,-matrix[2]/scale[0]));
+    const y=Math.asin(sine);
+    const rotation=Math.abs(Math.cos(y))>1e-6
+        ?[Math.atan2(matrix[6]/scale[1],matrix[10]/scale[2]),y,Math.atan2(matrix[1]/scale[0],matrix[0]/scale[0])]
+        :[0,y,Math.atan2(-matrix[4]/scale[1],matrix[5]/scale[1])];
+    const reconstructed=compose(position,rotation,scale);
+    if(matrix.some((value,index)=>Math.abs(value-reconstructed[index])>1e-4*Math.max(1,Math.abs(value))))throw Error('GLB node has a non-TRS transform; cannot expand without losing geometry');
+    return {position,rotation,scale};
+}
+
+// Rigid GLB nodes become ordinary authored Actants. Animated GLBs remain
+// native instances, since SkinningManager owns their skin/morph hierarchy.
+export function insertRigidGLBHierarchy(document,hierarchy,parent,name,position){
+    if(hierarchy?.animated||!Array.isArray(hierarchy?.nodes)||!Array.isArray(hierarchy?.primitives))throw Error('Expected rigid GLB hierarchy');
+    const byMesh=new Map();
+    for(const primitive of hierarchy.primitives){
+        const key=primitive.mesh,group=byMesh.get(key)??[];
+        group.push(primitive);byMesh.set(key,group);
+    }
+    const pieces=hierarchy.nodes.flatMap(node=>(byMesh.get(node.mesh)??[]).map(primitive=>({node,primitive})));
+    // A single rigid primitive is an ordinary Actant, not a redundant group.
+    // Its GLB node transform is composed with the insertion transform.
+    if(pieces.length===1){
+        const {node,primitive}=pieces[0];
+        const transforms=[];
+        let current=node;
+        while(current){
+            transforms.unshift(current.matrix);
+            current=current.parent===-1?null:hierarchy.nodes.find(candidate=>candidate.index===current.parent);
+            if(current&&transforms.length>sceneLimits.maxDepth)throw Error('GLB hierarchy too deep');
+        }
+        let local=compose(position,[0,0,0],[1,1,1]);
+        for(const matrix of transforms)local=multiply(local,matrix);
+        const transform=editableGLBTransform(Array.from(local));
+        const render={...createSceneComponent('render'),enabled:true,mesh:primitive.handle,material:primitive.material,mobility:'static',lod:true,impostor:true};
+        return insertNode(document,nodeDocument(name,parent,{render},transform));
+    }
+    const count=1+hierarchy.nodes.reduce((n,node)=>n+1+(byMesh.get(node.mesh)?.length>1?byMesh.get(node.mesh).length:0),0);
+    if(Object.keys(document.entities).length+count>sceneLimits.maxActants)throw Error('GLB exceeds Actant limit');
+    const root=insertNode(document,nodeDocument(name,parent,{}, {position})),ids=new Map();
+    for(const source of hierarchy.nodes){
+        const owner=source.parent===-1?root:ids.get(source.parent);
+        if(!owner)throw Error('Invalid GLB node order');
+        const node=nodeDocument(source.name,owner,{},editableGLBTransform(source.matrix));
+        insertNode(document,node);ids.set(source.index,node.resource_id);
+        const primitives=byMesh.get(source.mesh)??[];
+        for(const primitive of primitives){
+            const render={...createSceneComponent('render'),enabled:true,mesh:primitive.handle,material:primitive.material,mobility:'static',lod:true,impostor:true};
+            if(primitives.length===1)node.components.render=render;
+            else insertNode(document,nodeDocument(`Primitive ${primitive.primitive}`,node.resource_id,{render}));
+        }
+    }
+    return root;
+}
+
+// Mesh references use the engine's canonical flat resource handles, not
+// GLB descriptor filenames or an editor-only geometry namespace.
+export function meshReferenceChoices(models,scene){
+    const choices=[{id:'box',path:'Box'},{id:'sphere',path:'Sphere'},{id:'capsule',path:'Capsule'}],known=new Set(choices.map(item=>item.id));
+    for(const {path,hierarchy} of models){
+        if(hierarchy.animated)continue;
+        const names=new Map();
+        for(const node of hierarchy.nodes)if(node.mesh!==null&&!names.has(node.mesh))names.set(node.mesh,node.name);
+        for(const primitive of hierarchy.primitives){
+            if(known.has(primitive.handle))continue;
+            known.add(primitive.handle);
+            choices.push({id:primitive.handle,path:`${path} / ${names.get(primitive.mesh)??'Mesh '+primitive.mesh} / Primitive ${primitive.primitive}`});
+        }
+    }
+    for(const node of Object.values(scene.entities)){
+        const id=node.components.render?.mesh;
+        if(id&&!known.has(id)){known.add(id);choices.push({id,path:id});}
+    }
+    return choices;
 }

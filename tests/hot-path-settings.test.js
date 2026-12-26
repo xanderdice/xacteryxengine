@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {sameBoxCones} from '../src/streaming/visibility-priority.js';
 import {sameSettingsValue} from '../src/core/scene-manager.js';
 import {xactoraengine} from '../src/engine.js';
+import {LODManager} from '../src/renderer/lod.js';
 import {sceneSettings} from '../src/core/scene-settings.js';
 
 test('streaming cones compare every numeric field without serialization',()=>{
@@ -23,24 +24,24 @@ test('settings structural comparison handles reordered keys, nested arrays and c
 });
 
 test('quality changes preserve authored scene LOD off/manual and refresh inherited global',()=>{
- const calls=[];
  const plan={profile:'balanced',lodProfile:'balanced',memoryHint:2,targetFPS:30,textureBudget:100};
  const renderer={
   resourcePolicy:{plan,configure(profile){this.plan={...plan,profile,lodProfile:profile==='realistic'?'quality':'performance'};return this.plan;},report(){return this.plan;}},
-  lod:{enabled:true,configure(value){calls.push(value);Object.assign(this,value);}},
   textureManager:{setBudget(){}},environment:{refreshLightingQuality(){}},impostors:{},shadows:{configureQuality(){}},
   occlusion:{configure(){}},worldChunkSize:64
  };
+ renderer.lod=new LODManager(renderer);
  const engine={renderer,quality:{configure(){}},simulationConfig:{runtimePolicy:'continuity'},presentationFPS:60,worldSettings:{}};
- for(const [mode,profile] of [['off','global'],['auto','manual'],['auto','global']]){
-  const settings=sceneSettings({rendering:{geometryLOD:{mode,profile,errorPixels:4,impostorPixels:36}}});
+ for(const [mode,processPreset] of [['off','global'],['auto','manual'],['auto','global']]){
+  const settings=sceneSettings({rendering:{geometryLOD:{mode,processPreset,errorPixels:4,impostorPixels:36}}});
   renderer.sceneGeometryLOD={...settings.rendering.geometryLOD};
-  calls.length=0;
+  const revision=renderer.lod.policyRevision;
   xactoraengine.prototype.setQuality.call(engine,'realistic');
-  assert.equal(calls.length,1);
+  assert.equal(renderer.lod.policyRevision,revision+1);
+  assert.equal(renderer.lod.processPreset,processPreset);
   assert.equal(renderer.lod.enabled,mode!=='off');
-  assert.equal(renderer.lod.mode,profile==='manual'?'manual-pixels':'auto');
-  assert.equal(renderer.lod.errorPixels,4);
-  if(profile==='global')assert.equal(renderer.lod.profile,'quality');
+  assert.equal(renderer.lod.mode,processPreset==='manual'?'manual-pixels':'auto');
+  assert.equal(renderer.lod.manualErrorPixels,4);
+  if(processPreset==='global')assert.equal(renderer.lod.profile,'quality');
  }
 });

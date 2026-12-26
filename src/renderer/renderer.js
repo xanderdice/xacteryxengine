@@ -148,7 +148,7 @@ export class Renderer {
         this.renderSerial = 0;
         this.tonemap = renderingFields.tonemap.value;
         this.exposure = renderingFields.exposure.value;
-        this.fog = {enabled:false,...fogPreset()};
+        this.fog = {enabled:false, ...fogPreset('global', 'global', this.resourcePolicy)};
         this.clearColor = backgroundFields.color.value.slice();
         this.stats = {};
         this.view = new Float32Array(16);
@@ -1211,7 +1211,6 @@ export class Renderer {
         this.clusters?.prepare(count,c.near??.1,c.far??1000);return lighting;
     }
     uploadCamera(){
-        const wind=this.environment.wind;
         this.device.queue.writeBuffer(this.cameraBuffer,0,this.cameraData,0,this.cameraData.byteLength);
     }
     // Explicit fast mode skips ordered pipeline preparation until requested.

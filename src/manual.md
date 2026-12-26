@@ -1,6 +1,6 @@
 # Xactora Engine — Programming Manual
 
-**API reference for 0.10.128** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
+**API reference for 0.10.133** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
 
 This manual is written for JavaScript developers integrating Xactora into games, interactive websites and tools, with or without the visual editor. It documents the current application entry, runtime lifecycle, scene and material contracts, resource handling, graphics configuration and public exports. The field tables and member inventory at the end were regenerated from the current source rather than copied from historical line numbers. Scene `metadata` is an optional plain object opaque to the runtime; authoring applications own their metadata contracts and migration. The source validators remain authoritative; an exported implementation detail is not necessarily a supported high-level application operation.
 
@@ -144,7 +144,7 @@ Use the scene schema for visual settings and project runtime settings for presen
 | --- | --- |
 | PBR | Metallic-roughness and supported specular-glossiness materials, normal/ORM/AO/emissive/specular maps, unlit and alpha modes. Not every glTF extension is supported. |
 | Environment | `environment.background` and `environment.lighting` may use distinct sources. HDR/LDR panoramas, six-face cubemaps, and compatible videos; independent IBL requires a static asset. |
-| Atmosphere | `environment.atmosphere`: `sunSource` selects the first active directional light or independent manual angles. `visualPreset` controls artistic optical values; `qualityPreset` controls bake cost and cadence. `hazeEnabled` shares the fog/volume medium. See the atmosphere guide below. |
+| Atmosphere | `environment.atmosphere`: `sunSource` selects the first active directional light or independent manual angles. `visualPreset` controls artistic optical values; `processPreset` controls bake cost and cadence. `hazeEnabled` shares the fog/volume medium. See the atmosphere guide below. |
 | Lighting | Directional/point/spot, clustered local lights, lightmap/probe infrastructure, screen-space indirect light (`globalIllumination`) and `volumetricLighting`. Probes are lower-level API via `setEnvironmentProbes`; not a universal editor authoring workflow. |
 | Shadows | Scene `shadows` and per-light shadow properties, cascades, PCF/PCSS choices and mobility/caching. |
 | Post | `rendering` contains tone mapping, exposure, AO, bloom, streak, flare, vignette, auto-exposure, grading, LUT, AA and sharpen. Use manual preset to edit fields marked manual. |
@@ -154,18 +154,39 @@ Use the scene schema for visual settings and project runtime settings for presen
 
 `engine.setQuality(profile)` accepts `auto`, `performance`, `balanced`, `realistic`, `manual`. Subsystem presets may inherit `global`. `applyPresentationQuality(engine, settings)` applies the shared package presentation contract. `resolution` sets the output size or null for automatic sizing; `resolutionScale` is the internal dimension multiplier, not the fraction of pixels. `0.70710678` uses about half the pixels, `0.5` about a quarter. `minResolutionScale` sets the adaptation floor. The editor and packaged game use the same project presentation settings, without a separate viewport quality ceiling. Project presentation edits update the active viewport without reloading the scene. Automatic output size follows each canvas; adaptive decisions are evaluated independently in each session. `adaptResolution`, `adaptShadows`, `adaptLOD`, `adaptPost` opt in/out of specific adaptive changes; authored values are preserved and manual effect presets are respected. Profiles do not guarantee a particular FPS on a device.
 
-### Geometry LOD quality (0.10.92)
+### Processing and content presets
 
-`rendering.geometryLOD.profile` defaults to `global` and inherits the project
+Every scalable group defaults to `processPreset: 'global'`. The project owns `quality`. An explicit budget applies to its group within the shared resource limits. Where offered, `auto` uses device hints and `manual` exposes the controls marked by the schema. Each post effect has its own object, including `rendering.ao` and `rendering.bloom`. The runtime method `postprocessing.setProcessPreset(name, effect)` accepts an optional effect name.
+
+```js
+const settings = sceneSettings({
+    environment: {
+        atmosphere: {enabled:true, visualPreset:'cinematic', processPreset:'performance'},
+        weather: {enabled:true, weatherPreset:'rain', processPreset:'manual', rainCount:600},
+        wind: {enabled:true, processPreset:'global'}
+    },
+    rendering: {
+        ao: {enabled:true, mode:'horizon', processPreset:'balanced'},
+        bloom: {enabled:true, processPreset:'manual', intensity:0.2},
+        geometryLOD: {processPreset:'global'}
+    }
+});
+```
+
+The scene codec rejects superseded keys. Update existing documents and scripts before opening them in 0.10.133. Missing fields use schema defaults. In `fogPreset`, the selected budget seeds density and start distance. Explicit optical values remain in effect when project quality changes. Distance fog stays independent of the weather and haze layer.
+
+### Geometry LOD quality
+
+`rendering.geometryLOD.processPreset` defaults to `global` and inherits the project
 `quality` setting (`performance`, `balanced`, `realistic`, `auto`, or `manual`).
-Legacy explicit `performance`, `balanced`, and `quality` scene values remain valid.
+`realistic` selects the `quality` mesh profile. The cache retains its three mesh profiles.
 The renderer uses projected pixels, not fixed world distances: performance targets
-5.5 px error and 40 px impostor activation, balanced 3/24 px, and realistic
-1.5/12 px. Automatic quality can cap LOD on sustained GPU/CPU pressure; on
+5.5 px error and 80 px impostor activation, balanced 3/64 px, and realistic
+1.5/48 px. Automatic quality can cap LOD on sustained GPU/CPU pressure; on
 large-memory devices its top level may use the realistic LOD tier. This does not
 change the simplifier's disk artifact identity or the GPU selection shader.
 
-Select `profile: 'manual'` to expose `errorPixels` (0.5–16) and `impostorPixels`
+Select `processPreset: 'manual'` to expose `errorPixels` (0.5–16) and `impostorPixels`
 (2–256) in the scene inspector. These apply to automatic rigid mesh LODs.
 `renderer.lod.setDistances()` remains available for assets requiring explicit
 world-distance transitions. Skin/morph animation cadence continues to follow the
@@ -274,6 +295,50 @@ The following tables are generated from the current exported schemas. JSON value
 | `occlusionCull` | boolean | False exempts this mesh from Hi-Z rejection. |
 | `mobility` | string | `["static","dynamic"]` |
 
+#### `gaussianSplat`
+
+| Field | Type or vector length | Declared choices |
+| --- | --- | --- |
+| `enabled` | boolean | — |
+| `asset` | string | — |
+| `sourceAxes` | string | `["3dgs","native"]` |
+| `processPreset` | string | `["global","performance","balanced","realistic"]` |
+| `lod` | boolean | — |
+| `relighting` | boolean | — |
+| `castShadows` | boolean | — |
+| `receiveShadows` | boolean | — |
+| `windResponse` | number | — |
+
+#### `volumeEffect`
+
+| Field | Type or vector length | Declared choices |
+| --- | --- | --- |
+| `enabled` | boolean | — |
+| `effectPreset` | string | `["fire","smoke","fireball","explosion","plasma","steam","portal","vortex","energyShield","electricOrb","blackSmoke","torch","campfire"]` |
+| `size` | 3 | — |
+| `color` | 4 | — |
+| `density` | number | — |
+| `speed` | number | — |
+| `seed` | number | — |
+| `processPreset` | string | `["global","performance","balanced","realistic"]` |
+
+#### `particleSystem`
+
+| Field | Type or vector length | Declared choices |
+| --- | --- | --- |
+| `enabled` | boolean | — |
+| `effectPreset` | string | `["fire","torch","campfire","fireball","smoke","blackSmoke","steam","dust","mist","embers","sparks","fireflies","magicAura","energyOrb","fountain"]` |
+| `processPreset` | string | `["global","performance","balanced","realistic"]` |
+| `count` | number | — |
+| `lifetime` | number | — |
+| `size` | number | — |
+| `seed` | number | — |
+| `velocity` | 3 | — |
+| `spread` | 3 | — |
+| `acceleration` | 3 | — |
+| `windResponse` | number | — |
+| `color` | 4 | — |
+
 #### `collider`
 
 | Field | Type or vector length | Declared choices |
@@ -366,42 +431,80 @@ The following tables are generated from the current exported schemas. JSON value
 | `environment.lighting.videoUpdateHz` | `0` | 0 to 60 (integer) | — |
 | `environment.lighting.color` | `[0.12,0.14,0.19]` | 0 to 64 | linearColor |
 | `environment.lighting.intensity` | `1` | 0 to 64 | — |
-| `environment.lighting.qualityPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `environment.lighting.cubeSize` | `64` | `[32,64,128]` | Manual: `qualityPreset` |
+| `environment.lighting.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `environment.lighting.cubeSize` | `64` | `[32,64,128]` | Requires `processPreset = manual` |
 | `environment.atmosphere.enabled` | `false` | — | — |
-| `environment.atmosphere.sunSource` | `"directional"` | `"directional"`, `"manual"` | — |
-| `environment.atmosphere.sunElevation` | `35` | 5 to 90 degrees | Manual sun |
-| `environment.atmosphere.sunAzimuth` | `0` | -180 to 180 degrees | Manual sun |
-| `environment.atmosphere.qualityPreset` | `"global"` | `"performance"`, `"balanced"`, `"realistic"`, `"auto"`, `"manual"`, `"global"` | Processing |
-| `environment.atmosphere.updateHz` | `1` | 0.1 to 4 | Manual: `qualityPreset` |
-| `environment.atmosphere.bakeSamples` | `64` | 16, 32, 64 | Manual: `qualityPreset` |
-| `environment.atmosphere.visualPreset` | `"normal"` | `"normal"`, `"cinematic"`, `"manual"` | Appearance |
-| `environment.atmosphere.hazeEnabled` | `true` | — | Only while atmosphere is enabled |
-| `environment.atmosphere.turbidity` | `2` | 1 to 8 | Manual: `visualPreset` |
-| `environment.atmosphere.groundAlbedo` | `0.2` | 0 to 1 | Manual: `visualPreset` |
-| `environment.atmosphere.rayleigh` | `1` | 0 to 4 | Manual: `visualPreset` |
-| `environment.atmosphere.mie` | `1` | 0 to 4 | Manual: `visualPreset` |
-| `environment.atmosphere.anisotropy` | `0.76` | -0.9 to 0.9 | Manual: `visualPreset` |
-| `environment.atmosphere.hazeDensity` | `0.002` | 0 to 2 | Manual: `visualPreset` |
+| `environment.atmosphere.sunSource` | `"directional"` | `["directional","manual"]` | — |
+| `environment.atmosphere.cycleEnabled` | `false` | — | — |
+| `environment.atmosphere.timeOfDay` | `12` | 0 to 24 | — |
+| `environment.atmosphere.dayDurationSeconds` | `600` | 0 to 864000 | — |
+| `environment.atmosphere.sunElevation` | `35` | 5 to 90 | Manual sun, degrees |
+| `environment.atmosphere.sunAzimuth` | `0` | -180 to 180 | Manual sun, degrees |
+| `environment.atmosphere.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `environment.atmosphere.updateHz` | `1` | 0.1 to 4 | Requires `processPreset = manual` |
+| `environment.atmosphere.bakeSamples` | `64` | `[16,32,64]` | Requires `processPreset = manual` |
+| `environment.atmosphere.visualPreset` | `"normal"` | `["normal","cinematic","manual"]` | Appearance |
+| `environment.atmosphere.hazeEnabled` | `true` | — | — |
+| `environment.atmosphere.turbidity` | `2` | 1 to 8 | Requires `visualPreset = manual` |
+| `environment.atmosphere.groundAlbedo` | `0.2` | 0 to 1 | Requires `visualPreset = manual` |
+| `environment.atmosphere.rayleigh` | `1` | 0 to 4 | Requires `visualPreset = manual` |
+| `environment.atmosphere.mie` | `1` | 0 to 4 | Requires `visualPreset = manual` |
+| `environment.atmosphere.anisotropy` | `0.76` | -0.9 to 0.9 | Requires `visualPreset = manual` |
+| `environment.atmosphere.hazeDensity` | `0.002` | 0 to 2 | Requires `visualPreset = manual` |
 | `environment.fog.enabled` | `false` | — | — |
 | `environment.fog.mode` | `"global"` | `["global","distance","dense"]` | — |
+| `environment.fog.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
 | `environment.fog.color` | `[0.38,0.46,0.53]` | 0 to 64 | linearColor |
 | `environment.fog.density` | `0.004` | 0 to 10 | — |
 | `environment.fog.start` | `0.65` | 0 to 0.98 | — |
 | `environment.fog.end` | `0.97` | 0.001 to 1 | — |
 | `environment.fog.intensity` | `1` | 0 to 1 | — |
 | `environment.weather.enabled` | `false` | — | — |
-| `environment.weather.preset` | `"clear"` | `["clear","clouds","wet","puddles","overcast","rain","snow","mist"]` | — |
-| `environment.weather.qualityPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `environment.weather.rainCount` | `2400` | 0 to 8192 (integer) | Manual: `qualityPreset` |
-| `environment.weather.snowCount` | `1200` | 0 to 8192 (integer) | Manual: `qualityPreset` |
-| `environment.weather.cloudOctaves` | `2` | 1 to 3 (integer) | Manual: `qualityPreset` |
+| `environment.weather.weatherPreset` | `"clear"` | `["clear","clouds","wet","puddles","overcast","rain","snow","mist"]` | Appearance |
+| `environment.weather.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `environment.weather.rainCount` | `2400` | 0 to 8192 (integer) | Requires `processPreset = manual` |
+| `environment.weather.snowCount` | `1200` | 0 to 8192 (integer) | Requires `processPreset = manual` |
+| `environment.weather.cloudOctaves` | `2` | 1 to 3 (integer) | Requires `processPreset = manual` |
 | `environment.wind.enabled` | `false` | — | — |
 | `environment.wind.velocity` | `[0,0,0]` | -100 to 100 | — |
 | `environment.wind.gust` | `0` | 0 to 1 | — |
 | `environment.wind.period` | `8` | 0.1 to 3600 | — |
 | `environment.wind.turbulence` | `0` | 0 to 100 | — |
 | `environment.wind.wavelength` | `32` | 0.1 to 1000000 | — |
+| `environment.wind.processPreset` | `"global"` | `["global","performance","balanced","realistic"]` | Processing budget |
+| `environment.wind.weatherInfluence` | `0.5` | 0 to 1 | — |
+
+#### `world`
+
+| Path | Default | Choices / range | Notes |
+| --- | --- | --- | --- |
+| `world.worldChunkSize` | `0` | 0 to 65536 (integer) | — |
+| `world.floatingOrigin` | `false` | — | — |
+| `world.originThreshold` | `4096` | 16 to 16777216 (integer) | — |
+| `world.subdivision` | `"auto"` | `["auto","fixed","off"]` | — |
+| `world.maxSubdivisionDepth` | `4` | 0 to 8 (integer) | — |
+| `world.streaming` | `"auto"` | `["auto","disabled","enabled"]` | — |
+
+#### `occlusion`
+
+| Path | Default | Choices / range | Notes |
+| --- | --- | --- | --- |
+| `occlusion.enabled` | `true` | — | — |
+| `occlusion.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `occlusion.mode` | `"hybrid"` | `["realtime","baked","hybrid"]` | — |
+| `occlusion.automaticOccluders` | `true` | — | — |
+| `occlusion.cache` | `true` | — | — |
+| `occlusion.adaptive` | `true` | — | — |
+| `occlusion.adaptiveBudget` | `true` | — | — |
+| `occlusion.runtimeCache` | `true` | — | — |
+| `occlusion.persistentCache` | `true` | — | — |
+| `occlusion.cacheBudgetKiB` | `512` | 16 to 8192 (integer) | — |
+| `occlusion.maxOccluders` | `64` | 1 to 1024 (integer) | Requires `processPreset = manual` |
+| `occlusion.minCoverage` | `0.04` | 0 to 1 | Requires `processPreset = manual` |
+| `occlusion.maxDistance` | `500` | 1 to 1000000 | Requires `processPreset = manual` |
+| `occlusion.depthBias` | `0.0002` | 0 to 0.01 | Requires `processPreset = manual` |
+| `occlusion.depthReduction` | `2` | `[2,4,8]` | Requires `processPreset = manual` |
+| `occlusion.bake` | `""` | — | Generated visibility data |
 
 #### `physics`
 
@@ -415,69 +518,74 @@ The following tables are generated from the current exported schemas. JSON value
 | --- | --- | --- | --- |
 | `rendering.tonemap` | `"neutral"` | `["none","neutral","aces","reinhard","agx"]` | — |
 | `rendering.exposure` | `1` | 0.001 to 100 | — |
-| `rendering.ambientOcclusion` | `false` | — | — |
-| `rendering.ambientOcclusionMode` | `"horizon"` | `["horizon","ssao"]` | — |
-| `rendering.ambientOcclusionPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.ambientOcclusionQuality` | `"low"` | `["low","medium","high"]` | Manual: `ambientOcclusionPreset` |
-| `rendering.ambientOcclusionRadius` | `0.8` | 0.01 to 10 | Manual: `ambientOcclusionPreset` |
-| `rendering.ambientOcclusionStrength` | `0.5` | 0 to 4 | Manual: `ambientOcclusionPreset` |
-| `rendering.bloom` | `false` | — | — |
-| `rendering.bloomPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.bloomQuality` | `"low"` | `["low","high"]` | Manual: `bloomPreset` |
-| `rendering.bloomIntensity` | `0.1` | 0 to 4 | Manual: `bloomPreset` |
-| `rendering.bloomThreshold` | `1` | 0 to 64 | Manual: `bloomPreset` |
-| `rendering.bloomRadius` | `1` | 0.01 to 10 | Manual: `bloomPreset` |
-| `rendering.bloomMode` | `"physical"` | `["classic","physical"]` | Manual: `bloomPreset` |
+| `rendering.ao.enabled` | `false` | — | — |
+| `rendering.ao.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.ao.mode` | `"horizon"` | `["horizon","ssao"]` | — |
+| `rendering.ao.quality` | `"low"` | `["low","medium","high"]` | Requires `processPreset = manual` |
+| `rendering.ao.radius` | `0.8` | 0.01 to 10 | Requires `processPreset = manual` |
+| `rendering.ao.strength` | `0.5` | 0 to 4 | Requires `processPreset = manual` |
+| `rendering.bloom.enabled` | `false` | — | — |
+| `rendering.bloom.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.bloom.quality` | `"low"` | `["low","high"]` | Requires `processPreset = manual` |
+| `rendering.bloom.intensity` | `0.1` | 0 to 4 | Requires `processPreset = manual` |
+| `rendering.bloom.threshold` | `1` | 0 to 64 | Requires `processPreset = manual` |
+| `rendering.bloom.radius` | `1` | 0.01 to 10 | Requires `processPreset = manual` |
+| `rendering.bloom.mode` | `"physical"` | `["classic","physical"]` | Requires `processPreset = manual` |
 | `rendering.streak.enabled` | `false` | — | — |
-| `rendering.streak.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.streak.quality` | `"low"` | `["low","high"]` | Manual: `preset` |
-| `rendering.streak.length` | `4` | 1 to 5 (integer) | Manual: `preset` |
-| `rendering.streak.threshold` | `1.5` | 0.01 to 100 | Manual: `preset` |
-| `rendering.streak.intensity` | `0.1` | 0 to 2 | Manual: `preset` |
+| `rendering.streak.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.streak.quality` | `"low"` | `["low","high"]` | Requires `processPreset = manual` |
+| `rendering.streak.length` | `4` | 1 to 5 (integer) | Requires `processPreset = manual` |
+| `rendering.streak.threshold` | `1.5` | 0.01 to 100 | Requires `processPreset = manual` |
+| `rendering.streak.intensity` | `0.1` | 0 to 2 | Requires `processPreset = manual` |
 | `rendering.flare.enabled` | `false` | — | — |
-| `rendering.flare.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.flare.hdr` | `true` | — | Manual: `preset` |
-| `rendering.flare.intensity` | `0.45` | 0 to 5 | Manual: `preset` |
+| `rendering.flare.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.flare.hdr` | `true` | — | Requires `processPreset = manual` |
+| `rendering.flare.intensity` | `0.45` | 0 to 5 | Requires `processPreset = manual` |
 | `rendering.vignette.enabled` | `false` | — | — |
-| `rendering.vignette.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.vignette.intensity` | `0.12` | 0 to 1 | Manual: `preset` |
+| `rendering.vignette.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.vignette.intensity` | `0.12` | 0 to 1 | Requires `processPreset = manual` |
 | `rendering.autoExposure.enabled` | `false` | — | — |
-| `rendering.autoExposure.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.autoExposure.key` | `0.18` | 0.02 to 0.8 | Manual: `preset` |
-| `rendering.autoExposure.min` | `0.5` | 0.01 to 32 | Manual: `preset` |
-| `rendering.autoExposure.max` | `2` | 0.01 to 64 | Manual: `preset` |
-| `rendering.autoExposure.speedUp` | `1.2` | 0.05 to 20 | Manual: `preset` |
-| `rendering.autoExposure.speedDown` | `2.5` | 0.05 to 20 | Manual: `preset` |
-| `rendering.autoExposure.compensation` | `0` | -4 to 4 | Manual: `preset` |
+| `rendering.autoExposure.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.autoExposure.key` | `0.18` | 0.02 to 0.8 | Requires `processPreset = manual` |
+| `rendering.autoExposure.min` | `0.5` | 0.01 to 32 | Requires `processPreset = manual` |
+| `rendering.autoExposure.max` | `2` | 0.01 to 64 | Requires `processPreset = manual` |
+| `rendering.autoExposure.speedUp` | `1.2` | 0.05 to 20 | Requires `processPreset = manual` |
+| `rendering.autoExposure.speedDown` | `2.5` | 0.05 to 20 | Requires `processPreset = manual` |
+| `rendering.autoExposure.compensation` | `0` | -4 to 4 | Requires `processPreset = manual` |
 | `rendering.grading.enabled` | `false` | — | — |
-| `rendering.grading.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.grading.contrast` | `1` | 0.5 to 2 | Manual: `preset` |
-| `rendering.grading.saturation` | `1` | 0 to 2 | Manual: `preset` |
-| `rendering.grading.intensity` | `1` | 0 to 1 | Manual: `preset` |
+| `rendering.grading.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.grading.contrast` | `1` | 0.5 to 2 | Requires `processPreset = manual` |
+| `rendering.grading.saturation` | `1` | 0 to 2 | Requires `processPreset = manual` |
+| `rendering.grading.intensity` | `1` | 0 to 1 | Requires `processPreset = manual` |
 | `rendering.lut.enabled` | `false` | — | — |
-| `rendering.lut.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
+| `rendering.lut.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
 | `rendering.lut.look` | `"natural"` | `["natural","cinematic","warm","cool","tealOrange","vintage","noir"]` | — |
 | `rendering.lut.intensity` | `0.65` | 0 to 1 | — |
-| `rendering.lut.resolution` | `17` | `[17,33]` | Manual: `preset` |
+| `rendering.lut.resolution` | `17` | `[17,33]` | Requires `processPreset = manual` |
 | `rendering.aa.enabled` | `false` | — | — |
-| `rendering.aa.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
+| `rendering.aa.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
 | `rendering.aa.mode` | `"spatial"` | `["spatial","temporal"]` | — |
-| `rendering.aa.quality` | `"low"` | `["low","high"]` | Manual: `preset` |
-| `rendering.aa.intensity` | `0.8` | 0 to 1 | Manual: `preset` |
+| `rendering.aa.quality` | `"low"` | `["low","high"]` | Requires `processPreset = manual` |
+| `rendering.aa.intensity` | `0.8` | 0 to 1 | Requires `processPreset = manual` |
 | `rendering.sharpen.enabled` | `false` | — | — |
-| `rendering.sharpen.preset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `rendering.sharpen.intensity` | `0.25` | 0 to 1 | Manual: `preset` |
+| `rendering.sharpen.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `rendering.sharpen.intensity` | `0.25` | 0 to 1 | Requires `processPreset = manual` |
+| `rendering.geometryLOD.mode` | `"auto"` | `["auto","baked-only","off"]` | — |
+| `rendering.geometryLOD.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global","quality"]` | Processing budget |
+| `rendering.geometryLOD.errorPixels` | `3` | 0.5 to 16 | Requires `processPreset = manual` |
+| `rendering.geometryLOD.impostorPixels` | `24` | 2 to 256 | Requires `processPreset = manual` |
+| `rendering.geometryLOD.impostors` | `true` | — | — |
 
 #### `shadows`
 
 | Path | Default | Choices / range | Notes |
 | --- | --- | --- | --- |
 | `shadows.enabled` | `true` | — | — |
-| `shadows.qualityPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `shadows.resolution` | `1024` | `[128,256,512,1024,2048,4096]` | Manual: `qualityPreset` |
-| `shadows.maxCascades` | `2` | 1 to 3 (integer) | Manual: `qualityPreset` |
-| `shadows.maxViews` | `6` | 1 to 8 (integer) | Manual: `qualityPreset` |
-| `shadows.filter` | `"light"` | `["light","pcf","pcss"]` | Manual: `qualityPreset` |
+| `shadows.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `shadows.resolution` | `1024` | `[128,256,512,1024,2048,4096]` | Requires `processPreset = manual` |
+| `shadows.maxCascades` | `2` | 1 to 3 (integer) | Requires `processPreset = manual` |
+| `shadows.maxViews` | `6` | 1 to 8 (integer) | Requires `processPreset = manual` |
+| `shadows.filter` | `"light"` | `["light","pcf","pcss"]` | Requires `processPreset = manual` |
 | `shadows.cache` | `true` | — | — |
 | `shadows.coarseCulling` | `true` | — | — |
 
@@ -486,9 +594,9 @@ The following tables are generated from the current exported schemas. JSON value
 | Path | Default | Choices / range | Notes |
 | --- | --- | --- | --- |
 | `globalIllumination.enabled` | `false` | — | — |
-| `globalIllumination.qualityPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `globalIllumination.samples` | `8` | 4 to 16 (integer) | Manual: `qualityPreset` |
-| `globalIllumination.resolutionDivisor` | `4` | `[2,4]` | Manual: `qualityPreset` |
+| `globalIllumination.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `globalIllumination.samples` | `8` | 4 to 16 (integer) | Requires `processPreset = manual` |
+| `globalIllumination.resolutionDivisor` | `4` | `[2,4]` | Requires `processPreset = manual` |
 | `globalIllumination.radius` | `1.5` | 0.05 to 10 | — |
 | `globalIllumination.intensity` | `1` | 0 to 4 | — |
 | `globalIllumination.debug` | `false` | — | — |
@@ -498,10 +606,10 @@ The following tables are generated from the current exported schemas. JSON value
 | Path | Default | Choices / range | Notes |
 | --- | --- | --- | --- |
 | `volumetricLighting.enabled` | `false` | — | — |
-| `volumetricLighting.qualityPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | — |
-| `volumetricLighting.steps` | `16` | 4 to 32 (integer) | Manual: `qualityPreset` |
-| `volumetricLighting.resolutionDivisor` | `4` | `[2,4]` | Manual: `qualityPreset` |
-| `volumetricLighting.maxLocalLights` | `2` | 0 to 4 (integer) | Manual: `qualityPreset` |
+| `volumetricLighting.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
+| `volumetricLighting.steps` | `16` | 4 to 32 (integer) | Requires `processPreset = manual` |
+| `volumetricLighting.resolutionDivisor` | `4` | `[2,4]` | Requires `processPreset = manual` |
+| `volumetricLighting.maxLocalLights` | `2` | 0 to 4 (integer) | Requires `processPreset = manual` |
 | `volumetricLighting.density` | `0.02` | 0 to 2 | — |
 | `volumetricLighting.intensity` | `1` | 0 to 16 | — |
 | `volumetricLighting.anisotropy` | `0.6` | -0.9 to 0.9 | — |
@@ -562,7 +670,7 @@ Texture map slots: `texture`, `normalMap`, `ormMap`, `aoMap`, `emissiveMap`, `sp
 
 ## 10. Application entry point inventory
 
-The following original 126 names and the eight additions listed under Effects below are exported from [`src/index.js`](index.js). The source links point to the current implementation modules. Signatures are derived from the runtime exports and are not a promise that arbitrary low-level calls are safe during an active scene. Start with the session API in section 2. The source validators and lifecycle contracts are authoritative.
+The following tables list application APIs exported from [`src/index.js`](index.js). The source links point to the current implementation modules. Signatures are derived from the runtime exports and are not a promise that arbitrary low-level calls are safe during an active scene. Start with the session API in section 2. The source validators and lifecycle contracts are authoritative.
 
 | Export | Kind | Source |
 | --- | --- | --- |
@@ -623,7 +731,7 @@ The following original 126 names and the eight additions listed under Effects be
 | `environmentCubeDocument(value)` | Function | [assets/environment-document.js](assets/environment-document.js) |
 | `flyAxes(yaw,pitch)` | Function | [core/camera.js](core/camera.js) |
 | `flyDelta(yaw,pitch,{forward=0,right=0,up=0},distance)` | Function | [core/camera.js](core/camera.js) |
-| `fogPreset(mode='global',preset='balanced')` | Function | [renderer/fog.js](renderer/fog.js) |
+| `fogPreset(mode='global',processPreset='global',policy)` | Function | [renderer/fog.js](renderer/fog.js) |
 | `gameHUD(value=[])` | Function | [core/game-ui.js](core/game-ui.js) |
 | `getAnimationTracks(clip)` | Function | [animation/pose.js](animation/pose.js) |
 | `getSkeletonDefinition(skeleton)` | Function | [animation/pose.js](animation/pose.js) |
@@ -1082,21 +1190,21 @@ For implementation details, consult [Architecture](../docs/ARCHITECTURE.md) and 
 
 ## Linked daylight atmosphere
 
-Set `background.type = "procedural"`, `lighting.mode = "ibl"`, `lighting.source = "procedural"`, and `atmosphere.enabled = true` for an outdoor procedural environment. `sunSource = "directional"` uses the first active directional light's normalized ray direction, linear color and intensity; the sky direction is opposite the rays. If no usable directional light exists, the stored manual angles are the fallback. Direct light and shadows respond independently; the sky/IBL rebake is rate-limited (0.5, 1, or 2 Hz and 16, 32, or 64 filter samples for performance, balanced, realistic). The global and auto profiles resolve through the existing resource policy; manual chooses `updateHz` and `bakeSamples`. A global profile change takes effect at the next needed bake. The original lighting profile still owns IBL resolution. No second simulation clock, timer, new GPU pass, texture format or time-of-day system is introduced.
+Choose a procedural background and procedural IBL, then enable the atmosphere. `sunSource = directional` follows the first active directional light and falls back to the authored angles when none is available. Enable `cycleEnabled` to advance `timeOfDay` with simulation time. A zero `dayDurationSeconds` holds the selected hour. The atmosphere budget limits sky and IBL rebakes to 0.5, 1 or 2 Hz with 16, 32 or 64 samples. The lighting budget controls IBL resolution.
 
-`visualPreset` is independent: normal uses turbidity 2 and haze density 0.002; cinematic uses turbidity 3.5 and density 0.006, with adjusted scattering/albedo/phase. Manual uses authored optical values, which are not overwritten when switching presets. Haze applies the existing exponential fog to geometry using an ambient sky tint sampled away from the solar forward lobe. It shares its density and anisotropy with active volumetric lighting, without changing its processing profile or authored values. The procedural sky is not fogged a second time; direct solar volume contribution is suppressed on background-only procedural sky pixels in this mode. Weather retains priority over fog; disabling haze restores independent fog/volume settings. Volumetric lighting still requires the existing scene switch and per-light `volumetric` opt-in. HDRI, panoramas, cubemaps and videos remain independent rather than being rotated or regenerated. Existing authored atmospheric scenes migrate to manual sun, visual and processing settings (64 samples), with haze off.
+`visualPreset` selects normal, cinematic or manual optical values. Haze and weather share the near atmospheric layer and the volumetric pass. Distance fog is applied last. Weather can contribute scattering while the authored volume is off. An independent HDR image or video keeps its selected source.
 
-This is approximate daylight single scattering, ambient aerial perspective and optional shadowed direct in-scattering, not a spectral atmosphere or a full physical participating-medium solution. No night, lunar or cloud system is added. Haze-only edits and inactive manual values do not invalidate the procedural cube or reset the linked sun. Cubemap filtering remains CPU-side and synchronous on admitted updates; frame spikes, visual quality and low-end behavior must be evaluated using the native report.
+## Effects
 
-## Effects (0.10.44 candidate)
+`effectPreset` selects the style and its inherited parameters. Both components use `processPreset` independently. A local particle budget can tighten the screen footprint within the shared limit. A volume budget requests a sample count subject to admission.
 
-`actant.addComponent('particleSystem', { preset: 'fireball' })` registers a logical visual component; use `actant.updateComponent('particleSystem', { count: 32 })`, `setComponentEnabled`, and `removeComponent` for changes. Authored JSON includes `enabled: true`. `vfxPresetNames`, `vfxDefaultPreset`, and `vfxSettings(options)` are exported from `src/index.js`. Settings resolve inherited `count`, `lifetime` (seconds), `size` (maximum half extent in world units), `seed`, `velocity`, `spread` (velocity variation), `acceleration`, `windResponse` and linear HDR `color` (RGBA). One looping emitter per Actant; use children to combine fire, smoke and embers. Emitter origin follows the Actant; ballistic velocity is world-space, not local rotation or scale. No gameplay collision or real heat, single-shot emission, soft particles or fluid simulation is implemented.
+`actant.addComponent('particleSystem', { effectPreset: 'fireball', processPreset: 'global' })` registers a logical visual component; use `actant.updateComponent('particleSystem', { count: 32 })`, `setComponentEnabled`, and `removeComponent` for changes. Authored JSON includes `enabled: true`. `vfxPresetNames`, `vfxDefaultPreset`, and `vfxSettings(options)` are exported from `src/index.js`. Settings resolve inherited `count`, `lifetime` (seconds), `size` (maximum half extent in world units), `seed`, `velocity`, `spread` (velocity variation), `acceleration`, `windResponse` and linear HDR `color` (RGBA). One looping emitter per Actant; use children to combine fire, smoke and embers. Emitter origin follows the Actant; ballistic velocity is world-space, not local rotation or scale. No gameplay collision or real heat, single-shot emission, soft particles or fluid simulation is implemented.
 
-`actant.addComponent('volumeEffect', { preset: 'fire' })` creates an independent shader effect. Both components may coexist on one Actant. The 13 volume presets are `fire`, `smoke`, `fireball`, `explosion`, `plasma`, `steam`, `portal`, `vortex`, `energyShield`, `electricOrb`, `blackSmoke`, `torch`, and `campfire`. Optional overrides: `size` (XYZ local half extents, 0.01–1000 each), linear HDR `color` (RGBA, RGB 0–64, A 0–1), `density` and `speed` (0–16), integer `seed` (0–16777215), `qualityPreset` (`global`, `performance`, `balanced`, `realistic`). Presets inherit values until explicitly overridden. The explosion is a looping pulse, not a gameplay-triggered burst.
+`actant.addComponent('volumeEffect', { effectPreset: 'fire', processPreset: 'global' })` creates an independent shader effect. Both components may coexist on one Actant. The 13 volume presets are `fire`, `smoke`, `fireball`, `explosion`, `plasma`, `steam`, `portal`, `vortex`, `energyShield`, `electricOrb`, `blackSmoke`, `torch`, and `campfire`. Optional overrides: `size` (XYZ local half extents, 0.01–1000 each), linear HDR `color` (RGBA, RGB 0–64, A 0–1), `density` and `speed` (0–16), integer `seed` (0–16777215), `processPreset` (`global`, `performance`, `balanced`, `realistic`). Presets inherit values until explicitly overridden. The explosion is a looping pulse, not a gameplay-triggered burst.
 
 AVI integrates animated local density along the view ray inside an ellipsoid, using 2/4/6 samples and one billboard. It approximates absorption, emission and light response. For near-plane crossings, AVI uses a viewport quad and reconstructs view rays clipped to the near plane, rather than rejecting the bounding sphere. It retains the same record, instanced pipeline and sample budget. Depth testing is still approximate (center depth clamped to the clip range); correct intersections with opaque geometry remain pending. It has no soft depth intersection or six-way baked lighting. The renderer reserves the normal two-sample quality when possible, otherwise admits one-sample volumes before restoring samples. Continuity headroom scales with the largest visible footprint; the hard ceiling remains six screen equivalents or the nominal target, whichever is larger. Under overload, nearer candidates take priority before alpha composition is sorted back to front. Effects can still be omitted when the finite sample or memory budget is exhausted. `volumeTargetPixels` is the nominal budget and `volumeBudgetPixels` includes actual continuity work when required. Admitted AVI effects share a packed storage buffer (96 bytes per record, with bounded spare capacity after growth), one frame upload and one instanced draw per consecutive volume run. Alpha particle emitters may split the runs; no per-volume bind group is allocated. `volumeInstances` is the admitted count; `volumeDraws` is the actual run count. `volumeEffectBytes` counts current AVI GPU capacity, not postprocessing volume allocation or total VRAM; `volumeEffectCPUBytes` counts explicit packing scratch. Particles remain GPU-instanced per emitter. Scene/Worker limits remain 10,000 Actants. No physical speed or realism guarantee is implied.
 
-The eight additions to the original 126-name application export inventory are `vfxPresetNames`, `vfxDefaultPreset`, `vfxSettings` ([particle-settings.js](renderer/particle-settings.js)), `volumePresetNames`, `volumeDefaultPreset`, `volumeQualityPresets`, `volumeEffectSettings` ([volume-settings.js](renderer/volume-settings.js)), and `migrateEffectComponents` ([scene.js](core/scene.js)). The first three retain their legacy helper names for API compatibility. Authored scene/prefab `vfx` records migrate to `particleSystem` without losing fields; conflicting legacy and canonical records are rejected. Programmatic calls using the old component name must be updated. Paused authoring sessions with scripts and physics disabled may use `editActant(guid, { effects: { volumeEffect: {enabled:true,preset:'smoke'} } })`; null removes a component. This is not a general gameplay editing API.
+The public entry exports `vfxPresetNames`, `vfxDefaultPreset`, `vfxSettings`, `volumePresetNames`, `volumeDefaultPreset`, `volumeProcessPresets` and `volumeEffectSettings`.
 
 ## Editor coordinate labels (0.10.39)
 
@@ -1106,7 +1214,7 @@ Vector inputs display explicit axis letters and a shared axis palette. Authored 
 
 The editor creates Gaussian components with `sourceAxes: '3dgs'` to apply the local Z half-turn without rotating the Actant. Specify this field when creating components from code. Missing values behave like `'native'` for legacy scenes and already aligned captures.
 
-Set `asset` to a registered PLY/XGS/SOG v1/v2/v3 asset ID. Optional fields: `qualityPreset` (`global`, `performance`, `balanced`, `realistic`), `lod` (true), `relighting` (false), `castShadows` (false), `receiveShadows` (true), `windResponse` (0, range 0–4). An empty asset is unassigned. Use `decodeGaussianPLY`, `encodeGaussianStream`, `openGaussianStream`, and `gaussianSplatSettings` for native asset processing. Runtime documents share assets by ID; see [limits and format](../docs/GAUSSIAN_SPLAT.md).
+Set `asset` to a registered PLY/XGS/SOG v1/v2/v3 asset ID. Optional fields: `processPreset` (`global`, `performance`, `balanced`, `realistic`), `lod` (true), `relighting` (false), `castShadows` (false), `receiveShadows` (true), `windResponse` (0, range 0–4). An empty asset is unassigned. Use `decodeGaussianPLY`, `encodeGaussianStream`, `openGaussianStream`, and `gaussianSplatSettings` for native asset processing. Runtime documents share assets by ID; see [limits and format](../docs/GAUSSIAN_SPLAT.md).
 
 ## Floating origin in Worker scenes
 

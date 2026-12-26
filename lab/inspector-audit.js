@@ -29,8 +29,8 @@ export async function auditInspector(){
         a.components.light.type='directional';draw(['a']);checks.directionalHelp=host.textContent.includes('primera luz direccional activa')&&host.textContent.includes('Si atmosphere.sunSource = directional, también controla el cielo y el IBL procedural vinculados.');
         setLanguage('en',null);try{draw(['a']);checks.directionalHelpEnglish=host.textContent.includes('first active directional light')&&host.textContent.includes('If atmosphere.sunSource = directional, it also controls the linked procedural sky and IBL.');}finally{setLanguage('es',null);}
         a.components={script:{enabled:true,asset:id}};draw(['a']);[...host.querySelectorAll('button')].find(x=>x.textContent==='Añadir script')?.click();checks.bindings=scriptBindings(a.components.script).length===2&&!Object.hasOwn(a.components.script,'asset');
-        a.components = {particleSystem:{enabled:true, preset:'fire'}};
-        b.components = {particleSystem:{enabled:true, preset:'smoke'}};
+        a.components = {particleSystem:{enabled:true, effectPreset:'fire'}};
+        b.components = {particleSystem:{enabled:true, effectPreset:'smoke'}};
         draw(['a','b']);
         const velocity = host.querySelector('[aria-label="velocity X"]');
         velocity.value = '7';

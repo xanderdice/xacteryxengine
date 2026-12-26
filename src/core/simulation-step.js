@@ -15,9 +15,9 @@ export function stepSimulation(engine, dt, timing, cpu = null) {
     if(cpu)stage=cpu.gameMark('fixedSystems',stage);
     // The scripts read the last completed simulation pose. Their commands then
     // affect the new pose before collision detection in this step.
-    const animation=engine.animation,preset=animation.preset,quality=engine.quality;
-    if(quality?.enabled&&!quality.suspended&&quality.policy.level>=3)animation.preset='performance';
-    try{if(systems?.animation!==false)animation.update(dt,engine.camera,{simulationHz:1/dt,deferRenderPoses:true});}finally{animation.preset=preset;}
+    const animation=engine.animation,preset=animation.processPreset,quality=engine.quality;
+    if(quality?.enabled&&!quality.suspended&&quality.policy.level>=3)animation.processPreset='performance';
+    try{if(systems?.animation!==false)animation.update(dt,engine.camera,{simulationHz:1/dt,deferRenderPoses:true});}finally{animation.processPreset=preset;}
     if(cpu)stage=cpu.gameMark('animation',stage);
     if(systems?.physics!==false)engine.physics.step(dt,engine._readPlayerInput,engine._cameraRelativeMove,engine.physicsPresentation,timing.fixedFrame);
     else engine.physicsPresentation?.capture(engine.physics,timing.fixedFrame,noBodies,noBodies);

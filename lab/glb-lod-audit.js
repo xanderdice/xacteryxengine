@@ -49,7 +49,7 @@ export async function auditExternalGLB(file){
         result.lod={levels:mesh.lod?.meshes.length??1,error:mesh.lodError??null,diagnostic:mesh.lodDiagnostic??null};
         if(result.lod.levels<3)throw Error('El GLB no generó LOD0, LOD1 y LOD2: '+(mesh.lodError??mesh.lodDiagnostic??'sin niveles suficientes'));
         previous={enabled:renderer.lod.enabled,debug:renderer.lod.debug,mode:renderer.lod.mode,
-            profile:renderer.lod.profile,thresholds:[...renderer.lod.manualThresholds],impostor:renderer.lod.manualImpostor,
+            processPreset:renderer.lod.processPreset,thresholds:[...renderer.lod.manualThresholds],impostor:renderer.lod.manualImpostor,
             errorPixels:renderer.lod.manualErrorPixels,occlusion:renderer.occlusion.enabled,impostors:renderer.impostors.enabled};
         renderer.setCanvasResolution(640,360);
         // setCanvasResolution only schedules the new size. Apply it before
@@ -151,7 +151,7 @@ export async function auditExternalGLB(file){
     finally{
         if(renderer&&previous){
             renderer.lod.enabled=previous.enabled;renderer.lod.debug=previous.debug;
-            renderer.lod.configure({mode:previous.mode,profile:previous.profile,thresholds:previous.thresholds,
+            renderer.lod.configure({mode:previous.mode,processPreset:previous.processPreset,thresholds:previous.thresholds,
                 impostor:previous.impostor,errorPixels:previous.errorPixels});
             renderer.occlusion.enabled=previous.occlusion;renderer.impostors.enabled=previous.impostors;
         }

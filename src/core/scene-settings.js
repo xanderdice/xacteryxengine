@@ -2,9 +2,9 @@ import {worldFields,resolveChunkSize} from '../streaming/world-grid.js';
 import {occlusionFields,readBake} from '../renderer/visibility-cells.js';
 import {assetIdValid} from '../assets/asset-input.js';
 import {freezeSchema,fieldValid,choice,number,manual} from './settings-schema.js';
-import {resolveGeometryLODProfile} from '../renderer/lod-quality.js';
-import {backgroundFields,lightingFields,weatherFields,atmosphereFields,readAtmosphere,applyEnvironmentSettings} from '../renderer/environment.js';
-import {fogFields} from '../renderer/fog.js';
+import {applyGeometryLOD,geometryProcessField} from '../renderer/lod-quality.js';
+import {backgroundFields,lightingFields,weatherFields,atmosphereFields,applyEnvironmentSettings} from '../renderer/environment.js';
+import {fogFields,fogPreset} from '../renderer/fog.js';
 import {windFields} from '../renderer/wind.js';
 import {physicsFields} from '../physics/physics.js';
 import {renderingFields,applyRenderingSettings,giFields} from '../renderer/post-presets.js';
@@ -19,7 +19,16 @@ export const sceneSettingsSchema=freezeSchema({
     world:worldFields,
     occlusion:occlusionFields,
     physics:physicsFields,
-    rendering:{...renderingFields,geometryLOD:{mode:choice('auto',['auto','baked-only','off']),profile:choice('global',['global','performance','balanced','realistic','quality','auto','manual']),errorPixels:manual(number(3,.5,16),'profile'),impostorPixels:manual(number(24,2,256),'profile'),impostors:{value:true}}},
+    rendering:{
+        ...renderingFields,
+        geometryLOD:{
+            mode:choice('auto',['auto','baked-only','off']),
+            processPreset:geometryProcessField,
+            errorPixels:manual(number(3,.5,16)),
+            impostorPixels:manual(number(24,2,256)),
+            impostors:{value:true}
+        }
+    },
     shadows:shadowFields,
     globalIllumination:giFields,
     volumetricLighting:volumeFields,
@@ -28,12 +37,14 @@ export const sceneSettingsSchema=freezeSchema({
 const plain=v=>v&&Object.getPrototypeOf(v)===Object.prototype;
 function read(schema,input,path){
     if(!plain(input)||Object.keys(input).some(k=>!Object.hasOwn(schema,k)))throw Error('Invalid scene settings '+path);
-    if(schema===atmosphereFields){
-        try{return readAtmosphere(input);}
-        catch(error){throw Error('Invalid scene setting '+path+': '+error.message);}
+    if (schema === fogFields && input.processPreset && input.processPreset !== 'global' &&
+        (input.start === undefined || input.density === undefined)) {
+        const defaults = fogPreset(input.mode, input.processPreset);
+        input = {density:defaults.density, start:defaults.start, ...input};
     }
     const out={};
-    for(const [key,d] of Object.entries(schema)){
+    for(const key of Object.keys(schema)){
+        const d=schema[key];
         const value=input[key]??d.value,name=path+'.'+key;
         if(Object.hasOwn(input,key)&&input[key]===null)throw Error('Invalid scene setting '+name);
         if(!Object.hasOwn(d,'value')){out[key]=read(d,input[key]??{},name);continue;}
@@ -90,11 +101,8 @@ export function applyValidatedSceneSettings(engine,s,assets){
         applyEnvironmentSettings(r,s.environment,assets);
         applyRenderingSettings(r,s.rendering,s.globalIllumination,s.volumetricLighting);
         if(r.lod){
-            r.lod.enabled=s.rendering.geometryLOD.mode!=='off';
-            const lod=s.rendering.geometryLOD;
-            r.sceneGeometryLOD={...lod};
-            const profile=resolveGeometryLODProfile(lod,r.resourcePolicy?.plan);
-            r.lod.configure({profile,mode:lod.profile==='manual'?'manual-pixels':'auto',errorPixels:lod.errorPixels,impostor:lod.impostorPixels});
+            r.sceneGeometryLOD={...s.rendering.geometryLOD};
+            applyGeometryLOD(r);
         }
         if(r.impostors)r.impostors.enabled=s.rendering.geometryLOD.mode!=='off'&&s.rendering.geometryLOD.impostors;
         if(r.shadows.configureQuality)r.shadows.configureQuality(s.shadows);else r.shadows.enabled=s.shadows.enabled;

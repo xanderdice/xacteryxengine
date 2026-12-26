@@ -1,3 +1,4 @@
+import {fixedProcessField} from '../gpu/resource-policy.js';
 import {impliesMotion} from '../renderer/mobility.js';
 import {sceneSettings} from './scene-settings.js';
 import {headlessGLBExtent,getGLBSimulationDefinition} from '../assets/glb-instance-nodes.js';
@@ -11,7 +12,7 @@ import { physicsComponentError } from '../physics/physics.js';
 import { characterConfig } from '../physics/character.js';
 import { audioBuses } from '../audio/audio.js';
 import {gaussianSplatSettings,gaussianSplatPresets,splatSourceAxes,defaultSplatAxes} from '../renderer/gaussian-splat-settings.js';
-import {volumeEffectSettings,volumePresetNames,volumeQualityPresets,volumeDefaultPreset} from '../renderer/volume-settings.js';
+import {volumeEffectSettings,volumePresetNames,volumeProcessPresets,volumeDefaultPreset} from '../renderer/volume-settings.js';
 import {vfxSettings,vfxPresetNames,vfxDefaultPreset} from '../renderer/particle-settings.js';
 import {validLocalPose,interpolatePosePalette} from '../animation/pose.js';
 // Authored subtree interchange, not a snapshot of live systems or GPU resources.
@@ -31,9 +32,9 @@ const schemas = {
         volumetric:'boolean', volumetricIntensity:'number', shadowFilter: 'string', shadowAngularRadius: 'number', shadowMaxPenumbra: 'number' },
     render: { mesh: 'asset', material: 'asset', color: 4, castShadows: 'boolean',
         receiveShadows: 'boolean', lod: 'boolean', impostor: 'boolean', occluder: 'boolean', occlusionCull: 'boolean', mobility: 'string' },
-    gaussianSplat: {asset:'string',sourceAxes:'string',qualityPreset:'string',lod:'boolean',relighting:'boolean',castShadows:'boolean',receiveShadows:'boolean',windResponse:'number'},
-    volumeEffect: {preset:'string',size:3,color:4,density:'number',speed:'number',seed:'number',qualityPreset:'string'},
-    particleSystem: {preset:'string',count:'number',lifetime:'number',size:'number',seed:'number',velocity:3,spread:3,acceleration:3,windResponse:'number',color:4},
+    gaussianSplat: {asset:'string',sourceAxes:'string',processPreset:'string',lod:'boolean',relighting:'boolean',castShadows:'boolean',receiveShadows:'boolean',windResponse:'number'},
+    volumeEffect: {effectPreset:'string',size:3,color:4,density:'number',speed:'number',seed:'number',processPreset:'string'},
+    particleSystem: {effectPreset:'string',processPreset:'string',count:'number',lifetime:'number',size:'number',seed:'number',velocity:3,spread:3,acceleration:3,windResponse:'number',color:4},
     collider: { type: 'string', radius: 'number', halfExtents: 3, trigger: 'boolean', layer: 'number', mask: 'number' },
     rigidbody: { type: 'string', mass: 'number', gravityScale: 'number', restitution: 'number', friction: 'number', allowSleep: 'boolean', angular: 'boolean', angularDamping: 'number' },
     character: {
@@ -60,9 +61,9 @@ export const sceneComponentSchemas=Object.freeze(schemas);
 const enums={
     cameraController:{mode:cameraModes},
     light:{type:lightTypes,bakeMode:['auto','static','mixed','dynamic'],shadowFilter:['pcf','pcss']},
-    particleSystem:{preset:vfxPresetNames},
-    gaussianSplat:{sourceAxes:splatSourceAxes,qualityPreset:gaussianSplatPresets},
-    volumeEffect:{preset:volumePresetNames,qualityPreset:volumeQualityPresets},
+    particleSystem:{effectPreset:vfxPresetNames,processPreset:fixedProcessField.options},
+    gaussianSplat:{sourceAxes:splatSourceAxes,processPreset:gaussianSplatPresets},
+    volumeEffect:{effectPreset:volumePresetNames,processPreset:volumeProcessPresets},
     render:{mobility:['static','dynamic']},
     collider:{type:['box','sphere','obb']},
     rigidbody:{type:['static','dynamic']},
@@ -86,8 +87,8 @@ const componentDefaults = {
         lod:true, impostor:true, occlusionCull:true, mobility:'static'
     },
     gaussianSplat: gaussianSplatSettings({sourceAxes:defaultSplatAxes}),
-    volumeEffect: {preset:volumeDefaultPreset},
-    particleSystem: {preset:vfxDefaultPreset},
+    volumeEffect: {effectPreset:volumeDefaultPreset,processPreset:fixedProcessField.value},
+    particleSystem: {effectPreset:vfxDefaultPreset,processPreset:fixedProcessField.value},
     collider: {type:'box', radius:.5, halfExtents:[.5,.5,.5], trigger:false, layer:1, mask:0xffffffff},
     rigidbody: {type:'dynamic', mass:1, gravityScale:1, restitution:0, friction:.5, allowSleep:false, angular:false, angularDamping:.05},
     character: {
@@ -104,8 +105,8 @@ export function sceneComponentDefaultValue(type, key, component = {}) {
     if (!Object.hasOwn(schemas, type)) throw Error('Unknown scene component');
     if (key === 'enabled') return true;
     if (!Object.hasOwn(schemas[type], key)) return undefined;
-    if (type === 'particleSystem') return vfxSettings({preset:component.preset})[key];
-    if (type === 'volumeEffect') return volumeEffectSettings({preset:component.preset})[key];
+    if (type === 'particleSystem') return vfxSettings({effectPreset:component.effectPreset})[key];
+    if (type === 'volumeEffect') return volumeEffectSettings({effectPreset:component.effectPreset})[key];
     if (type === 'gaussianSplat' && key === 'sourceAxes') return gaussianSplatSettings().sourceAxes;
     if (type === 'script' && key === 'asset') return '';
     const value = componentDefaults[type][key];

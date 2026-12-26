@@ -113,12 +113,12 @@ test('every authored field survives edits, serialization, project reload and run
             lod:false, impostor:false, occluder:false, occlusionCull:false, mobility:'dynamic'
         },
         gaussianSplat:{
-            asset:splat.id, sourceAxes:'native', qualityPreset:'balanced', lod:false,
+            asset:splat.id, sourceAxes:'native', processPreset:'balanced', lod:false,
             relighting:true, castShadows:true, receiveShadows:false, windResponse:1
         },
-        volumeEffect:{preset:'smoke', size:[1,2,3], color:[1,1,1,0], density:0, speed:0, seed:0, qualityPreset:'performance'},
+        volumeEffect:{effectPreset:'smoke', size:[1,2,3], color:[1,1,1,0], density:0, speed:0, seed:0, processPreset:'performance'},
         particleSystem:{
-            preset:'sparks', count:0, lifetime:3, size:.4, seed:0, velocity:[1,2,3], spread:[2,2,2],
+            effectPreset:'sparks', processPreset:'realistic', count:0, lifetime:3, size:.4, seed:0, velocity:[1,2,3], spread:[2,2,2],
             acceleration:[0,-2,0], windResponse:0, color:[1,1,0,1]
         },
         collider:{type:'sphere', radius:1, halfExtents:[1,2,1], trigger:true, layer:0, mask:0},

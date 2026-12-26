@@ -35,7 +35,7 @@ test('explicit distance mode validates ordering and does not cap pixels using me
  delete base.lod;
 });
 test('LOD configuration rejects invalid modes and maintains revision for cached uploads',()=>{
- const lod=new LODManager({});assert.throws(()=>lod.configure({profile:'unknown'}));assert.throws(()=>lod.configure({thresholds:[20,30,5]}));assert.equal(lod.policyRevision,0);lod.configure({mode:'manual',thresholds:[120,40,10],impostor:8});assert.equal(lod.policyRevision,1);assert.equal(lod.manualImpostor,8);
+ const lod=new LODManager({});assert.throws(()=>lod.configure({processPreset:'unknown'}));assert.throws(()=>lod.configure({thresholds:[20,30,5]}));assert.equal(lod.policyRevision,0);lod.configure({mode:'manual',thresholds:[120,40,10],impostor:8});assert.equal(lod.policyRevision,1);assert.equal(lod.manualImpostor,8);
 });
 test('LOD GPU parameters update only when policy or projection changes; debug bindings track actual level',()=>{
  globalThis.GPUBufferUsage={STORAGE:1,INDIRECT:2,COPY_DST:4,COPY_SRC:8,UNIFORM:16};
@@ -44,7 +44,7 @@ test('LOD GPU parameters update only when policy or projection changes; debug bi
  const pipeline={getBindGroupLayout(){return {};}};
  const r={batches:new Map([[1,batch]]),height:720,proj:new Float32Array(16),instanceStride:112,lightBuffer:{},cameraBuffer:{},pipeline,resources:{buffer:makeBuffer,release(){}},device:{limits:{minStorageBufferOffsetAlignment:256,maxStorageBufferBindingSize:100000,maxBufferSize:100000},createBindGroup(g){return g;},queue:{writeBuffer(b,o,data){writes.push({label:b.label,data:data.slice(0)});}}}};r.proj[5]=1.73;
  const lod=new LODManager(r);lod.pipeline=pipeline;lod.debugBuffers=LOD_COLORS.map((_,i)=>({id:i}));lod.prepare();assert.equal(writes.length,1);assert.equal(batch.lod.groups[3].entries[4].resource.buffer.id,4);assert.equal(batch.lod.groups[2].entries[4].resource.buffer.id,2);assert.equal(new Uint32Array(writes[0].data)[7],1);
- batch.lod.cacheFrame=5;lod.prepare();assert.equal(writes.length,1);assert.equal(batch.lod.cacheFrame,5);lod.configure({profile:'performance'});lod.prepare();assert.equal(writes.length,2);assert.equal(batch.lod.cacheFrame,-1);batch.lod.cacheFrame=6;r.height=1080;lod.prepare();assert.equal(writes.length,3);assert.equal(batch.lod.cacheFrame,-1);
+ batch.lod.cacheFrame=5;lod.prepare();assert.equal(writes.length,1);assert.equal(batch.lod.cacheFrame,5);lod.configure({processPreset:'performance'});lod.prepare();assert.equal(writes.length,2);assert.equal(batch.lod.cacheFrame,-1);batch.lod.cacheFrame=6;r.height=1080;lod.prepare();assert.equal(writes.length,3);assert.equal(batch.lod.cacheFrame,-1);
 });
 
 test('LOD shader passes named booleans to select, avoiding WGSL template-list ambiguity',async()=>{

@@ -27,10 +27,10 @@ export async function auditVolumeEffects(){
   const metrics=()=>({draws:r.stats.volumeDraws,bytes:r.stats.volumeEffectBytes,samples:r.stats.volumeSamples,weightedPixels:r.stats.volumeEstimatedPixels,budget:r.stats.volumeBudgetPixels,particles:r.stats.particleInstances});
   row.catalogue=host.querySelectorAll('[data-effect-type="volumeEffect"]').length===volumePresetNames.length&&host.querySelectorAll('[data-effect-type="particleSystem"]').length===vfxPresetNames.length;
   row.cameraController=(await game.inspectActant('effects-camera')).actant.components.some(c=>c.type==='cameraController');
-  await edit('effects-subject',{effects:{volumeEffect:{enabled:false,preset:volumeDefaultPreset}}});const baseline=pixels();row.baseline=metrics();
+  await edit('effects-subject',{effects:{volumeEffect:{enabled:false,effectPreset:volumeDefaultPreset}}});const baseline=pixels();row.baseline=metrics();
   for(const preset of volumePresetNames){
    const before=(await game.inspectActant('effects-subject')).fixedFrame;await select('volumeEffect',preset);const after=(await game.inspectActant('effects-subject')).fixedFrame;
-   const m=metrics(),delta=changed(baseline,pixels());row.presets.push({preset,...m,delta,unchangedFrame:before===after,passed:m.draws===1&&m.bytes===PARTICLE_BYTES&&m.particles===0&&m.samples===2&&m.weightedPixels<=m.budget&&delta>16&&before===after});
+   const m=metrics(),delta=changed(baseline,pixels());row.presets.push({effectPreset:preset,...m,delta,unchangedFrame:before===after,passed:m.draws===1&&m.bytes===PARTICLE_BYTES&&m.particles===0&&m.samples===2&&m.weightedPixels<=m.budget&&delta>16&&before===after});
   }
   await select('volumeEffect','fireball');const first=pixels();
   for(let i=0;i<4;i++)await game.step();row.animationDelta=changed(first,pixels());
@@ -39,7 +39,7 @@ export async function auditVolumeEffects(){
   // The previous renderer rejected the tall bounding sphere before the eye
   // actually reached the fire. Also cross the near plane and the field center.
   row.closeViews=[];
-  const closeEffect={preset:'fireball',size:[.6,1,.6],speed:0};
+  const closeEffect={effectPreset:'fireball',size:[.6,1,.6],speed:0};
   for(const distance of [2,1.02,.8,.4,.08,0,-.1,2]){
    await edit('effects-camera',{position:[0,0,-distance],rotation:[0,0,0]});
    await edit('effects-subject',{effects:{volumeEffect:{...closeEffect,enabled:false}}});const background=pixels();
@@ -48,7 +48,7 @@ export async function auditVolumeEffects(){
    row.closeViews.push({distance,...m,delta,passed:m.draws===1&&m.bytes===PARTICLE_BYTES&&m.particles===0&&m.samples===2&&m.weightedPixels<=m.budget&&delta>16});
   }
   await edit('effects-camera',{position,rotation:[pitch,yaw,0]});await select('volumeEffect','fireball');
-  await edit('effects-subject',{effects:{particleSystem:{enabled:true,preset:'embers'}}});row.combined=metrics();
+  await edit('effects-subject',{effects:{particleSystem:{enabled:true,effectPreset:'embers'}}});row.combined=metrics();
   await edit('effects-subject',{effects:{volumeEffect:null,particleSystem:null}});row.removed=metrics();row.sameSession=game.engine._workerScene===session;row.captures=captures;
   row.passed=row.catalogue&&row.cameraController&&row.baseline.draws===0&&row.baseline.particles===0&&row.presets.every(p=>p.passed)&&row.animationDelta>0&&row.cameraDelta>0&&row.closeViews.every(v=>v.passed)&&row.combined.draws===1&&row.combined.particles>0&&row.removed.draws===0&&row.removed.particles===0&&row.removed.bytes===0&&row.sameSession;
  }catch(e){row.error=String(e.message??e);row.passed=false;}
@@ -69,7 +69,7 @@ async function auditVolumeBatch(){
   const ids=[];
   for(let i=0;i<count;i++){
    const id='avi-'+i;ids.push(id);root.children.push(id);
-   doc.entities[id]={...structuredClone(template),resource_id:id,name:id,enabled:false,position:[(i%32-15.5)*.27,(Math.floor(i/32)-15.5)*.27,15],components:{volumeEffect:{enabled:true,preset:i%2?'fireball':'plasma',size:[.12,.12,.12],seed:i}}};
+   doc.entities[id]={...structuredClone(template),resource_id:id,name:id,enabled:false,position:[(i%32-15.5)*.27,(Math.floor(i/32)-15.5)*.27,15],components:{volumeEffect:{enabled:true,effectPreset:i%2?'fireball':'plasma',size:[.12,.12,.12],seed:i}}};
   }
   source.manifest.settings={quality:'performance',fps:30,resolution:[480,270],adaptiveQuality:false};source.readScene=async()=>structuredClone(doc);
   game=await openProjectGame(canvas,null,{source,systems:{scripts:false,physics:false,animation:false,audio:false}});
@@ -84,7 +84,7 @@ async function auditVolumeBatch(){
   await edit([{guid:'camera',patch:{rotation:[0,Math.PI,0]}}]);row.offscreen=metrics();
   // Reproduce the operator's two/three large-volume case at Performance quality.
   // Compare each individual contribution, not merely the aggregate draw count.
-  await edit(ids.map((guid,i)=>({guid,patch:i<3?{enabled:true,position:[(i-1)*.45,0,-2.2],effects:{volumeEffect:{enabled:true,preset:i===1?'plasma':'fireball',size:[.35,1,.3],speed:0,seed:i}}}:{enabled:false}})));
+  await edit(ids.map((guid,i)=>({guid,patch:i<3?{enabled:true,position:[(i-1)*.45,0,-2.2],effects:{volumeEffect:{enabled:true,effectPreset:i===1?'plasma':'fireball',size:[.35,1,.3],speed:0,seed:i}}}:{enabled:false}})));
   await edit([{guid:'camera',patch:{rotation:[0,0,0]}}]);
   row.closeGroup=[];
   for(const distance of [3,.8,3]){
@@ -99,7 +99,7 @@ async function auditVolumeBatch(){
   }
   // Four close fields exceed the two-sample ceiling. All must remain
   // admitted, at least one must reduce sampling, and rasterization must change.
-  await edit(ids.slice(0,4).map((guid,i)=>({guid,patch:{enabled:true,position:[(i-1.5)*.4,0,-2.2],effects:{volumeEffect:{enabled:true,preset:i%2?'plasma':'fireball',size:[.15,1,.25],speed:0,seed:i}}}})));
+  await edit(ids.slice(0,4).map((guid,i)=>({guid,patch:{enabled:true,position:[(i-1.5)*.4,0,-2.2],effects:{volumeEffect:{enabled:true,effectPreset:i%2?'plasma':'fireball',size:[.15,1,.25],speed:0,seed:i}}}})));
   await edit([{guid:'camera',patch:{position:[0,0,-3]}}]);
   const pressure=metrics(),crowd=ctx.getImageData(0,0,480,270).data;
   await edit(ids.slice(0,4).map(guid=>({guid,patch:{enabled:false}})));

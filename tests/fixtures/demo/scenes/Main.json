@@ -308,7 +308,7 @@
           0.19
         ],
         "intensity": 1,
-        "qualityPreset": "global",
+        "processPreset": "global",
         "cubeSize": 64
       },
       "fog": {
@@ -322,12 +322,13 @@
         "density": 0.004,
         "start": 0.65,
         "end": 0.97,
-        "intensity": 1
+        "intensity": 1,
+        "processPreset": "global"
       },
       "weather": {
         "enabled": false,
-        "preset": "clear",
-        "qualityPreset": "global",
+        "weatherPreset": "clear",
+        "processPreset": "global",
         "rainCount": 2400,
         "snowCount": 1200,
         "cloudOctaves": 2
@@ -342,7 +343,8 @@
         "gust": 0,
         "period": 8,
         "turbulence": 0,
-        "wavelength": 32
+        "wavelength": 32,
+        "processPreset": "global"
       }
     },
     "physics": {
@@ -355,22 +357,26 @@
     "rendering": {
       "tonemap": "neutral",
       "exposure": 1,
-      "ambientOcclusion": false,
-      "ambientOcclusionMode": "horizon",
-      "ambientOcclusionPreset": "global",
-      "ambientOcclusionQuality": "low",
-      "ambientOcclusionRadius": 0.8,
-      "ambientOcclusionStrength": 0.5,
-      "bloom": true,
-      "bloomPreset": "global",
-      "bloomQuality": "low",
-      "bloomIntensity": 0.1,
-      "bloomThreshold": 1,
-      "bloomRadius": 1,
-      "bloomMode": "physical",
+      "ao": {
+        "enabled": false,
+        "mode": "horizon",
+        "processPreset": "global",
+        "quality": "low",
+        "radius": 0.8,
+        "strength": 0.5
+      },
+      "bloom": {
+        "enabled": true,
+        "processPreset": "global",
+        "quality": "low",
+        "intensity": 0.1,
+        "threshold": 1,
+        "radius": 1,
+        "mode": "physical"
+      },
       "streak": {
         "enabled": false,
-        "preset": "global",
+        "processPreset": "global",
         "quality": "low",
         "length": 4,
         "threshold": 1.5,
@@ -378,18 +384,18 @@
       },
       "flare": {
         "enabled": false,
-        "preset": "global",
+        "processPreset": "global",
         "hdr": true,
         "intensity": 0.45
       },
       "vignette": {
         "enabled": false,
-        "preset": "global",
+        "processPreset": "global",
         "intensity": 0.12
       },
       "autoExposure": {
         "enabled": true,
-        "preset": "global",
+        "processPreset": "global",
         "key": 0.18,
         "min": 0.5,
         "max": 2,
@@ -399,33 +405,33 @@
       },
       "grading": {
         "enabled": true,
-        "preset": "global",
+        "processPreset": "global",
         "contrast": 1,
         "saturation": 1,
         "intensity": 1
       },
       "lut": {
         "enabled": true,
-        "preset": "global",
+        "processPreset": "global",
         "look": "tealOrange",
         "intensity": 0.65,
         "resolution": 17
       },
       "aa": {
         "enabled": false,
-        "preset": "global",
+        "processPreset": "global",
         "quality": "low",
         "intensity": 0.8
       },
       "sharpen": {
         "enabled": false,
-        "preset": "global",
+        "processPreset": "global",
         "intensity": 0.25
       }
     },
     "shadows": {
       "enabled": true,
-      "qualityPreset": "global",
+      "processPreset": "global",
       "resolution": 1024,
       "maxCascades": 2,
       "maxViews": 6,
@@ -435,7 +441,7 @@
     },
     "globalIllumination": {
       "enabled": false,
-      "qualityPreset": "global",
+      "processPreset": "global",
       "samples": 8,
       "resolutionDivisor": 4,
       "radius": 1.5,
@@ -444,7 +450,7 @@
     },
     "volumetricLighting": {
       "enabled": false,
-      "qualityPreset": "global",
+      "processPreset": "global",
       "steps": 16,
       "resolutionDivisor": 4,
       "maxLocalLights": 2,

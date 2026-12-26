@@ -1,3 +1,4 @@
+import {fixedProcessField} from '../gpu/resource-policy.js';
 // A volume is one animated local field, not an emitter. All dimensions are local half extents.
 const presets=Object.freeze({
  fire:{shape:8,size:[.48,1,.48],color:[4,1.25,.18,.9],density:3,speed:1.5},
@@ -16,14 +17,14 @@ const presets=Object.freeze({
 });
 export const volumePresetNames=Object.freeze(Object.keys(presets));
 export const volumeDefaultPreset='fire';
-export const volumeQualityPresets=Object.freeze(['global','performance','balanced','realistic']);
+export const volumeProcessPresets=fixedProcessField.options;
 export function volumeEffectSettings(options={}){
- const preset=options.preset??volumeDefaultPreset;
- if(!Object.hasOwn(presets,preset))throw Error('Invalid volume effect preset');
- const defaults=presets[preset],{size=defaults.size,color=defaults.color,density=defaults.density,speed=defaults.speed,seed=1,qualityPreset='global'}=options;
+ const effectPreset=options.effectPreset??volumeDefaultPreset;
+ if(!Object.hasOwn(presets,effectPreset))throw Error('Invalid volume effect preset');
+ const defaults=presets[effectPreset],{size=defaults.size,color=defaults.color,density=defaults.density,speed=defaults.speed,seed=1,processPreset=fixedProcessField.value}=options;
  const bounded=(v,a,b)=>Number.isFinite(v)&&v>=a&&v<=b;
- if(!size||size.length!==3||!Array.from(size).every(v=>bounded(v,.01,1000))||!color||color.length!==4||!Array.from(color).every((v,i)=>bounded(v,0,i===3?1:64))||!bounded(density,0,16)||!bounded(speed,0,16)||!Number.isSafeInteger(seed)||!bounded(seed,0,16777215)||!volumeQualityPresets.includes(qualityPreset))throw Error('Invalid volume effect settings');
- return {preset,size:Array.from(size),color:Array.from(color),density,speed,seed,qualityPreset,shape:defaults.shape};
+ if(!size||size.length!==3||!Array.from(size).every(v=>bounded(v,.01,1000))||!color||color.length!==4||!Array.from(color).every((v,i)=>bounded(v,0,i===3?1:64))||!bounded(density,0,16)||!bounded(speed,0,16)||!Number.isSafeInteger(seed)||!bounded(seed,0,16777215)||!volumeProcessPresets.includes(processPreset))throw Error('Invalid volume effect settings');
+ return {effectPreset,size:Array.from(size),color:Array.from(color),density,speed,seed,processPreset,shape:defaults.shape};
 }
 // Bounded number of density evaluations, independent of screen resolution.
 export function volumeSampleCount(profile){return profile==='performance'?2:profile==='realistic'?6:4;}

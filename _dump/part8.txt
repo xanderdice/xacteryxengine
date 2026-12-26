@@ -1,0 +1,2149 @@
+=== src/renderer/skinning.js ===
+import {motionClips,motionClipsKey} from '../animation/motion-sample.js';
+import {boxOcclusionCone,sphereOccludedByBoxCones} from './box-occlusion.js';
+import {canOcclude,depthSourceEnabled} from './material-policy.js';
+import {chooseSkinLOD,skinLODCamera,skinLODThresholds,skinProjectedPixels,skinWorldScale,suppressMorphLOD} from './skin-lod-policy.js';
+import {frustumPlanes,cross3,matrixScaleBound} from '../core/math.js';
+import {skinSphereVisible} from './skin-visibility.js';
+import {morphRadius} from './morph.js';
+import {samplePose,clipSkinEnvelope} from '../animation/pose.js';
+import {buf,makeGroup} from '../gpu/bindings.js';
+// One compute deformation per changed mesh/pose. The output uses the existing
+// interleaved vertex layout, so every depth, shadow and PBR pass sees the same pose.
+export const skinningWGSL=/* wgsl */`
+@group(0) @binding(0) var<storage,read> bindVertices:array<f32>;
+@group(0) @binding(1) var<storage,read> influence:array<u32>;
+@group(0) @binding(2) var<storage,read> palette:array<mat4x4f>;
+@group(0) @binding(3) var<storage,read_write> skinned:array<f32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if(i>=arrayLength(&bindVertices)/8u){return;}
+ let s=i*8u;let t=i*5u;let packed=influence[t];
+ var m=mat4x4f(vec4f(0),vec4f(0),vec4f(0),vec4f(0));
+ for(var k=0u;k<4u;k++){let w=bitcast<f32>(influence[t+1u+k]);if(w>0.0){m=m+palette[(packed>>(k*8u))&255u]*w;}}
+ let p=m*vec4f(bindVertices[s],bindVertices[s+1u],bindVertices[s+2u],1);
+ let n=vec3f(bindVertices[s+3u],bindVertices[s+4u],bindVertices[s+5u]);
+ let a=m[0].xyz;let b=m[1].xyz;let c=m[2].xyz;let det=dot(a,cross(b,c));
+ var nn=mat3x3f(cross(b,c),cross(c,a),cross(a,b))*n*select(-1.0,1.0,det>=0.0);
+ if(dot(nn,nn)<1e-16){nn=n;}if(dot(nn,nn)>1e-16){nn=normalize(nn);}
+ skinned[s]=p.x;skinned[s+1u]=p.y;skinned[s+2u]=p.z;skinned[s+3u]=nn.x;skinned[s+4u]=nn.y;skinned[s+5u]=nn.z;skinned[s+6u]=bindVertices[s+6u];skinned[s+7u]=bindVertices[s+7u];
+}`;
+// Same skinning kernel with optional vertex-major sparse morph accumulation before skinning.
+export const morphSkinningWGSL=skinningWGSL.replace('@compute @workgroup_size',`@group(0) @binding(4) var<storage,read> morphData:array<u32>;
+@group(0) @binding(5) var<storage,read> morphWeights:array<f32>;
+@compute @workgroup_size`).replace('let p=m*vec4f(bindVertices[s],bindVertices[s+1u],bindVertices[s+2u],1);\n let n=vec3f(bindVertices[s+3u],bindVertices[s+4u],bindVertices[s+5u]);',`var base=vec3f(bindVertices[s],bindVertices[s+1u],bindVertices[s+2u]);
+ var n=vec3f(bindVertices[s+3u],bindVertices[s+4u],bindVertices[s+5u]);
+ let offset=arrayLength(&bindVertices)/8u+1u;
+ for(var e=morphData[i];e<morphData[i+1u];e++){let k=offset+e*7u;let w=morphWeights[morphData[k]];if(w!=0.0){base+=w*vec3f(bitcast<f32>(morphData[k+1u]),bitcast<f32>(morphData[k+2u]),bitcast<f32>(morphData[k+3u]));n+=w*vec3f(bitcast<f32>(morphData[k+4u]),bitcast<f32>(morphData[k+5u]),bitcast<f32>(morphData[k+6u]));}}
+ let p=m*vec4f(base,1);`);
+// Compact four joint indices (8 bits each) and four normalized Float32 weights.
+export function packSkin(geometry,joints,weights,skeleton,{validateOnly=false}={}){
+ const {vertices,indices}=geometry,n=vertices.length/8;
+ if(!(vertices instanceof Float32Array)||!Number.isInteger(n)||n<1||!vertices.every(Number.isFinite)||!(indices instanceof Uint16Array||indices instanceof Uint32Array)||!indices.length||indices.length%3||!indices.every(i=>i<n)||!skeleton||!Number.isInteger(skeleton.jointCount)||skeleton.jointCount<1||skeleton.jointCount>256||joints?.length!==n*4||weights?.length!==n*4)throw Error('Invalid skinned geometry');
+ const data=validateOnly?null:new Uint32Array(n*5),f=data?new Float32Array(data.buffer):null,used=data?new Uint8Array(skeleton.jointCount):null;let radius=0;
+ for(let i=0;i<n;i++){
+     let sum=0,packed=0;
+     for(let k=0;k<4;k++){
+         const j=joints[i*4+k],w=weights[i*4+k];
+         if(!Number.isInteger(j)||j<0||j>=skeleton.jointCount||!Number.isFinite(w)||w<0)throw Error('Invalid skin influence');
+         packed|=j<<(8*k);
+         sum+=w;
+     }
+     if(!Number.isFinite(sum)||sum<=0)throw Error('Skin vertex has no influence');
+     if(validateOnly)continue;
+     data[i*5]=packed;
+     for(let k=0;k<4;k++){
+         f[i*5+1+k]=weights[i*4+k]/sum;
+         if(f[i*5+1+k]>0)used[joints[i*4+k]]=1;
+     }
+     radius=Math.max(radius,Math.hypot(...vertices.subarray(i*8,i*8+3)));
+ }
+ if(validateOnly)return;
+ return {data,radius,vertexCount:n,usedJoints:Object.freeze(Array.from(used.keys()).filter(j=>used[j]))};
+}
+// The GPU palette only needs positively weighted joints of THIS geometry level.
+// Remap the packed indices in place during asset creation (the CPU rig and
+// original dependency indices stay untouched). Zero-weight indices never sample.
+export function compactSkinPalette(packed,skeleton){
+ const {data,usedJoints}=packed;if(usedJoints.length===skeleton.jointCount)return null;
+ const map=new Uint8Array(skeleton.jointCount);for(let i=0;i<usedJoints.length;i++)map[usedJoints[i]]=i;
+ const weights=new Float32Array(data.buffer,data.byteOffset,data.length);
+ for(let i=0;i<data.length;i+=5){const original=data[i];let remapped=0;for(let k=0;k<4;k++)if(weights[i+k+1]>0)remapped|=map[(original>>>(k*8))&255]<<(k*8);data[i]=remapped;}
+ return Object.freeze({joints:usedJoints,count:usedJoints.length,contiguous:usedJoints.every((j,i)=>j===usedJoints[0]+i)});
+}
+// Contiguous palettes are views of the shared pose. Sparse palettes use one
+// reusable staging array per manager; writeBuffer copies its contents immediately.
+export function skinPaletteData(palette,layout,scratch){
+ if(!layout)return palette;const n=layout.count*16;if(layout.contiguous)return palette.subarray(layout.joints[0]*16,layout.joints[0]*16+n);
+ if(!(scratch instanceof Float32Array)||scratch.length<n)throw Error('Skin palette scratch too small');
+ for(let i=0;i<layout.count;i++){const off=layout.joints[i]*16;for(let j=0;j<16;j++)scratch[i*16+j]=palette[off+j];}return scratch.subarray(0,n);
+}
+// Convex combination of bone-transformed points lies inside the largest
+// transformed source sphere. No per-vertex CPU work and no GPU readback.
+export function skinRadius(radius,palette,usedJoints=null){
+    let bound=0;
+    const count=usedJoints?.length??palette.length/16;
+    for(let i=0;i<count;i++){
+        const offset=(usedJoints?usedJoints[i]:i)*16;
+        const distance=Math.hypot(palette[offset+12],palette[offset+13],palette[offset+14]);
+        bound=Math.max(bound,distance+radius*matrixScaleBound(palette,offset));
+    }
+    return bound*(1+1e-6)+1e-6;
+}
+// CPU oracle for diagnostics only, not part of the runtime deformation path.
+export function referenceSkin(vertices,influence,palette){
+    const out=vertices.slice(),w=new Float32Array(influence.buffer,influence.byteOffset,influence.length);
+    for(let i=0;i<vertices.length/8;i++){
+        const s=i*8,t=i*5,m=new Float64Array(16);
+        for(let k=0;k<4;k++){
+            const off=((influence[t]>>>(8*k))&255)*16;
+            for(let a=0;a<16;a++)m[a]+=palette[off+a]*w[t+1+k];
+        }
+        for(let k=0;k<3;k++)out[s+k]=m[k]*vertices[s]+m[4+k]*vertices[s+1]+m[8+k]*vertices[s+2]+m[12+k];
+        const a=m.subarray(0,3),b=m.subarray(4,7),c=m.subarray(8,11),x=cross3(b,c),y=cross3(c,a),z=cross3(a,b),sign=a[0]*x[0]+a[1]*x[1]+a[2]*x[2]<0?-1:1;
+        let n=x.map((v,k)=>(v*vertices[s+3]+y[k]*vertices[s+4]+z[k]*vertices[s+5])*sign);
+        if(Math.hypot(...n)<1e-8)n=Array.from(vertices.subarray(s+3,s+6));
+        const len=Math.hypot(...n);
+        if(len>1e-8)n=n.map(v=>v/len);
+        out.set(n,s+3);
+    }
+    return out;
+}
+export class SkinningManager{
+ constructor(renderer){
+     this.r=renderer;
+     this.assets=new Set();
+     this.meshes=new Set();
+     this.byActor=new WeakMap();
+     this.shared=new Set();
+     this.slots=new Set();
+     this.pending=[];
+     this.stats={skinMeshes:0,skinDispatches:0,skinVertices:0,skinUploadBytes:0,skinPaletteBytes:0,skinFullPaletteEquivalentBytes:0,skinPaletteUploadBytes:0,skinFullPaletteUploadEquivalentBytes:0,skinBytes:0,morphMeshes:0,morphBytes:0,skinSharedActors:0,skinSharedSlots:0,skinSharedOutputBytes:0,skinSharedIndependentBytes:0};
+     this.cullingEnabled=true;
+     this.boxOcclusionEnabled=true;
+     this.morphLODEnabled=true;
+     this.morphAssetCount=0;
+     this.worldScales=new WeakMap();
+     this.lodEnabled=true;
+     this.lodAssetBytes=0;
+     this.lodStats={skinLODLevels:[0,0,0,0],skinLODBaseTriangles:0,skinLODSelectedTriangles:0,skinLODAssetBytes:0};
+ }
+ async init(module){
+     this.pipeline=await this.r.device.createComputePipelineAsync({layout:'auto',compute:{module:await module(skinningWGSL,'GPU Skinning'),entryPoint:'main'}});
+     this.morphPipeline=await this.r.device.createComputePipelineAsync({layout:'auto',compute:{module:await module(morphSkinningWGSL,'GPU Morph Skinning'),entryPoint:'main'}});
+ }
+ createAsset(geometry,joints,weights,skeleton,morph=null){
+     const p=packSkin(geometry,joints,weights,skeleton),r=this.r,u=GPUBufferUsage,limit=Math.min(r.device.limits.maxStorageBufferBindingSize,r.device.limits.maxBufferSize);
+     if(morph&&(morph.vertexCount!==p.vertexCount||morph.data.byteLength>limit||morph.targetCount*4>limit))throw Error('Morph exceeds GPU limits');
+     if(Math.max(geometry.vertices.byteLength,p.data.byteLength,skeleton.jointCount*64)>limit||geometry.indices.byteLength>r.device.limits.maxBufferSize||Math.ceil(p.vertexCount/64)>r.device.limits.maxComputeWorkgroupsPerDimension)throw Error('Skin exceeds GPU limits');
+     const paletteLayout=compactSkinPalette(p,skeleton);
+     const a={skeleton,paletteLayout,usedJoints:p.usedJoints,radius:p.radius,vertexCount:p.vertexCount,indexCount:geometry.indices.length,indexFormat:geometry.indices instanceof Uint32Array?'uint32':'uint16',vertex:r.resources.buffer('skin bind vertices',geometry.vertices.byteLength,u.STORAGE|u.COPY_SRC|u.COPY_DST,geometry.vertices),index:r.resources.buffer('skin shared indices',geometry.indices.byteLength,u.INDEX|u.COPY_DST,geometry.indices),influence:r.resources.buffer('skin influences',p.data.byteLength,u.STORAGE|u.COPY_DST,p.data),refs:0,bind:samplePose(skeleton)};
+     if(morph){
+         this.morphAssetCount++;
+         a.morph={radii:morph.radii,targetCount:morph.targetCount,entries:morph.entries,denseBytes:morph.denseBytes};
+         a.morphBuffer=r.resources.buffer('skin sparse morph deltas',morph.data.byteLength,u.STORAGE|u.COPY_DST,morph.data);
+     }
+     this.assets.add(a);
+     return a;
+ }
+ // LOD assets are owned by the base asset; only selected levels allocate output slots.
+ addLOD(asset,level){
+     if(!this.assets.has(asset)||asset.refs||asset.lodParent||(asset.levels?.length??0)>=3||!this.assets.has(level)||level.refs||level.lodParent||level.levels?.length||level===asset||level.skeleton!==asset.skeleton||level.morph?.targetCount!==asset.morph?.targetCount||level.indexCount>=(asset.levels?.at(-1)??asset).indexCount)throw Error('Invalid skin LOD asset');
+     (asset.levels??=[]).push(level);
+     level.lodParent=asset;
+     for(const b of [level.vertex,level.index,level.influence,level.morphBuffer])this.lodAssetBytes+=b?.size??0;
+     return level;
+ }
+ // Logical meshes opt in to exact pose sharing. GPU outputs belong to slots, not actors.
+ createMesh(asset,actor,morphState=null,{sharePose=false}={}){const r=this.r;if(!this.assets.has(asset)||actor?.world!==r.world||actor.destroyed||actor.getComponent('animator')?.skeleton!==asset.skeleton)throw Error('Skin needs compatible animator');if(!!asset.morph!==!!morphState||morphState&&morphState.defaults.length!==asset.morph.targetCount)throw Error('Skin needs compatible morph state');let actorMeshes=this.byActor.get(actor);if(!actorMeshes)this.byActor.set(actor,actorMeshes=new Set());for(const m of actorMeshes)if(m.skinAsset===asset&&m.morphState===morphState&&!!m.sharePose===!!sharePose)return m;
+ const m=this.descriptor(asset,actor,morphState);
+ if(sharePose){
+     m.sharePose=true;
+     m.slot=null;
+     for(const k of ['vertex','palette','morphWeights','lastPose','lastWeights','radius']){
+         delete m[k];
+         Object.defineProperty(m,k,{get:()=>m.slot?.[k]??(k==='radius'?asset.radius:undefined)});
+     }
+     this.shared.add(m);
+ }else this.allocateOutput(m);
+ // A newly attached mesh invalidates any closed-world compact dependency plan.
+ actor.getComponent('animator')._skinJointPlan=null;asset.refs++;actorMeshes.add(m);this.meshes.add(m);r.meshes.add(m);r.world.touch();return m;}
+ // An explicitly remote actor must not run a second Animator. The producer
+ // and caller bind the same rig identity; the snapshot buffer can be returned
+ // to the worker immediately after publishing because we own this small copy.
+ validateExternalPose(actor,palette,frame,sample=0){
+  const meshes=this.byActor.get(actor),skeleton=meshes?.values().next().value?.skinAsset.skeleton;
+  if(actor?.world!==this.r.world||actor.destroyed||actor.getComponent('animator')||!skeleton)throw Error('Invalid external skin owner');
+  for(const m of meshes)if(m.skinAsset.skeleton!==skeleton||m.skinAsset.morph&&!m.morphState?.external)throw Error('Invalid external skin owner');
+  if(!(palette instanceof Float32Array)||palette.length!==skeleton.jointCount*16||!Number.isSafeInteger(frame)||frame<0||!Number.isSafeInteger(sample)||sample<0)throw Error('Invalid external skin pose');
+  const previous=this.externalPoses?.get(actor);
+  if(previous&&(frame<previous.frame||frame===previous.frame&&sample<previous.sample))throw Error('Stale external skin pose');
+  let unchanged=!!previous;
+  const old=previous?.pose.palette;
+  for(let i=0;i<palette.length;i++){const v=palette[i];if(!Number.isFinite(v))throw Error('Invalid external skin pose');if(unchanged&&v!==old[i])unchanged=false;}
+  if(previous&&frame===previous.frame&&sample===previous.sample&&!unchanged)throw Error('Conflicting external skin pose');
+  return unchanged?previous.pose:null;
+ }
+ publishExternalPose(actor,palette,frame,sample=0,groups=null){
+  const unchanged=this.validateExternalPose(actor,palette,frame,sample);
+  const poses=this.externalPoses??=new WeakMap(),previous=poses.get(actor);
+  let pose=unchanged;
+  // Publication-local interning restores the exact pose identity used by
+  // existing GPU slot sharing. A hash collision can never merge distinct data.
+  if(groups&&this.byActor.get(actor).values().next().value.sharePose){
+   const skeleton=this.byActor.get(actor).values().next().value.skinAsset.skeleton;
+   let bucket=groups.get(skeleton);if(!bucket)groups.set(skeleton,bucket=new Map());
+   const words=new Uint32Array(palette.buffer,palette.byteOffset,palette.length);let key=2166136261;
+   for(let i=0;i<words.length;i++)key=Math.imul(key^words[i],16777619);
+   const candidate=bucket.get(key);
+   if(candidate){const old=new Uint32Array(candidate.palette.buffer,candidate.palette.byteOffset,candidate.palette.length);let equal=old.length===words.length;
+    for(let i=0;equal&&i<words.length;i++)if(old[i]!==words[i])equal=false;
+    if(equal)pose=candidate;
+   }
+   if(!pose)pose={palette:palette.slice()};
+   if(!candidate)bucket.set(key,pose);
+  }
+  pose??={palette:palette.slice()};
+  if(previous){previous.frame=frame;previous.sample=sample;previous.pose=pose;}
+  else poses.set(actor,{frame,sample,pose});
+ }
+ poseFor(mesh){
+  const actor=mesh.skinActor,external=this.externalPoses?.get(actor);
+  if(external){if(actor.getComponent('animator'))throw Error('External skin has a local animator');return external.pose;}
+  return (this.r.animation?.getRenderPose?.(actor)??this.r.animation?.getPose(actor))??mesh.skinAsset.bind;
+ }
+ descriptor(asset,actor,morphState){
+     return {id:this.r.nextId++,index:asset.index,indexCount:asset.indexCount,indexFormat:asset.indexFormat,vertexCount:asset.vertexCount,radius:asset.radius,skinAsset:asset,skinActor:actor,morphState,lastPose:null};
+ }
+ allocateOutput(m){
+     const r=this.r,u=GPUBufferUsage,a=m.skinAsset;
+     m.vertex=r.resources.buffer('skin deformed vertices',a.vertexCount*32,u.STORAGE|u.VERTEX|u.COPY_SRC|u.COPY_DST);
+     m.palette=r.resources.buffer('skin palette',(a.paletteLayout?.count??a.skeleton.jointCount)*64,u.STORAGE|u.COPY_DST);
+     const entries=[buf(a.vertex),buf(a.influence),buf(m.palette),buf(m.vertex)];
+     if(a.morph){
+         m.morphWeights=r.resources.buffer('skin morph weights',a.morph.targetCount*4,u.STORAGE|u.COPY_DST);
+         entries.push(buf(a.morphBuffer),buf(m.morphWeights));
+     }
+     m.skinGroup=makeGroup(r.device,a.morph?this.morphPipeline:this.pipeline,0,entries);
+     return m;
+ }
+ freeOutput(m){const r=this.r;for(const b of [m.vertex,m.palette,m.morphWeights])if(b)r.resources.release(b);}
+ resolveMesh(m){return m?.culled?null:m?.sharePose?m.slot:m;}
+ // Group by asset, exact shared pose identity and Float32 morph weights. No approximate phase merging.
+ // Prefer a previous slot for each group, so synchronized animation keeps its batch and buffers.
+ // Bounds are evaluated from the CURRENT pose and morph weights, never a stale GPU output.
+ // A mesh used by several render components is retained if any use needs it.
+ resolveShared(camera=null,visibility=null){
+  const lodStats=this.lodStats={skinLODLevels:[0,0,0,0],skinLODBaseTriangles:0,skinLODSelectedTriangles:0,skinLODAssetBytes:this.lodAssetBytes,skinCullingCandidates:0,skinCulledMeshes:0,skinCulledBaseVertices:0,skinShadowOnlyMeshes:0,skinMorphLODMeshes:0,skinCPUEarlyRejected:0,skinWallRejected:0,skinWallOccluders:0};
+  if(!this.meshes.size)return false;
+  const r=this.r,groups=new Map(),used=new Set(),itemsByMesh=new Map(),bounds=new Map(),thresholdCache=new Map(),active=new Set();let changed=false;
+  const geometryLOD=this.lodAssetBytes&&this.lodEnabled&&r.lod?.enabled!==false;
+  const morphLOD=this.morphAssetCount&&this.morphLODEnabled&&r.lod?.mode!=='manual';
+  const cam=geometryLOD||morphLOD?skinLODCamera(camera,r.height):null;
+  const main=visibility?.main,wallCam=main&&this.boxOcclusionEnabled&&r.occlusion?.enabled?(cam??skinLODCamera(camera,r.height)):null,wallCones=[],shadowPlanes=main?(visibility.shadows??[]).map(v=>frustumPlanes(v.vp)):[];
+  if(!main&&!this.shared.size){for(const m of this.meshes)if(m.culled){m.culled=false;changed=true;}return changed;}
+  for(const c of r.world.query('render')){
+   if(wallCam&&wallCones.length<8&&c.mesh?.solidBox&&(!r.renderFilter||r.renderFilter(c.actant))&&r.meshes.has(c.mesh)&&r.materials.has(c.material)&&depthSourceEnabled(r,c)&&canOcclude(c)){
+       const mat=c.actant.transform.update();
+       if(skinSphereVisible(main,mat,skinWorldScale(mat)*c.mesh.radius)){
+           const cone=boxOcclusionCone(mat,[wallCam.x,wallCam.y,wallCam.z],main,wallCam.scale);
+           if(cone)wallCones.push(cone);
+       }
+   }
+   if(!this.meshes.has(c.mesh)||!r.materials.has(c.material))continue;
+   if(!main&&!c.mesh.sharePose)continue;
+   let items=itemsByMesh.get(c.mesh);if(!items)itemsByMesh.set(c.mesh,items=[]);items.push(c);
+  }
+  lodStats.skinWallOccluders=wallCones.length;
+  for(const [m,items] of itemsByMesh){
+   const base=m.skinAsset,c=m.skinActor.getComponent('animator');if(c?.enabled&&c.skeleton!==base.skeleton)throw Error('Skin skeleton changed');
+   const weights=m.morphState?.sample(c?.enabled?c.clip:null,r.animation?.getSampleTime(m.skinActor)??0,r.animation?.getBlendSample?.(m.skinActor));
+   // Only render-only animators are deferred. A conservative clip-wide
+   // envelope rejects all users of this mesh before any matrix evaluation, including a proven opaque box occlusion.
+   const blend=r.animation?.getBlendSample?.(m.skinActor);
+   if(main&&r.animation?.isDeferred?.(m.skinActor)&&items.every(item=>{
+       const mat=item.actant.transform.update();
+       return !skinSphereVisible(main,mat,0)||(wallCones.length&&sphereOccludedByBoxCones(wallCones,mat,0));
+   })){
+    let envelope;
+    if(blend?.fromBlend||blend?.toBlend){
+        const list=motionClips(c.clip,blend),key=motionClipsKey(list),cache=base.graphEnvelopes??(base.graphEnvelopes=new Map());
+        if(!cache.has(key)){
+            if(cache.size>=32)cache.delete(cache.keys().next().value);
+            cache.set(key,clipSkinEnvelope(base.skeleton,list[0],base.usedJoints,null,list.slice(1)));
+        }
+        envelope=cache.get(key);
+    }else{
+        const from=blend?.fromClip;
+        let envelopes=base.clipEnvelopes??(base.clipEnvelopes=new WeakMap());
+        if(from){
+            const pairs=base.blendEnvelopes??=new WeakMap();
+            let bySource=pairs.get(c.clip);
+            if(!bySource)pairs.set(c.clip,bySource=new WeakMap());
+            envelopes=bySource;
+        }
+        const envelopeKey=from??c.clip;
+        envelope=envelopes.get(envelopeKey);
+        if(envelope===undefined){
+            envelope=clipSkinEnvelope(base.skeleton,c.clip,base.usedJoints,from);
+            envelopes.set(envelopeKey,envelope);
+        }
+    }
+    if(envelope){const radius=(envelope.offset+envelope.scale*(base.radius+(weights?morphRadius(base.morph,weights):0)))*(1+1e-5)+1e-6;
+     let wallRejected=false;
+     const needed=items.some(item=>{
+         const t=item.actant.transform,mat=t.update();
+         const scale=this.#worldScale(t,mat);
+         const worldRadius=radius*scale;
+         if(skinSphereVisible(main,mat,worldRadius)){
+             if(!wallCones.length||!sphereOccludedByBoxCones(wallCones,mat,worldRadius))return true;
+             wallRejected=true;
+         }
+         return item.castShadows!==false&&item.material.alphaMode!=='blend'&&shadowPlanes.some(p=>skinSphereVisible(p,mat,worldRadius));
+     });
+     if(!needed){
+         lodStats.skinCullingCandidates++;
+         lodStats.skinCulledMeshes++;
+         lodStats.skinCulledBaseVertices+=base.vertexCount;
+         lodStats.skinCPUEarlyRejected++;
+         if(wallRejected)lodStats.skinWallRejected++;
+         if(!m.culled){m.culled=true;changed=true;}
+         continue;
+     }
+    }
+   }
+   const pose=this.poseFor(m),rawKey=weights?weights.join(','):'';let key=rawKey;
+   const allowLOD=!!(cam&&m.sharePose&&(geometryLOD&&base.levels?.length||main&&morphLOD&&weights)&&!items.some(c=>c.lod===false||c.occluder===true));
+   const useLOD=!!(cam&&geometryLOD&&m.sharePose&&base.levels?.length&&allowLOD);
+   // Fail open when visibility/shadow information is unavailable. Never change
+   // explicit manual expressions or shadow-casting geometry while shadows are enabled.
+   const useMorphLOD=!!(cam&&main&&morphLOD&&m.sharePose&&weights&&allowLOD&&!m.morphState.manual&&
+     (r.shadows?.enabled===false||items.every(c=>c.castShadows===false||c.material.alphaMode==='blend')));
+   let level=0,pixels=0,visible=!main,shadow=false,relativeExtent=Infinity;
+   if(main||useLOD||useMorphLOD){
+    let byPose=bounds.get(base);
+    if(!byPose)bounds.set(base,byPose=new Map());
+    let byWeights=byPose.get(pose);
+    if(!byWeights)byPose.set(pose,byWeights=new Map());
+    let bound=byWeights.get(rawKey);
+    if(bound===undefined){
+        const extent=weights?morphRadius(base.morph,weights):0;
+        bound={radius:skinRadius(base.radius+extent,pose.palette,base.usedJoints),extent};
+        byWeights.set(rawKey,bound);
+    }
+    const {radius,extent}=bound;
+    if(useMorphLOD)relativeExtent=extent/Math.max(1e-9,base.radius+extent);
+    for(const item of items){const t=item.actant.transform,mat=t.update();const scale=this.#worldScale(t,mat);
+     if(useLOD||useMorphLOD)pixels=Math.max(pixels,skinProjectedPixels(mat,radius,cam,scale));
+     if(main){const worldRadius=radius*scale;visible ||= skinSphereVisible(main,mat,worldRadius)&&(!wallCones.length||!sphereOccludedByBoxCones(wallCones,mat,worldRadius));
+      if(!visible&&!shadow&&item.castShadows!==false&&item.material.alphaMode!=='blend')for(const planes of shadowPlanes)if(skinSphereVisible(planes,mat,worldRadius)){shadow=true;break;}
+     }
+    }
+   }
+   if(main){lodStats.skinCullingCandidates++;if(!visible&&!shadow){lodStats.skinCulledMeshes++;lodStats.skinCulledBaseVertices+=base.vertexCount;}else if(!visible&&shadow)lodStats.skinShadowOnlyMeshes++;}
+   const culled=!!(main&&!visible&&!shadow);if(!!m.culled!==culled){changed=true;m.culled=culled;}if(culled)continue;
+   active.add(m);if(!m.sharePose)continue;
+   m.morphLODOff=useMorphLOD&&suppressMorphLOD(pixels,relativeExtent,r.lod?.adaptiveProfile??r.lod?.profile,m.morphLODOff);
+   if(m.morphLODOff){key='morph-lod';lodStats.skinMorphLODMeshes++;}
+   if(useLOD){let thresholds=thresholdCache.get(base);if(!thresholds){thresholds=skinLODThresholds(base,r.lod);thresholdCache.set(base,thresholds);}level=chooseSkinLOD(pixels,thresholds,m.skinLODLevel??null);}
+   m.skinLODLevel=level;const a=level?base.levels[level-1]:base;
+   if(base.levels?.length){lodStats.skinLODLevels[level]++;lodStats.skinLODBaseTriangles+=base.indexCount/3;lodStats.skinLODSelectedTriangles+=a.indexCount/3;}
+   let byPose=groups.get(a);
+   if(!byPose)groups.set(a,byPose=new Map());
+   let byWeights=byPose.get(pose);
+   if(!byWeights)byPose.set(pose,byWeights=new Map());
+   let members=byWeights.get(key);
+   if(!members)byWeights.set(key,members=[]);
+   members.push(m);
+  }
+  for(const [asset,byPose] of groups)for(const byWeights of byPose.values())for(const members of byWeights.values()){
+      const leader=members[0];
+      let slot=members.find(m=>m.slot?.skinAsset===asset&&!used.has(m.slot))?.slot;
+      if(!slot){
+          slot=this.allocateOutput(this.descriptor(asset,leader.skinActor,leader.morphState));
+          this.slots.add(slot);
+      }
+      slot.skinActor=leader.skinActor;
+      slot.morphState=leader.morphState;
+      slot.morphLODOff=leader.morphLODOff;
+      slot.members=new Set(members);
+      used.add(slot);
+      for(const m of members){changed ||= m.slot!==slot;m.slot=slot;}
+  }
+  for(const m of this.shared)if(!active.has(m)&&m.slot){m.slot=null;changed=true;}
+  for(const m of this.meshes)if(!main&&m.culled){m.culled=false;changed=true;}
+  for(const slot of this.slots)if(!used.has(slot)){this.freeOutput(slot);this.slots.delete(slot);}
+  return changed;
+ }
+ #worldScale(t,mat){let scale=this.worldScales.get(t);if(!scale||scale.version!==t.version){scale={version:t.version,value:skinWorldScale(mat)};this.worldScales.set(t,scale);}return scale.value;}
+ releaseMesh(m){
+     if(!this.meshes.delete(m))return false;
+     const r=this.r;
+     const actorMeshes=this.byActor.get(m.skinActor);
+     actorMeshes?.delete(m);
+     if(!actorMeshes?.size)this.externalPoses?.delete(m.skinActor);
+     r.meshes.delete(m);
+     if(this.shared.delete(m)){
+         const slot=m.slot;
+         if(slot){
+             slot.members.delete(m);
+             if(!slot.members.size){this.freeOutput(slot);this.slots.delete(slot);}
+             m.slot=null;
+         }
+     }else this.freeOutput(m);
+     m.skinAsset.refs--;
+     r.world.touch();
+     return true;
+ }
+ releaseAsset(a){
+     if(!this.assets.has(a)||a.refs||a.lodParent)return false;
+     for(const l of a.levels??[]){
+         for(const b of [l.vertex,l.index,l.influence,l.morphBuffer])this.lodAssetBytes-=b?.size??0;
+         delete l.lodParent;
+         this.releaseAsset(l);
+     }
+     this.assets.delete(a);
+     if(a.morph)this.morphAssetCount--;
+     for(const b of [a.vertex,a.index,a.influence,a.morphBuffer])if(b)this.r.resources.release(b);
+     return true;
+ }
+ prune(){for(const m of this.meshes)if(m.skinActor.destroyed)this.releaseMesh(m);}
+ prepare(){const r=this.r;this.pending.length=0;if(!this.assets.size&&!this.meshes.size){
+     if(this.stats.skinBytes)this.stats={skinMeshes:0,skinDispatches:0,skinVertices:0,skinUploadBytes:0,skinPaletteBytes:0,skinFullPaletteEquivalentBytes:0,skinPaletteUploadBytes:0,skinFullPaletteUploadEquivalentBytes:0,skinBytes:0,morphMeshes:0,morphBytes:0,skinSharedActors:0,skinSharedSlots:0,skinSharedOutputBytes:0,skinSharedIndependentBytes:0,skinMorphLODDispatches:0,skinMorphLODSkippedEntries:0,...this.lodStats};
+     return;
+ }let upload=0,paletteUpload=0,fullPaletteUpload=0,vertices=0,morphLODDispatches=0,morphLODSkippedEntries=0;const seen=new Set();for(const b of r.batches.values()){
+     const m=b.mesh;
+     if(!m.skinAsset||seen.has(m))continue;
+     seen.add(m);
+     const a=m.skinAsset,c=m.skinActor.getComponent('animator');
+     if(c?.enabled&&c.skeleton!==a.skeleton)throw Error('Skin skeleton changed');
+     const pose=this.poseFor(m);
+     const suppressed=!!m.morphLODOff,modeChanged=suppressed!==!!m.lastMorphLODOff;
+     const weights=suppressed?null:m.morphState?.sample(c?.enabled?c.clip:null,r.animation?.getSampleTime(m.skinActor)??0,r.animation?.getBlendSample?.(m.skinActor)),morphChanged=!!weights&&(!m.lastWeights||weights.some((v,i)=>v!==m.lastWeights[i]));
+     if(pose===m.lastPose&&!morphChanged&&!modeChanged)continue;
+     m.lastMorphLODOff=suppressed;
+     if(suppressed){
+         morphLODDispatches++;
+         morphLODSkippedEntries+=a.morph.entries;
+         if(!m.plainSkinGroup)m.plainSkinGroup=makeGroup(r.device,this.pipeline,0,[buf(a.vertex),buf(a.influence),buf(m.palette),buf(m.vertex)]);
+     }
+     if(pose!==m.lastPose){
+         m.lastPose=pose;
+         const layout=a.paletteLayout;
+         if(layout&&!layout.contiguous&&(!this.paletteScratch||this.paletteScratch.length<layout.count*16))this.paletteScratch=new Float32Array(layout.count*16);
+         const data=skinPaletteData(pose.palette,layout,this.paletteScratch);
+         r.device.queue.writeBuffer(m.palette,0,data);
+         upload+=data.byteLength;
+         paletteUpload+=data.byteLength;
+         fullPaletteUpload+=pose.palette.byteLength;
+     }
+     if(morphChanged){
+         if(!m.lastWeights)m.lastWeights=weights.slice();else m.lastWeights.set(weights);
+         r.device.queue.writeBuffer(m.morphWeights,0,weights);
+         upload+=weights.byteLength;
+     }
+     vertices+=m.vertexCount;
+     this.pending.push(m);
+     m.radius=skinRadius(a.radius+(weights?morphRadius(a.morph,weights):0),pose.palette,a.usedJoints);
+ }
+ const changed=new Set(this.pending);let cast=false;for(const b of r.batches.values())if(changed.has(b.mesh)){b.versions.fill(-1);cast ||= b.castShadows;}if(cast)r.casterRevision++;
+ let bytes=0,morphBytes=0,morphMeshes=0;
+ for(const a of this.assets)for(const b of [a.vertex,a.index,a.influence,a.morphBuffer])if(b)bytes+=b.size;
+ for(const a of this.assets)morphBytes+=a.morphBuffer?.size??0;
+ let outputBytes=0,logicalBytes=0,sharedActors=0,paletteBytes=0,fullPaletteBytes=0,sharedOutputBytes=0;
+ for(const m of this.meshes){
+     if(m.sharePose){
+         if(m.slot){
+             sharedActors++;
+             logicalBytes+=m.vertex.size+m.palette.size+(m.morphWeights?.size??0);
+         }
+         continue;
+     }
+     outputBytes+=m.vertex.size+m.palette.size+(m.morphWeights?.size??0);
+     paletteBytes+=m.palette.size;
+     fullPaletteBytes+=m.skinAsset.skeleton.jointCount*64;
+     morphBytes+=m.morphWeights?.size??0;
+     if(m.morphWeights)morphMeshes++;
+ }
+ for(const m of this.slots){
+     const size=m.vertex.size+m.palette.size+(m.morphWeights?.size??0);
+     outputBytes+=size;
+     sharedOutputBytes+=size;
+     paletteBytes+=m.palette.size;
+     fullPaletteBytes+=m.skinAsset.skeleton.jointCount*64;
+     morphBytes+=m.morphWeights?.size??0;
+     if(m.morphWeights)morphMeshes++;
+ }
+ this.stats={skinMeshes:seen.size,skinDispatches:this.pending.length,skinVertices:vertices,skinUploadBytes:upload,skinPaletteBytes:paletteBytes,skinFullPaletteEquivalentBytes:fullPaletteBytes,skinPaletteUploadBytes:paletteUpload,skinFullPaletteUploadEquivalentBytes:fullPaletteUpload,skinBytes:bytes+outputBytes,morphBytes,morphMeshes,skinSharedActors:sharedActors,skinSharedSlots:this.slots.size,skinSharedOutputBytes:sharedOutputBytes,skinSharedIndependentBytes:logicalBytes,skinMorphLODDispatches:morphLODDispatches,skinMorphLODSkippedEntries:morphLODSkippedEntries,...this.lodStats};}
+ render(encoder){
+     if(!this.pending.length)return;
+     const pass=encoder.beginComputePass({label:'GPU Skinning'});
+     let pipeline=null;
+     for(const m of this.pending){
+         const p=m.morphState&&!m.morphLODOff?this.morphPipeline:this.pipeline;
+         if(p!==pipeline){pass.setPipeline(p);pipeline=p;}
+         pass.setBindGroup(0,m.morphLODOff?m.plainSkinGroup:m.skinGroup);
+         pass.dispatchWorkgroups(Math.ceil(m.vertexCount/64));
+     }
+     pass.end();
+     this.pending.length=0;
+ }
+ async readMesh(m){
+     if(!this.meshes.has(m)||m.culled||!m.lastPose)throw Error('Skin not rendered');
+     m=this.resolveMesh(m);
+     const r=this.r,u=GPUBufferUsage,staging=r.resources.buffer('skin audit readback',m.vertex.size,u.MAP_READ|u.COPY_DST);
+     try{
+         const enc=r.device.createCommandEncoder();
+         enc.copyBufferToBuffer(m.vertex,0,staging,0,m.vertex.size);
+         r.device.queue.submit([enc.finish()]);
+         await staging.mapAsync(GPUMapMode.READ);
+         const result=new Float32Array(staging.getMappedRange()).slice();
+         staging.unmap();
+         return result;
+     }finally{r.resources.release(staging);}
+ }
+}
+
+=== src/renderer/skin-visibility.js ===
+// Conservative sphere/frustum test in world space. Matrix translation is the
+// same origin used by GPU instance culling. Invalid bounds fail open.
+export function skinSphereVisible(planes,m,radius){
+ if(!Number.isFinite(radius)||radius<0||!Number.isFinite(m[12])||!Number.isFinite(m[13])||!Number.isFinite(m[14]))return true;
+ const x=m[12],y=m[13],z=m[14],margin=1e-5*(1+radius+Math.abs(x)+Math.abs(y)+Math.abs(z));
+ for(let i=0;i<24;i+=4)if(planes[i]*x+planes[i+1]*y+planes[i+2]*z+planes[i+3]<-radius-margin)return false;
+ return true;
+}
+
+=== src/renderer/temporal-aa.js ===
+function writeSignatureValue(next,previous,index,value){
+ next[index]=value;
+ return !previous||previous[index]!==value;
+}
+import {postCommon} from './postprocessing-shaders.js';
+import {buf,makeGroup} from '../gpu/bindings.js';
+import {frustumPlanes} from '../core/math.js';
+import {fitsTrackedBudget} from '../gpu/resource-policy.js';
+
+// Camera-only reprojection: moving/deforming/transparent content uses the
+// existing spatial filter until a per-object velocity/reactive mask exists.
+// Two output-size ping-pong textures store linear HDR and depth in alpha.
+// Reduced raster resolution uses the same resolve pipeline as native TAA.
+const UNIFORM_BYTES=144;
+function radicalInverse(n,base){let result=0,f=1;while(n){f/=base;result+=(n%base)*f;n=Math.floor(n/base);}return result;}
+export function temporalJitter(index,width,height){const n=index%8+1;return [(radicalInverse(n,2)-.5)*2/width,(radicalInverse(n,3)-.5)*2/height];}
+export function jitterProjection(vp,x,y,out=vp){for(let c=0;c<16;c+=4){const w=vp[c+3];out[c]=vp[c]+x*w;out[c+1]=vp[c+1]+y*w;out[c+2]=vp[c+2];out[c+3]=w;}return out;}
+export const temporalWGSL=postCommon+/* wgsl */`
+struct Temporal { previousVP:mat4x4f, right:vec4f, up:vec4f, back:vec4f, eye:vec4f, projection:vec4f }
+@group(0) @binding(0) var current:texture_2d<f32>;
+@group(0) @binding(1) var history:texture_2d<f32>;
+@group(0) @binding(2) var depth:texture_depth_2d;
+@group(0) @binding(3) var smp:sampler;
+@group(0) @binding(4) var<uniform> temporal:Temporal;
+@fragment fn fs(v:Out)->@location(0) vec4f {
+ let dims=textureDimensions(current);
+ let historyDims=textureDimensions(history);
+ let upscale=any(dims!=historyDims);
+ // The raster sample moves by jitter in UV space. The history does not.
+ let jitter=vec2f(temporal.right.w,temporal.up.w);
+ let rasterUV=v.uv+select(vec2f(0),jitter,upscale);
+ let p=pixel(rasterUV,dims);
+ let hp=pixel(v.uv,historyDims);
+ let nearest=textureLoad(current,p,0).rgb;
+ var now=nearest;
+ var confidence=1.0;
+ let stationary=temporal.back.w>0.0;
+ if(upscale){
+  let offset=rasterUV*vec2f(dims)-(vec2f(p)+.5);
+  if(stationary){
+   // Accumulate actual raster samples within the output pixel footprint.
+   // A narrow soft edge limits phase flicker without importing the wider
+   // bilinear footprint into every stationary history update.
+   let halfFootprint=.5*vec2f(dims)/vec2f(historyDims);
+   let edge=abs(offset)-halfFootprint;
+   confidence=max(.02,clamp((.1-max(edge.x,edge.y))/.2,0.0,1.0));
+  }else{
+   // Bootstrap and moving-camera frames retain the spatial reconstruction.
+   confidence=exp(-4.0*dot(offset,offset));
+   let filtered=textureSampleLevel(current,smp,rasterUV,0).rgb;
+   now=mix(filtered,nearest,confidence);
+  }
+ }
+ let d=textureLoad(depth,p,0);
+ let z=viewZ(d,temporal.projection);
+ let surface=d<1.0 && z<65000.0;
+ let currentDepth=select(0.0,z,surface);
+ if(temporal.eye.w<=0.0){return vec4f(now,currentDepth);}
+
+ var previous:vec3f;
+ if(stationary){
+  previous=textureLoad(history,hp,0).rgb;
+ }else{
+  if(!surface){return vec4f(now,currentDepth);}
+  // Depth belongs to the nearest raster sample. Use its unjittered ray
+  // for reduced-resolution reprojection; native TAA keeps its stable ray.
+  let rayUV=select(v.uv,(vec2f(p)+.5)/vec2f(dims)-jitter,upscale);
+  let ndc=rayUV*vec2f(2,-2)+vec2f(-1,1);
+  let viewPos=vec3f(ndc*z/temporal.projection.zw,-z);
+  let world=temporal.eye.xyz+temporal.right.xyz*viewPos.x+temporal.up.xyz*viewPos.y+temporal.back.xyz*viewPos.z;
+  let oldClip=temporal.previousVP*vec4f(world,1);
+  if(oldClip.w<=0.0){return vec4f(now,currentDepth);}
+  // Carry the subpixel offset between the output pixel and the depth ray.
+  let uv=oldClip.xy/oldClip.w*vec2f(.5,-.5)+.5+(v.uv-rayUV);
+  if(any(uv<vec2f(0))||any(uv>vec2f(1))){return vec4f(now,currentDepth);}
+  let oldZ=textureLoad(history,pixel(uv,historyDims),0).a;
+  if(oldZ<=0.0 || abs(oldZ-oldClip.w)>max(.01,oldClip.w*.01)){return vec4f(now,currentDepth);}
+  previous=textureSampleLevel(history,smp,uv,0).rgb;
+ }
+ // Bound history to local radiance support. The same neighborhood is used
+ // for native AA and reconstruction; no additional pass or reactive texture.
+ var lo=nearest;
+ var hi=nearest;
+ for(var j=-1;j<=1;j++){
+  for(var i=-1;i<=1;i++){
+   if(i==0 && j==0){continue;}
+   let q=clamp(p+vec2i(i,j),vec2i(0),vec2i(dims)-vec2i(1));
+   let c=textureLoad(current,q,0).rgb;
+   lo=min(lo,c);
+   hi=max(hi,c);
+  }
+ }
+ var weight=temporal.eye.w;
+ if(upscale){
+  // Favor precise current samples. During camera motion cap history to
+  // reduce ghosting caused by the approximate depth ray at disocclusions.
+  weight=select(min(weight,.6),1.0-(1.0-weight)*confidence,stationary);
+ }
+ return vec4f(mix(now,clamp(previous,lo,hi),weight),currentDepth);
+}`;
+
+export class TemporalAA {
+ constructor(renderer){
+  this.r=renderer;
+  this.active=false;
+  this.valid=false;
+  this.index=0;
+  this.sequence=0;
+  this.bytes=0;
+  this.data=new Float32Array(UNIFORM_BYTES/4);
+  this.previousVP=new Float32Array(16);
+  this.currentVP=new Float32Array(16);
+  this.supported=false;
+  this.reason='disabled';
+ }
+ async init(module){
+  const d=this.r.device;
+  let error=null;
+  d.pushErrorScope?.('validation');
+  try{
+   const m=await module(temporalWGSL,'Temporal AA camera reprojection');
+   this.pipeline=await d.createRenderPipelineAsync({
+    layout:'auto',vertex:{module:m,entryPoint:'vs'},
+    fragment:{module:m,entryPoint:'fs',targets:[{format:'rgba16float'}]},
+    primitive:{topology:'triangle-list'}
+   });
+  }catch(e){error=e;}
+  finally{
+   const validation=await d.popErrorScope?.();
+   if(validation&&!error)error=validation;
+  }
+  this.supported=!error;
+  this.error=error?String(error.message??error):null;
+  if(error)console.warn('Temporal AA unavailable:',this.error);
+ }
+ release(){
+  const {resources}=this.r;
+  if(this.history){
+   for(const t of this.history)resources.release(t.texture);
+   resources.release(this.buffer);
+  }
+  this.history=null;
+  this.groups=null;
+  this.buffer=null;
+  this.outputView=null;
+  this.bytes=0;
+  this.valid=false;
+  this.sequence=0;
+  this.index=0;
+  this.signature=null;
+  this.nextSignature=null;
+  this.active=false;
+  this.usedHistory=false;
+  this.skippedMotion=false;
+  this.hdrView=null;
+  this.depthView=null;
+ }
+ eligibility(aa,enabled,target){const r=this.r;
+  if(!enabled||!aa.enabled||aa.mode!=='temporal'||!(aa.intensity>0))return 'disabled';
+  if(!this.supported)return 'unsupported';
+  if(target)return 'offscreen';
+  if(r.gizmos?.enabled)return 'editor-overlays';
+  if(r.environment?.preparedHDR?.videoSource!==undefined||r.environment?.skyPrepared?.videoSource!==undefined)return 'video';
+  if(r.environment?.weather?.enabled)return 'weather';
+  if(r.transparentBatches?.length||r.particles?.active?.length||r.splats?.count||r.skinning?.meshes?.size||r.stats?.windActiveBatches)return 'dynamic-content';
+  if(r.stats?.instanceUpdates||r.stats?.instanceUploadBytes)return 'moving-instances';
+  if(r.batches)for(const b of r.batches.values())if(b.wind||b.mesh?.skinAsset||b.material?.water||b.material?.customPipeline||b.lod?.spec?.impostor)return 'dynamic-content';
+  return null;
+ }
+ // Resource ownership stays here; no allocation in the compatible steady state.
+ ensureHistory(){
+  const r=this.r,d=r.device,outputWidth=r.canvas?.width??r.width,outputHeight=r.canvas?.height??r.height;
+  const cost=(w,h)=>w*h*16+UNIFORM_BYTES;
+  const fits=bytes=>fitsTrackedBudget(r.resources,r.resourcePolicy,bytes);
+  const same=(w,h)=>this.history&&this.width===w&&this.height===h;
+  let w=outputWidth,h=outputHeight;
+  // Retain a compatible internal history under pressure. Only upgrade when
+  // both allocations could fit; a deferred retirement must never exceed budget.
+  if(!same(w,h)&&!fits(cost(w,h))&&same(r.width,r.height)&&fits(0)){
+   w=r.width;h=r.height;
+  }
+  if(same(w,h)&&fits(0)){
+   if(this.hdrView!==r.hdrView||this.depthView!==r.depthView){
+    this.valid=false;
+    this.sequence=0;
+    try{this.bindInputs();}catch(error){this.release();throw error;}
+   }
+   return true;
+  }
+  this.release();
+  // The very same resolve shader works at raster size. This is temporal AA
+  // followed by spatial upscale, not temporal super-resolution.
+  if(!fits(cost(w,h))){w=r.width;h=r.height;}
+  const bytes=cost(w,h);
+  if(!fits(bytes))return false;
+  this.width=w;
+  this.height=h;
+  this.history=[];
+  try{
+   this.buffer=r.resources.buffer('temporal uniforms',UNIFORM_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+   for(let i=0;i<2;i++){
+    const texture=r.resources.texture('temporal HDR history '+i,{size:[w,h],format:'rgba16float',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING},w*h*8);
+    const entry={texture};
+    this.history.push(entry);
+    entry.view=texture.createView();
+   }
+   this.sampler??=d.createSampler({magFilter:'linear',minFilter:'linear'});
+   this.bindInputs();
+   this.bytes=bytes;
+   return true;
+  }catch(error){this.release();throw error;}
+ }
+ bindInputs(){
+  const r=this.r;
+  this.hdrView=r.hdrView;
+  this.depthView=r.depthView;
+  this.groups=this.history.map((_,i)=>makeGroup(r.device,this.pipeline,0,[this.hdrView,this.history[1-i].view,this.depthView,this.sampler,buf(this.buffer)]));
+ }
+ updateHistoryValidity(camera,c,now){
+  const r=this.r,eye=r.cameraF;
+  // Keep a reusable signature buffer; avoid a fresh array on each frame.
+  const next=this.nextSignature??(this.nextSignature=[]);
+  const previous=this.signature;
+  let index=0,changed=!previous;
+  // Stable helper avoids allocating a closure in the render loop.
+  changed=writeSignatureValue(next,previous,index++,camera)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.world?.revision)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.temporalMaterialRevision)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.environment?.revision)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.environment?.skyPrepared)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.environment?.preparedHDR)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.environment?.intensity)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.environment?.backgroundIntensity)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.environment?.skyVisible)||changed;
+  changed=writeSignatureValue(next,previous,index++,r.stats?.instances)||changed;
+  changed=writeSignatureValue(next,previous,index++,c.near)||changed;
+  changed=writeSignatureValue(next,previous,index++,c.far)||changed;
+  changed=writeSignatureValue(next,previous,index++,c.fov)||changed;
+  for(const value of r.clearColor)changed=writeSignatureValue(next,previous,index++,value)||changed;
+  // Slot 59 requests geometry diagnostics only; sampling must not reset HDR history.
+  for(let i=44;i<68;i++)if(i!==59)changed=writeSignatureValue(next,previous,index++,eye[i])||changed;
+  next.length=index;
+  if(changed||r.localLightUploadBytes||
+   now-this.lastTime>250||r.renderSerial!==this.lastSerial+1||
+   Math.hypot(eye[16]-this.data[28],eye[17]-this.data[29],eye[18]-this.data[30])>5)this.valid=false;
+  this.nextSignature=this.signature??[];
+  this.signature=next;
+  this.lastTime=now;
+  this.lastSerial=r.renderSerial;
+ }
+ prepare(camera,aa,enabled,target){
+  const r=this.r,d=r.device;
+  this.active=false;
+  this.usedHistory=false;
+  this.outputView=null;
+  this.reason=this.eligibility(aa,enabled,target);
+  if(this.reason){
+   // Retain allocation for a single transient transform edit, never its pixels.
+   if(this.reason==='moving-instances'&&this.history&&!this.skippedMotion&&fitsTrackedBudget(r.resources,r.resourcePolicy)){
+    this.valid=false;
+    this.skippedMotion=true;
+   }else if(this.history)this.release();
+   return;
+  }
+  this.skippedMotion=false;
+  if(!this.ensureHistory()){this.reason='budget';return;}
+  const v=r.view,c=camera.getComponent('camera');
+  this.updateHistoryValidity(camera,c,performance.now());
+  this.currentVP.set(r.vp);
+  const stationary=this.valid&&this.currentVP.every((value,i)=>value===this.previousVP[i]);
+  const [jx,jy]=temporalJitter(this.sequence,r.width,r.height);
+  this.data.set(this.previousVP);
+  // WGSL layout: previousVP, camera basis, eye/weight, near/far/projection.
+  // right/up.w store raster jitter in UV units; back.w selects stationary accumulation.
+  this.data.set([v[0],v[4],v[8],jx*.5,v[1],v[5],v[9],-jy*.5,v[2],v[6],v[10],Number(stationary),
+   r.cameraF[16],r.cameraF[17],r.cameraF[18],this.valid?Math.min(.9,aa.intensity*.9):0,
+   c.near??.1,c.far??1000,r.proj[0],r.proj[5]],16);
+  d.queue.writeBuffer(this.buffer,0,this.data);
+  // Geometry, culling, LOD and Hi-Z share the raster projection.
+  jitterProjection(r.vp,jx,jy);
+  r.cameraF.set(r.vp,0);
+  frustumPlanes(r.vp,r.cameraF.subarray(20,44));
+  this.active=true;
+  this.usedHistory=this.valid;
+  this.outputView=this.history[this.index].view;
+ }
+ render(encoder,pass){if(this.active)pass(encoder,'Temporal HDR resolve',this.pipeline,this.groups[this.index],this.outputView);}
+ submitted(){
+  if(!this.active)return;
+  // Commit the stable projection only after the frame is submitted.
+  this.previousVP.set(this.currentVP);
+  this.valid=true;
+  this.index=1-this.index;
+  this.sequence++;
+ }
+ stats(){return {temporalActive:this.active,temporalSupported:this.supported,temporalHistoryUsed:this.usedHistory??false,temporalSamples:this.active?this.sequence:0,temporalUpscaling:this.active&&(this.width!==this.r.width||this.height!==this.r.height),temporalResolutionLimited:this.active&&(this.width!==(this.r.canvas?.width??this.r.width)||this.height!==(this.r.canvas?.height??this.r.height)),temporalWidth:this.active?this.width:0,temporalHeight:this.active?this.height:0,temporalBytes:this.bytes,temporalFallback:this.reason,temporalError:this.error??null};}
+}
+
+=== src/renderer/transparent-order.js ===
+import {INSTANCE,INSTANCE_FLOATS} from './visibility-metrics.js';
+// Blend ordering must not depend on atomic GPU visibility compaction. A group
+// can share instance storage but may be drawn in several globally ordered runs.
+// Existing Hi-Z path is retained whenever a depth pyramid is needed.
+export function useOrderedTransparency(renderer,hasOccluders){
+    return renderer.transparentBatchingEnabled!==false && !(renderer.culling && renderer.occlusion?.enabled && hasOccluders);
+}
+
+export class TransparentOrder {
+    entries=[];
+    visible=[];
+    runs=[];
+    draws=0;
+    uploadedBytes=0;
+    reset(batches){
+        this.entries.length=this.visible.length=this.runs.length=this.draws=0;
+        for(const b of batches){
+            b.order=new Uint32Array(b.items.length);b.orderCount=-1;b.countWord=new Uint32Array(1);
+            for(let i=0;i<b.items.length;i++)this.entries.push({b,i,id:b.items[i].actant.id,depth:0});
+        }
+    }
+    prepare(batches,view,planes,queue){
+        this.visible.length=0;this.draws=0;this.uploadedBytes=0;
+        for(const b of batches){b.nextCount=0;b.orderDraws=0;b.orderDirty=false;}
+        for(const e of this.entries){
+            const d=e.b.data,j=e.i*INSTANCE_FLOATS,x=d[j+INSTANCE.x],y=d[j+INSTANCE.y],z=d[j+INSTANCE.z],radius=d[j+INSTANCE.radius];
+            // Conservative rounding margin for f32 GPU plane dot products.
+            let rejected=false;
+            if(planes)for(let p=0;p<24;p+=4){
+                const a=planes[p]*x,b=planes[p+1]*y,c=planes[p+2]*z,w=planes[p+3];
+                const margin=1e-6*(Math.abs(a)+Math.abs(b)+Math.abs(c)+Math.abs(w)+Math.abs(radius)+1);
+                if(a+b+c+w < -radius-margin){rejected=true;break;}
+            }
+            if(rejected)continue;
+            e.depth=-(view[2]*x+view[6]*y+view[10]*z+view[14]);
+            this.visible.push(e);
+        }
+        this.visible.sort((a,b)=>b.depth-a.depth||a.id-b.id);
+        let run=null;
+        for(const e of this.visible){
+            const b=e.b,offset=b.nextCount++;
+            if(b.order[offset]!==e.i){b.order[offset]=e.i;b.orderDirty=true;}
+            if(!run||run.batch!==b){
+                run=this.runs[this.draws]??(this.runs[this.draws]={});this.draws++;
+                b.orderDraws++;run.batch=b;run.start=offset;run.count=0;
+            }
+            run.count++;
+        }
+        this.runs.length=this.draws;
+        for(const b of batches){
+            if(b.orderDirty||b.orderCount!==b.nextCount){
+                if(b.nextCount){queue.writeBuffer(b.visible,0,b.order,0,b.nextCount);this.uploadedBytes+=b.nextCount*4;}
+                // Maintain the existing geometry readback format (instanceCount).
+                b.countWord[0]=b.nextCount;queue.writeBuffer(b.args,4,b.countWord);this.uploadedBytes+=4;
+                b.orderCount=b.nextCount;
+            }
+        }
+        return this.runs;
+    }
+}
+
+=== src/renderer/visibility-cells.js ===
+import {offerSelection} from './visibility-selection.js';
+import {INSTANCE,INSTANCE_FLOATS} from './visibility-metrics.js';
+import {choice,integer,number,manual,freezeSchema} from '../core/settings-schema.js';
+import {gridIndex,cellSize} from '../streaming/world-grid.js';
+import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
+import {writeWorldBounds} from '../core/math.js';
+import {renderMobility} from './mobility.js';
+
+export const occlusionFields=freezeSchema({
+    enabled:{value:true},processPreset:processPresetField,
+    mode:choice('hybrid',['realtime','baked','hybrid']),
+    automaticOccluders:{value:true},cache:{value:true},adaptive:{value:true},
+    adaptiveBudget:{value:true},
+    runtimeCache:{value:true},persistentCache:{value:true},cacheBudgetKiB:integer(512,16,8192),
+    maxOccluders:manual(integer(64,1,1024)),minCoverage:manual(number(.04,0,1)),
+    maxDistance:manual(number(500,1,1e6)),depthBias:manual(number(.0002,0,.01)),
+    depthReduction:manual(choice(2,[2,4,8])),bake:{value:''}
+});
+const presets={
+    performance:[16,.08,200,4],balanced:[64,.04,500,2],realistic:[128,.02,1000,2]
+};
+export function occlusionPlan(settings,policy,qualityLevel=0){
+    const processPreset=resolveProcessPreset(settings.processPreset,policy);
+    const base=processPreset==='manual'?settings:(()=>{
+        const [maxOccluders,minCoverage,maxDistance,depthReduction]=presets[processPreset];
+        return {...settings,processPreset,maxOccluders,minCoverage,maxDistance,depthReduction,depthBias:.0002};
+    })();
+    if(!settings.adaptiveBudget||!settings.adaptive||qualityLevel<3)return base;
+    // Quality level is already hysteretic. Bound occluder selection and Hi-Z
+    // resolution without changing authored settings or accepting unsafe geometry.
+    const severe=qualityLevel>=4;
+    return {...base,maxOccluders:Math.max(1,Math.min(base.maxOccluders,severe?16:32)),
+        minCoverage:Math.max(base.minCoverage,severe?.08:.06),
+        depthReduction:Math.max(base.depthReduction,severe?8:4)};
+}
+
+// A record is a list of (target, witness) pairs. External records are untrusted
+// acceleration hints. Re-prove each pair once against current packed transforms.
+const MAX_ITEMS=4096,MAX_ROWS=4096,MAX_CHARS=524288;
+export function readBake(text){
+    if(typeof text!=='string'||text.length>MAX_CHARS)throw Error('Invalid visibility bake size');
+    let data;
+    try{data=JSON.parse(text);}catch{throw Error('Invalid visibility bake');}
+    if(data?.version!==1||!Number.isFinite(data.chunkSize)||data.chunkSize<=0||!(data.size>0)||!Number.isFinite(data.size)||!Array.isArray(data.rows)||data.rows.length>MAX_ROWS||
+       data.rows.some(row=>!Array.isArray(row)||row.length<3||row.length%2!==1||row.length>3+2*MAX_ITEMS||
+        row.some((n,i)=>!Number.isSafeInteger(n)||i>=3&&(n<0||n>=MAX_ITEMS))))throw Error('Invalid visibility bake');
+    return data;
+}
+
+// Every segment from the entire eye cell to the target AABB must cross
+// the same opaque face. The intersection coordinate is a convex combination
+// of the two endpoints. Its extrema occur at endpoint and t interval limits.
+export function blocked(cell,wall,target,near){
+    for(let a=0;a<3;a++){
+        const sign=cell[a+3]<wall[a]?1:cell[a]>wall[a+3]?-1:0;
+        if(!sign)continue;
+        const face=wall[sign>0?a:a+3];
+        const d0=sign*(face-cell[sign>0?a+3:a]),d1=sign*(face-cell[sign>0?a:a+3]);
+        const e0=sign*(target[sign>0?a:a+3]-face),e1=sign*(target[sign>0?a+3:a]-face);
+        if(!(d0>near&&e0>0))continue;
+        const t0=d0/(d0+e1),t1=d1/(d1+e0);
+        let safe=true;
+        for(let i=0;i<3;i++)if(i!==a){
+            const lo=cell[i],hi=cell[i+3],dl=target[i]-lo,dh=target[i+3]-hi;
+            if(!(lo+Math.min(dl*t0,dl*t1)>wall[i]&&hi+Math.max(dh*t0,dh*t1)<wall[i+3])){safe=false;break;}
+        }
+        if(safe)return true;
+    }
+    return false;
+}
+// A mesh pivot need not be inside the geometry. Use the union of all drawable
+// levels, including manually assigned LODs. Billboards need the sphere fallback.
+export function rigidBounds(b){
+    if(!b.mesh.rigidGLB||b.wind||b.mesh.skinAsset)return null;
+    const spec=b.lod?.spec;
+    if(spec?.impostor)return null;
+    const key=spec??b.mesh;
+    if(b.boundsKey===key)return b.localBounds;
+    const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+    for(const mesh of spec?.meshes??[b.mesh]){
+        if(!mesh.bounds)return null;
+        for(let a=0;a<3;a++){
+            const l=mesh.bounds.low[a],h=mesh.bounds.high[a];
+            if(!Number.isFinite(l)||!Number.isFinite(h)||l>h)return null;
+            low[a]=Math.min(low[a],l);
+            high[a]=Math.max(high[a],h);
+        }
+    }
+    b.boundsKey=key;
+    return b.localBounds={low,high};
+}
+function targetBounds(local,data,j,margin){
+    if(local){
+        const target=new Array(6);
+        writeWorldBounds(local,data,j,target,target,3);
+        for(let a=0;a<3;a++){
+            target[a]-=margin;
+            target[a+3]+=margin;
+        }
+        return target;
+    }
+    const x=data[j+INSTANCE.x],y=data[j+INSTANCE.y],z=data[j+INSTANCE.z],h=data[j+INSTANCE.radius]+margin;
+    return [x-h,y-h,z-h,x+h,y+h,z+h];
+}
+function boxFace(data,j,margin){
+    for(const k of [1,2,4,6,8,9])if(data[j+k]!==0)return null;
+    const bounds=[];
+    for(let a=0;a<3;a++){
+        const half=Math.abs(data[j+5*a])*.5-margin;
+        if(!(half>0))return null;
+        bounds[a]=data[j+12+a]-half;bounds[a+3]=data[j+12+a]+half;
+    }
+    return bounds;
+}
+function boundsAt(indices,size,origin,span=1){
+    const bounds=[];
+    for(let i=0;i<3;i++){
+        bounds[i]=indices[i]*size-(origin[i]??0);
+        bounds[i+3]=bounds[i]+size*span;
+    }
+    return bounds;
+}
+function serialize(size,chunkSize,rows){
+    const text=JSON.stringify({version:1,size,chunkSize,rows});
+    if(text.length>MAX_CHARS)throw Error('Visibility bake exceeds scene budget');
+    return text;
+}
+export class VisibilityCells {
+    constructor(r){
+        this.r=r;this.runtime=new Map();this.baked=new Map();
+        this.hits=0;this.misses=0;this.bytes=0;this.generation=0;
+    }
+    configure(settings,world,chunkSize){
+        this.flush();
+        this.settings=settings;this.size=cellSize(world,chunkSize);this.chunkSize=chunkSize;
+        this.auto=world.subdivision==='auto'&&this.size<chunkSize;
+        this.baked.clear();this.reset();this.error=null;
+        if(settings.bake){
+            const data=readBake(settings.bake);
+            if(data.size===this.size&&data.chunkSize===this.chunkSize)for(const row of data.rows)this.baked.set(row.slice(0,3).join(),row);
+        }
+        if(this.key&&settings.persistentCache&&settings.runtimeCache&&settings.mode==='hybrid'){
+            try{
+                const text=globalThis.localStorage?.getItem(this.key);
+                if(text){
+                    const data=readBake(text);
+                    if(data.size===this.size&&data.chunkSize===this.chunkSize)for(const row of data.rows)this.put(row.slice(0,3).join(),row,false);
+                }
+            }catch(error){this.error=String(error.message);}
+        }
+    }
+    setScene(id){
+        this.flush();this.key=id?'xactora.visibility.1.'+id:null;
+        this.reset();this.baked.clear();
+    }
+    flush(){
+        clearTimeout(this.timer);this.timer=null;
+        if(!this.dirty||!this.key||!this.settings?.persistentCache)return;
+        try{
+            const rows=[];let chars=0;
+            for(const {row} of [...this.runtime.values()].reverse()){
+                if(row.length===3)continue;
+                if((chars+=row.length*8+96)>MAX_CHARS-100)break;
+                rows.push(row);
+            }
+            globalThis.localStorage?.setItem(this.key,serialize(this.size,this.chunkSize,rows.reverse()));
+            this.dirty=false;
+        }catch(error){this.error=String(error.message);}
+    }
+    reset(){
+        clearTimeout(this.timer);this.timer=null;
+        this.hits=this.misses=0;this.runtime.clear();this.bytes=0;this.dirty=false;this.invalidate();
+    }
+    clearRuntime(){
+        this.reset();
+        if(this.key)globalThis.localStorage?.removeItem(this.key);
+    }
+    invalidate(component){
+        const index=component&&this.lookup?.get(component);
+        if(index!==undefined&&!this.truncated){
+            const generation=this.generation++;
+            this.current=null;this.dirtyIndex=true;
+            for(const entry of this.runtime.values()){
+                if(entry.generation!==generation||entry.row.length===3||entry.selected.includes(index))continue;
+                let affected=false;
+                for(let i=3;i<entry.row.length;i++)if(entry.row[i]===index){affected=true;break;}
+                if(!affected)entry.generation=this.generation;
+            }
+            return;
+        }
+        this.lookup=null;this.dirtyIndex=false;
+        this.generation++;this.chunks=null;this.buckets=null;this.explicit=null;this.indexed=null;this.items=null;this.current=null;
+    }
+    put(key,row,verified=true,selected=[],span=1){
+        const bytes=128+(row.length+selected.length)*8,limit=this.settings.cacheBudgetKiB*1024;
+        if(bytes>limit)return;
+        if(this.runtime.has(key)){this.bytes-=this.runtime.get(key).bytes;this.runtime.delete(key);}
+        while(this.bytes+bytes>limit||this.runtime.size>=MAX_ROWS){
+            const oldest=this.runtime.keys().next().value;
+            this.bytes-=this.runtime.get(oldest).bytes;this.runtime.delete(oldest);
+        }
+        this.runtime.set(key,{row,bytes,selected,span,generation:verified?this.generation:-1});
+        this.bytes+=bytes;
+        if(verified&&row.length>3&&this.settings.mode==='hybrid'&&this.settings.runtimeCache){
+            this.dirty=true;
+            if(this.key&&this.settings.persistentCache&&!this.timer)
+                this.timer=setTimeout(()=>this.flush(),10000);
+        }
+    }
+    index(){
+        this.indexed=new WeakSet();this.chunks=new Set();
+        this.buckets=new Map();this.explicit=[];
+        const r=this.r,heap=[];
+        const eye=r.cameraF,rank=(a,b)=>a.distance-b.distance||a.order-b.order;
+        let order=0;
+        for(const b of r.opaqueBatches){
+            if(b.mesh.skinAsset||b.wind)continue;
+            for(let i=0;i<b.items.length;i++){
+                const c=b.items[i];
+                if(renderMobility(c)!=='static')continue;
+                this.indexed.add(c);
+                const j=i*INSTANCE_FLOATS,d=b.data;
+                const x=d[j+INSTANCE.x],y=d[j+INSTANCE.y],z=d[j+INSTANCE.z],radius=d[j+INSTANCE.radius];
+                const distance=Math.max(0,Math.hypot(x-eye[16],y-eye[17],z-eye[18])-radius);
+                offerSelection(heap,{b,i,x,y,z,radius,distance,order:order++},MAX_ITEMS,rank);
+            }
+        }
+        this.truncated=order>MAX_ITEMS;
+        // Stable order preserves old bake hints when the resident set fits.
+        this.items=heap.sort((a,b)=>a.order-b.order);
+        this.lookup=new WeakMap();
+        for(let n=0;n<this.items.length;n++){
+            const {b,i}=this.items[n];this.lookup.set(b.items[i],n);
+        }
+        this.refreshIndex();
+    }
+    refreshIndex(){
+        this.dirtyIndex=false;this.chunks=new Set();this.buckets=new Map();this.explicit=[];
+        const automatic=this.settings.automaticOccluders;
+        for(let n=0;n<this.items.length;n++){
+            const item=this.items[n],{b,i}=item,j=i*INSTANCE_FLOATS,d=b.data,c=b.items[i];
+            const x=item.x=d[j+INSTANCE.x],y=item.y=d[j+INSTANCE.y],z=item.z=d[j+INSTANCE.z];
+            const radius=item.radius=d[j+INSTANCE.radius];
+            const flag=item.flag=d[j+INSTANCE.occluder];
+            const margin=.001+.00002*(Math.abs(x)+Math.abs(y)+Math.abs(z)+radius);
+            item.wall=b.mesh.solidBox&&(flag===1||automatic&&flag===2)?boxFace(d,j,margin):null;
+            item.target=c.occlusionCull!==false&&flag!==1?targetBounds(rigidBounds(b),d,j,margin):null;
+            if(!flag)continue;
+            const cx=gridIndex(x+this.origin[0],this.chunkSize),cz=gridIndex(z+this.origin[2],this.chunkSize);
+            this.chunks.add(cx+','+cz);
+            if(flag===1){this.explicit.push(n);continue;}
+            const cy=gridIndex(y+this.origin[1],this.chunkSize),key=[cx,cy,cz].join();
+            let bucket=this.buckets.get(key);
+            if(!bucket){bucket={indices:[cx,cy,cz],items:[]};this.buckets.set(key,bucket);}
+            bucket.items.push(n);
+        }
+    }
+    // Coarsen gradually outside occupied chunks and their immediate neighbors.
+    spanAt(x,z){
+        if(!this.auto)return 1;
+        const max=this.chunkSize/this.size;
+        let distance=Infinity;
+        for(const key of this.chunks){
+            const [cx,cz]=key.split(',').map(Number);
+            const dx=Math.max(cx*max-max-x,0,x-((cx+2)*max-1));
+            const dz=Math.max(cz*max-max-z,0,z-((cz+2)*max-1));
+            distance=Math.min(distance,Math.max(dx,dz));
+        }
+        return Math.min(max,2**Math.floor(Math.log2(Math.max(1,distance))));
+    }
+    candidates(cell,plan){
+        const heap=[],center=[0,1,2].map(a=>(cell[a]+cell[a+3])*.5);
+        const rank=(a,b)=>b.score-a.score||a.n-b.n;
+        const consider=n=>{
+            const item=this.items[n];
+            const distance=Math.hypot(center[0]-item.x,center[1]-item.y,center[2]-item.z);
+            const lod=item.b.lod;
+            if(item.flag===3&&lod){
+                const range=lod.spec.distanceMode?lod.fullRange:lod.fullRange*item.radius;
+                if(!(distance+Math.sqrt(3)*(cell[3]-cell[0])*.5<range*.999))return;
+            }
+            const score=item.flag===1?Infinity:item.radius/Math.max(.001,distance);
+            if(item.flag>1&&(distance>plan.maxDistance||score<plan.minCoverage))return;
+            offerSelection(heap,{n,score},plan.maxOccluders,rank);
+        };
+        for(const n of this.explicit)consider(n);
+        if(plan.automaticOccluders)for(const bucket of this.buckets.values()){
+            let distance2=0;
+            for(let a=0;a<3;a++){
+                const lo=bucket.indices[a]*this.chunkSize-this.origin[a];
+                const delta=Math.max(lo-center[a],0,center[a]-lo-this.chunkSize);
+                distance2+=delta*delta;
+            }
+            if(distance2>plan.maxDistance**2)continue;
+            for(const n of bucket.items)consider(n);
+        }
+        return heap.sort(rank).map(v=>v.n);
+    }
+    prove(indices,cell,selected,hint,discover=true){
+        const row=indices.slice(),items=this.items;
+        const valid=(target,wall)=>items[target]?.target&&items[wall]?.wall&&target!==wall&&
+            blocked(cell,items[wall].wall,items[target].target,this.near);
+        // A previous cell record can still prove some targets after an edit.
+        // It cannot tell us which other targets have since moved behind a wall.
+        const proven=hint?new Set():null;
+        if(hint)for(let i=3;i<hint.length;i+=2){
+            const target=hint[i],wall=hint[i+1];
+            if(proven.has(target)||!valid(target,wall))continue;
+            proven.add(target);
+            row.push(target,wall);
+        }
+        if(!discover||proven?.size===items.length)return row;
+        const walls=selected.filter(n=>items[n].wall).slice(0,8);
+        if(!walls.length)return row;
+        for(let i=0;i<items.length;i++){
+            if(!items[i].target||proven?.has(i))continue;
+            for(const w of walls)if(valid(i,w)){row.push(i,w);break;}
+        }
+        return row;
+    }
+    update(plan){
+        const r=this.r,p=r.proj,origin=r.world.origin,size=this.size;
+        const near=p[14]/p[10]*Math.hypot(1,1/p[0],1/p[5])*1.05;
+        if(this.near!==near||this.origin!==origin||this.profile!==plan.processPreset){
+            this.invalidate();this.near=near;this.origin=origin;this.profile=plan.processPreset;
+        }
+        const x=gridIndex(r.cameraF[16]+origin[0],size),y=gridIndex(r.cameraF[17]+origin[1],size),z=gridIndex(r.cameraF[18]+origin[2],size);
+        const region=[x,y,z].map(n=>gridIndex(n*size,this.chunkSize)).join();
+        if(this.truncated&&this.region!==region)this.invalidate();
+        this.region=region;
+        const c=this.current;
+        if(c&&x>=c.x&&x<c.x+c.span&&y>=c.y&&y<c.y+c.span&&z>=c.z&&z<c.z+c.span)return c;
+        if(!this.items)this.index();
+        else if(this.dirtyIndex)this.refreshIndex();
+        const span=this.spanAt(x,z),indices=[x,y,z].map(n=>gridIndex(n,span)*span);
+        const key=indices.join(),cell=boundsAt(indices,size,origin,span);
+        const entry=this.runtime.get(key),hit=entry?.generation===this.generation&&entry.span===span;
+        const selected=hit?entry.selected:this.candidates(cell,plan);
+        const hybrid=plan.mode==='hybrid'&&plan.runtimeCache;
+        let row=indices;
+        if(plan.mode!=='realtime'){
+            const hint=this.baked.get(key);
+            if(hit){
+                this.hits++;row=entry.row;this.runtime.delete(key);this.runtime.set(key,entry);
+            }else if(hint||hybrid){
+                this.misses++;
+                row=this.prove(indices,cell,selected,hint??entry?.row,hybrid);
+                this.put(key,row,true,selected,span);
+            }
+        }
+        return this.current={x:indices[0],y:indices[1],z:indices[2],span,cell,row,selected};
+    }
+    // A streaming hint can defer work, never deny residency. Use only
+    // already proven envelopes while the requesting eye is inside this cell.
+    containsHiddenBounds(eye,bounds){
+        const view=this.current;
+        if(!view||view.row.length===3)return false;
+        for(let i=0;i<3;i++){
+            if(!Number.isFinite(eye[i])||!Number.isFinite(bounds.low[i])||!Number.isFinite(bounds.high[i])||bounds.low[i]>bounds.high[i])return false;
+        }
+        for(let i=0;i<3;i++)if(eye[i]<view.cell[i]||eye[i]>=view.cell[i+3])return false;
+        const row=view.row;
+        for(let n=3;n<Math.min(row.length,35);n+=2){
+            const target=this.items[row[n]].target;
+            let inside=true;
+            for(let i=0;i<3;i++)if(bounds.low[i]<target[i]||bounds.high[i]>target[i+3]){inside=false;break;}
+            if(inside)return true;
+        }
+        return false;
+    }
+    async bake({maxCells=1024,onProgress}={}){
+        if(!this.current||!this.items)throw Error('Render the scene before baking visibility');
+        if(!Number.isInteger(maxCells)||maxCells<1||maxCells>MAX_ROWS)throw Error('Invalid cell budget');
+        const generation=this.generation,rows=[],start=this.current.row.slice(0,3);
+        const lo=start.slice(),hi=start.slice(),size=this.size,origin=this.origin;
+        for(const item of this.items)for(let a=0;a<3;a++){
+            const center=item[['x','y','z'][a]]+origin[a];
+            const min=gridIndex(center-item.radius,size),max=gridIndex(center+item.radius,size);
+            if(!Number.isSafeInteger(min)||!Number.isSafeInteger(max))throw Error('Visibility bake outside safe coordinates');
+            lo[a]=Math.min(lo[a],min);hi[a]=Math.max(hi[a],max);
+        }
+        if(!start.every(Number.isSafeInteger))throw Error('Invalid camera cell');
+        const total=lo.reduce((n,v,i)=>n*(hi[i]-v+1),1);
+        const plan=occlusionPlan(this.settings,this.r.resourcePolicy);
+        let visited=0,chars=100,limited=false;
+        const seen=new Set();
+        const visit=point=>{
+            const span=this.spanAt(point[0],point[2]),indices=point.map(n=>gridIndex(n,span)*span);
+            visited++;
+            const key=indices.join();
+            if(seen.has(key))return;
+            seen.add(key);
+            const bounds=boundsAt(indices,size,origin,span);
+            const row=this.prove(indices,bounds,this.candidates(bounds,plan));
+            if(row.length>3){
+                chars+=JSON.stringify(row).length+1;
+                if(chars>MAX_CHARS){limited=true;return;}
+                rows.push(row);
+            }
+        };
+        visit(start);
+        outer:for(let y=lo[1];y<=hi[1];y++)for(let z=lo[2];z<=hi[2];z++)for(let x=lo[0];x<=hi[0];x++){
+            if(visited>=maxCells||limited)break outer;
+            if(x===start[0]&&y===start[1]&&z===start[2])continue;
+            if(visited%16===0){
+                onProgress?.(visited,total);
+                await new Promise(resolve=>setTimeout(resolve,0));
+                if(generation!==this.generation)throw Error('Scene changed while baking');
+            }
+            visit([x,y,z]);
+        }
+        return {data:serialize(size,this.chunkSize,rows),visited,total,covered:rows.length,partial:limited||visited<total||this.truncated};
+    }
+}
+
+=== src/renderer/visibility-metrics.js ===
+// WGSL instance layout, in floats. The world matrix occupies slots 0â€“15.
+export const INSTANCE=Object.freeze({
+    color:16, x:20, y:21, z:22, radius:23,
+    receiveShadows:24, occluder:25, windLOD:26, lod:27
+});
+export const INSTANCE_FLOATS=INSTANCE.lod+1;
+export const INSTANCE_BYTES=INSTANCE_FLOATS*Float32Array.BYTES_PER_ELEMENT;
+
+// Visibility storage starts with the compacted indices, followed by one
+// two-bit state per instance and, for rigid batches, six local bounds floats.
+export const CELL_DEPTH=1, CELL_HIDDEN=2;
+export const CELL_BITS=2, CELLS_PER_WORD=32/CELL_BITS, BOUNDS_WORDS=6;
+export const maskWords=count=>Math.ceil(count/CELLS_PER_WORD);
+export const visibilityWords=(count,bounds)=>count+maskWords(count)+(bounds?BOUNDS_WORDS:0);
+
+// The first 20 bytes are WebGPU DrawIndexedIndirect. The extra word is
+// exclusively a diagnostic counter (frustum candidates before Hi-Z).
+export const INDIRECT_BYTES = 24;
+export const INDIRECT_FRUSTUM_OFFSET = 20;
+export function indirectData(indexCount) { return new Uint32Array([indexCount,0,0,0,0,0]); }
+export function summarizeGeometry(batches, counts, frustumMeasured, lodCounts=[]) {
+    const result={nonEmptyMeshDraws:0,registeredInstances:0,visibleInstances:0,registeredTriangles:0,submittedTriangles:0,registeredVertices:0,submittedVertices:0,submittedIndices:0,frustumInstances:frustumMeasured?0:null};
+    for(let i=0;i<batches.length;i++) {
+        const b=batches[i], n=counts[2*i], triangles=Math.floor(b.indexCount/3);
+        result.registeredInstances+=b.count;result.visibleInstances+=n;
+        result.registeredTriangles+=b.count*triangles;result.submittedTriangles+=n*triangles;
+        result.registeredVertices+=b.count*b.vertexCount;result.submittedVertices+=n*b.vertexCount;
+        result.submittedIndices+=n*b.indexCount;
+        if(frustumMeasured)result.frustumInstances+=counts[2*i+1];
+    }
+    result.lodInstances=[0,0,0,0];result.impostorInstances=0;result.impostorTrianglesSaved=0;result.lodTrianglesSaved=0;
+    for(let i=0;i<batches.length;i++){
+        const b=batches[i], lc=lodCounts[i];if(!lc){
+            const n=counts[2*i];
+            result.lodInstances[0]+=n;
+            if(n&&b.indexCount)result.nonEmptyMeshDraws+=b.orderedDraws??1;
+            continue;
+        }
+        for(let j=0;j<lc.length;j++){
+            const n=lc[j],m=b.levels[j],saved=n*(b.indexCount-m.indexCount);
+            if(n&&m.indexCount)result.nonEmptyMeshDraws++;
+            if(b.impostor&&j===lc.length-1){result.impostorInstances+=n;result.impostorTrianglesSaved+=saved/3;}else{result.lodInstances[j]+=n;}result.submittedIndices-=saved;result.submittedTriangles-=saved/3;
+            result.submittedVertices-=n*(b.vertexCount-m.vertexCount);result.lodTrianglesSaved+=saved/3;
+        }
+    }
+    result.culledInstances=result.registeredInstances-result.visibleInstances;
+    result.frustumRejected=frustumMeasured?result.registeredInstances-result.frustumInstances:null;
+    result.occlusionRejected=frustumMeasured?result.frustumInstances-result.visibleInstances:null;
+    return result;
+}
+
+=== src/renderer/visibility-selection.js ===
+// Keep the best bounded set with the worst entry at the root.
+// compare(a,b) is negative when a has higher priority. Ties stay deterministic.
+export function offerSelection(heap,value,limit,compare){
+    let index=heap.length;
+    if(index<limit){
+        heap.push(value);
+        while(index){
+            const parent=(index-1)>>1;
+            if(compare(heap[parent],value)>=0)break;
+            heap[index]=heap[parent];index=parent;
+        }
+        heap[index]=value;
+        return;
+    }
+    if(compare(value,heap[0])>=0)return;
+    index=0;
+    while(index*2+1<heap.length){
+        let child=index*2+1;
+        if(child+1<heap.length&&compare(heap[child+1],heap[child])>0)child++;
+        if(compare(value,heap[child])>=0)break;
+        heap[index]=heap[child];index=child;
+    }
+    heap[index]=value;
+}
+
+=== src/renderer/volume-settings.js ===
+import {fixedProcessField} from '../gpu/resource-policy.js';
+// A volume is one animated local field, not an emitter. All dimensions are local half extents.
+const presets=Object.freeze({
+ fire:{shape:8,size:[.48,1,.48],color:[4,1.25,.18,.9],density:3,speed:1.5},
+ smoke:{shape:9,size:[.65,1,.65],color:[.48,.48,.48,.8],density:2,speed:.45},
+ fireball:{shape:10,size:[.8,.8,.8],color:[5,1.1,.12,.95],density:4,speed:1.2},
+ explosion:{shape:11,size:[1,1,1],color:[5,1.35,.18,.9],density:4,speed:1},
+ plasma:{shape:12,size:[.75,.75,.75],color:[.25,1.4,5,.85],density:3,speed:1},
+ steam:{shape:9,size:[.5,1.2,.5],color:[.9,.94,1,.48],density:1.5,speed:.7},
+ portal:{shape:13,size:[.85,.85,.2],color:[.35,.65,5,.85],density:3,speed:1.2},
+ vortex:{shape:13,size:[.85,.85,.85],color:[.55,.2,4,.85],density:3,speed:1},
+ energyShield:{shape:14,size:[1,1,1],color:[.2,1.2,4,.65],density:3,speed:.5},
+ electricOrb:{shape:15,size:[.7,.7,.7],color:[.25,2,6,.8],density:3,speed:1.8},
+ blackSmoke:{shape:9,size:[.8,1.3,.8],color:[.09,.085,.08,.9],density:4,speed:.4},
+ torch:{shape:8,size:[.22,.55,.22],color:[5,1.7,.22,.95],density:4,speed:2},
+ campfire:{shape:8,size:[.85,.9,.85],color:[4,1,.12,.9],density:3,speed:1.4}
+});
+export const volumePresetNames=Object.freeze(Object.keys(presets));
+export const volumeDefaultPreset='fire';
+export const volumeProcessPresets=fixedProcessField.options;
+export function volumeEffectSettings(options={}){
+ const effectPreset=options.effectPreset??volumeDefaultPreset;
+ if(!Object.hasOwn(presets,effectPreset))throw Error('Invalid volume effect preset');
+ const defaults=presets[effectPreset],{size=defaults.size,color=defaults.color,density=defaults.density,speed=defaults.speed,seed=1,processPreset=fixedProcessField.value}=options;
+ const bounded=(v,a,b)=>Number.isFinite(v)&&v>=a&&v<=b;
+ if(!size||size.length!==3||!Array.from(size).every(v=>bounded(v,.01,1000))||!color||color.length!==4||!Array.from(color).every((v,i)=>bounded(v,0,i===3?1:64))||!bounded(density,0,16)||!bounded(speed,0,16)||!Number.isSafeInteger(seed)||!bounded(seed,0,16777215)||!volumeProcessPresets.includes(processPreset))throw Error('Invalid volume effect settings');
+ return {effectPreset,size:Array.from(size),color:Array.from(color),density,speed,seed,processPreset,shape:defaults.shape};
+}
+// Bounded number of density evaluations, independent of screen resolution.
+export function volumeSampleCount(profile){return profile==='performance'?2:profile==='realistic'?6:4;}
+
+=== src/renderer/volumetric.js ===
+import {number,integer,choice,manual,freezeSchema} from '../core/settings-schema.js';
+import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
+import {LIGHT_TYPE} from './clusters.js';
+import {CAMERA_TYPE} from './fog.js';
+import {SHADOW_DATA_TYPE} from './shadows.js';
+import {postCommon} from './postprocessing-shaders.js';
+
+export const VOLUME_BYTES=96;
+export const VOLUME_PROFILES=Object.freeze({performance:Object.freeze({steps:8,resolutionDivisor:4,maxLocalLights:1}),balanced:Object.freeze({steps:16,resolutionDivisor:4,maxLocalLights:2}),realistic:Object.freeze({steps:32,resolutionDivisor:2,maxLocalLights:4})});
+export const volumeDefaults=Object.freeze({enabled:false,processPreset:processPresetField.value,...VOLUME_PROFILES.balanced,density:.02,intensity:1,anisotropy:.6,maxDistance:100,aerialScattering:0,aerialDepthFalloff:1});
+export function volumeQuality(settings,policy){const profile=resolveProcessPreset(settings.processPreset,policy);return {...settings,...(profile==='manual'?{}:VOLUME_PROFILES[profile])};}
+// One preallocated configuration combines scene and weather scattering.
+// No second render target, raymarch pass or GPU buffer is introduced.
+export function resolveSharedVolume(out,authored,medium,weather,weatherProcessPreset,policy){
+ const climateDensity=weather?.fogDensity??0;
+ const authoredActive=authored.enabled&&authored.intensity>0;
+ // Manual weather tunes the precipitation counts and uses the standard scattering budget.
+ const budget = authoredActive ? authored :
+     VOLUME_PROFILES[resolveProcessPreset(weatherProcessPreset, policy)] ?? VOLUME_PROFILES.balanced;
+ out.steps=budget.steps;
+ out.resolutionDivisor=budget.resolutionDivisor;
+ out.maxLocalLights=authoredActive?authored.maxLocalLights:0;
+ out.density=(authoredActive?(medium?.density??authored.density):0)+climateDensity;
+ out.intensity=authoredActive?authored.intensity:1;
+ out.anisotropy=authoredActive?authored.anisotropy:.5;
+ out.maxDistance=authoredActive?authored.maxDistance:100;
+ out.aerialScattering=authoredActive?authored.aerialScattering:0;
+ out.aerialDepthFalloff=authoredActive?authored.aerialDepthFalloff:1;
+ return (authoredActive||climateDensity>0)&&out.density>0;
+}
+// Fixed-size uniform, borrowing the active camera and the existing local-light
+// and shadow buffers. Local-light selection is bounded, with no extra geometry.
+export function packVolume(data,renderer,settings,f=new Float32Array(data),u=new Uint32Array(data)){
+ const v=renderer.view,medium=renderer.atmosphereMedium;
+ f[0]=v[0];f[1]=v[4];f[2]=v[8];f[3]=settings.density;
+ f[4]=v[1];f[5]=v[5];f[6]=v[9];f[7]=settings.intensity;
+ f[8]=v[2];f[9]=v[6];f[10]=v[10];f[11]=medium?.anisotropy??settings.anisotropy;
+ f[12]=settings.maxDistance;f[13]=settings.steps;f[14]=renderer.volumetricSun??0;
+ f[15]=Number(!!(medium&&renderer.environment?.skyVisible&&!renderer.environment.skyPrepared));
+ let count=0;
+ for(let i=0;i<(renderer.lightUploadedCount??0)&&count<settings.maxLocalLights;i++)
+  if(renderer.lightData[i*16+15]>0)u[16+count++]=i;
+ u[20]=count;u[21]=Number((renderer.environment?.weather?.frame?.fogDensity??0)>0);
+ f[22]=settings.aerialScattering??0;f[23]=settings.aerialDepthFalloff??1;
+ return count>0||f[14]>0||u[21]>0;
+}
+export const volumeWGSL=postCommon+CAMERA_TYPE+SHADOW_DATA_TYPE+LIGHT_TYPE+/* wgsl */`
+struct Volume { right:vec4f, up:vec4f, back:vec4f, config:vec4f, indices:vec4u, counts:vec4u }
+@group(0) @binding(0) var depth:texture_depth_2d;
+@group(0) @binding(1) var<uniform> post:Post;
+@group(0) @binding(2) var<uniform> volume:Volume;
+@group(0) @binding(3) var<uniform> camera:Camera;
+@group(0) @binding(4) var<storage,read> lights:array<Light>;
+@group(0) @binding(5) var<uniform> shadowData:ShadowData;
+@group(0) @binding(6) var shadowMaps:texture_depth_2d_array;
+@group(0) @binding(7) var shadowSampler:sampler_comparison;
+fn face(d:vec3f)->u32 {let a=abs(d);if(a.x>=a.y&&a.x>=a.z){return select(1u,0u,d.x>=0.0);}if(a.y>=a.z){return select(3u,2u,d.y>=0.0);}return select(5u,4u,d.z>=0.0);}
+fn visibility(slot:u32,p:vec3f)->f32 {
+ if(slot==0u){return 1.0;}let index=slot-1u;let sh=shadowData.views[index];let clip=sh.vp*vec4f(p,1);
+ if(clip.w<=0.0){return 1.0;}let ndc=clip.xyz/clip.w;let uv=ndc.xy*vec2f(.5,-.5)+vec2f(.5);
+ if(any(uv<vec2f(0))||any(uv>vec2f(1))||ndc.z<0.0||ndc.z>1.0){return 1.0;}
+ return mix(1.0,textureSampleCompareLevel(shadowMaps,shadowSampler,uv,i32(index),ndc.z-sh.params.x),sh.params.w);
+}
+fn sunVisibility(p:vec3f)->f32 {
+ let slot=camera.options.z;let count=u32(shadowData.splits.w);if(slot==0u){return 1.0;}if(count<2u){return visibility(slot,p);}
+ let z=(camera.vp*vec4f(p,1)).w;if(z>=shadowData.splits[count-1u]){return 1.0;}var i=0u;if(z>shadowData.splits.x){i=1u;}if(count==3u&&z>shadowData.splits.y){i=2u;}
+ let a=visibility(slot+i,p);let split=shadowData.splits[i];let blend=smoothstep(split*.9,split,z);if(blend<=0.0){return a;}if(i+1u<count){return mix(a,visibility(slot+i+1u,p),blend);}return mix(a,1.0,blend);
+}
+fn phase(c:f32,g:f32)->f32 {return (1.0-g*g)/(12.5663706*pow(max(1.0+g*g-2.0*g*c,.001),1.5));}
+@fragment fn fs(v:Out)->@location(0) vec4f {
+ let rawDepth=textureLoad(depth,pixel(v.uv,textureDimensions(depth)),0);
+ let z=viewZ(rawDepth,post.projection);
+ let ndc=v.uv*vec2f(2,-2)+vec2f(-1,1);let ray=normalize(volume.right.xyz*ndc.x/post.projection.z+volume.up.xyz*ndc.y/post.projection.w-volume.back.xyz);
+ let end=min(volume.config.x,z/max(dot(ray,-volume.back.xyz),.001));let count=u32(volume.config.y);let ds=end/f32(count);
+ let transmit=exp(-volume.right.w*ds);var t=1.0;var sum=vec3f(0);let sunPhase=phase(dot(ray,-camera.sun.xyz),volume.back.w);
+ for(var i=0u;i<count;i++){
+  let p=camera.eye.xyz+ray*((f32(i)+.5)*ds);var light=select(vec3f(0),camera.ambient.rgb*.15,volume.counts.y>0u);
+  if(volume.config.z>0.0&&camera.sun.w>0.0&&!(volume.config.w>0.0&&rawDepth>=1.0)){light+=camera.sunColor.rgb*camera.sun.w*volume.config.z*sunPhase*sunVisibility(p);}
+  for(var j=0u;j<volume.counts.x;j++){
+   let l=lights[volume.indices[j]];let delta=l.position.xyz-p;let d=length(delta);if(d>=l.position.w||d<.001){continue;}let toLight=delta/d;
+   let falloff=max(1.0-d*d/(l.position.w*l.position.w),0.0);var cone=1.0;if(l.params.x>.5){cone=smoothstep(l.direction.w,l.params.y,dot(-toLight,l.direction.xyz));}
+   if(cone<=0.0){continue;}var slot=u32(l.params.z);if(slot>0u&&l.params.x<.5){slot+=face(-delta);}
+   light+=l.color.rgb*l.color.w*l.params.w*falloff*falloff/max(d*d,.25)*cone*phase(dot(ray,toLight),volume.back.w)*visibility(slot,p);
+  }
+  sum+=light*t*(1.0-transmit);t*=transmit;if(t<.005){break;}
+ }
+ // Additive direct in-scattering. Geometry fog owns extinction and ambient tint.
+ // Depth-limited integration keeps foreground silhouettes opaque. The same pass
+ // softens the boundary using the far-side atmosphere, without a second target.
+ let aerial=bitcast<f32>(volume.counts.z);let falloff=max(bitcast<f32>(volume.counts.w),.001);
+ if(aerial>0.0&&rawDepth<1.0){
+  let dims=textureDimensions(depth);let q=pixel(v.uv,dims);var edge=0.0;
+  let offsets=array<vec2i,4>(vec2i(3,0),vec2i(-3,0),vec2i(0,6),vec2i(0,-6));
+  for(var i=0u;i<4u;i++){
+   let other=textureLoad(depth,clamp(q+offsets[i],vec2i(0),vec2i(dims)-vec2i(1)),0);
+   let behind=viewZ(other,post.projection);
+   edge=max(edge,smoothstep(.05,.8,(behind-z)/max(z,1.0)));
+  }
+  let distanceFade=1.0-exp(-z/falloff);
+  sum+=camera.sunColor.rgb*camera.sun.w*edge*distanceFade*aerial*.25;
+ }
+ return vec4f(min(sum*volume.up.w,vec3f(65504.0)),min(z,65504.0));
+}`;
+
+export const volumeFields=freezeSchema({
+    enabled:{value:false},
+    processPreset:processPresetField,
+    steps:manual(integer(volumeDefaults.steps,4,32)),
+    resolutionDivisor:manual(choice(volumeDefaults.resolutionDivisor,[2,4])),
+    maxLocalLights:manual(integer(volumeDefaults.maxLocalLights,0,4)),
+    density:number(volumeDefaults.density,0,2),
+    intensity:number(volumeDefaults.intensity,0,16),
+    anisotropy:number(volumeDefaults.anisotropy,-.9,.9),
+    maxDistance:number(volumeDefaults.maxDistance,.1,1000),
+    aerialScattering:number(0,0,4),
+    aerialDepthFalloff:number(1,.01,1000)
+});
+
+=== src/renderer/wind.js ===
+import {INSTANCE} from './visibility-metrics.js';
+import {number,vector,freezeSchema} from '../core/settings-schema.js';
+import {resolveProcessPreset,fixedProcessField} from '../gpu/resource-policy.js';
+// Shared environmental wind in world axes (m/s). Sample once per consumer,
+// not per particle. Local coordinates are rebased; spatial phases are global.
+const TAU=2*Math.PI;
+export const MAX_WIND_ZONES=64, WIND_WORDS=12+MAX_WIND_ZONES*8;
+// Negative occluder flag encodes bounded world-space bend; no larger instance stride.
+export function windStrength(c){
+ const w=c.actant?.getComponent?.('wind');
+ if(!w||w.enabled===false||c.mesh?.skinAsset||c.material?.customPipeline||c.material?.alphaMode==='blend')return 0;
+ const v=w.maxDisplacement??.3;return Number.isFinite(v)?Math.min(4,Math.max(0,v)):0;
+}
+// Shared effect LOD: auto = projected size, false = never reduce, meters = fade over final 25%.
+export function effectLOD(value='auto'){
+ if(value==='auto'||value===false)return value;
+ if(!Number.isFinite(value)||value<1||value>1e6)throw Error('Invalid effect LOD: auto, false or distance 1â€“1000000 m');
+ return value;
+}
+export function effectLODFade(policy,distance,radius,projectionScale){
+ if(policy===false)return 1;
+ const t=policy==='auto'?(projectionScale>0?(radius*projectionScale/Math.max(distance-radius,.01)-2)/6:1):(policy-distance)/(policy*.25);
+ const x=Math.max(0,Math.min(1,t));return x*x*(3-2*x);
+}
+// Existing flags.z: sign retains occlusion exemption, magnitude stores wind LOD.
+export function windLODFlag(c,bend){
+ const exempt=c.occlusionCull===false;
+ if(!bend)return Number(exempt);
+ const policy=effectLOD(c.actant.getComponent('wind').windLOD);
+ const code=policy==='auto'?1:policy===false?2:policy+2;
+ return exempt?code:-code;
+}
+// Aggregate only on instance writes; a per-batch conservative distance test can
+// skip the entire wind vertex variant and stop needless shadow invalidation.
+export function windBatchBounds(data,count,stride){
+ const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];let radius=0,cutoff=0,maxRadius=0;
+ for(let i=0;i<count;i++){
+  const j=i*stride,policy=Math.abs(data[j+INSTANCE.windLOD]);
+  if(data[j+INSTANCE.occluder]>=0)continue;
+  maxRadius=Math.max(maxRadius,data[j+INSTANCE.radius]);
+  for(let k=0;k<3;k++){lo[k]=Math.min(lo[k],data[j+INSTANCE.x+k]);hi[k]=Math.max(hi[k],data[j+INSTANCE.x+k]);}
+  if(policy<=1)radius=Math.max(radius,data[j+INSTANCE.radius]);else cutoff=Math.max(cutoff,policy===2?Infinity:policy-2);
+ }
+ return {lo,hi,radius,cutoff,maxRadius};
+}
+export function windBatchMayDeform(bounds,eye,projectionScale){
+ if(!bounds)return true;
+ const {lo,hi,radius,cutoff}=bounds;
+ const range=Math.max(cutoff,radius*(1+projectionScale*.5));
+ if(!Number.isFinite(range))return true;
+ const distance=Math.hypot(...lo.map((v,i)=>Math.max(0,v-eye[i],eye[i]-hi[i])));
+ // Leave a floating point margin; the vertex shader is the final authority.
+ return distance<=range+1e-4*(1+range);
+}
+const mod=(x,n)=>((x%n)+n)%n;
+function scalar(v,min,max,name){if(!Number.isFinite(v)||v<min||v>max)throw Error('Invalid wind '+name);return v;}
+function velocity(v){if(!v||v.length!==3||!Array.from(v).every(x=>Number.isFinite(x)&&Math.abs(x)<=100))throw Error('Invalid wind velocity');return Object.freeze(Array.from(v));}
+function zoneSettings(o){return {velocity:velocity(o.velocity??[0,0,0]),radius:scalar(o.radius??10,.01,1e6,'radius')};}
+export class WindField {
+ constructor(world,policy=null){this.world=world;this.policy=policy;this.settings=Object.freeze(Object.fromEntries(Object.entries(windFields).map(([key,d])=>[key,d.value])));this.frameSettings={...this.settings,velocity:[0,0,0]};this.zones=[];this.zoneCount=0;this.quality='balanced';this.clipped=0;this.phase=0;this.gain=1;this.origin=world.origin;this.gpuData=new Float32Array(WIND_WORDS);this.gpuLength=12;this.gpuRevision=0;this.maxSpeed=0;}
+ configure(options={}){
+  const o={...this.settings,...options};
+  if(!fixedProcessField.options.includes(o.processPreset))throw Error('Invalid wind process preset');
+  this.settings=Object.freeze({enabled:!!o.enabled,velocity:velocity(o.velocity),gust:scalar(o.gust,0,1,'gust'),period:scalar(o.period,.1,3600,'period'),turbulence:scalar(o.turbulence,0,100,'turbulence'),wavelength:scalar(o.wavelength,.1,1e6,'wavelength'),processPreset:o.processPreset,weatherInfluence:scalar(o.weatherInfluence??.5,0,1,'weatherInfluence')});
+  this.quality=resolveProcessPreset(this.settings.processPreset,this.policy);
+  return this.settings;
+ }
+ refreshQuality(policy=this.policy){this.policy=policy;this.quality=resolveProcessPreset(this.settings.processPreset,policy);}
+ createZone(actant,options={}){
+  if(actant.world!==this.world||actant===this.world.root||actant.destroyed||actant.getComponent('windZone'))throw Error('Invalid wind zone actant');
+  if((this.world.components.get('windZone')?.size??0)>=MAX_WIND_ZONES)throw Error('Wind zone limit');
+  return actant.addComponent('windZone',{...zoneSettings(options),enabled:options.enabled!==false});
+ }
+ createReceiver(actant,options={}){
+  if(actant.world!==this.world||actant===this.world.root||actant.destroyed||actant.getComponent('wind'))throw Error('Invalid wind receiver actant');
+  return actant.addComponent('wind',{maxDisplacement:scalar(options.maxDisplacement??.3,0,4,'displacement'),windLOD:effectLOD(options.windLOD),enabled:options.enabled!==false});
+ }
+ prepare(time,weatherScale=1){
+  if(!Number.isFinite(weatherScale)||weatherScale<0||weatherScale>4)throw Error('Invalid weather wind scale');
+  const base=this.settings,s=this.frameSettings;
+  const scale=1+(weatherScale-1)*base.weatherInfluence;
+  s.enabled=base.enabled&&scale>0;
+  for(let i=0;i<3;i++)s.velocity[i]=base.velocity[i]*scale;
+  s.gust=base.gust;s.period=base.period;s.turbulence=base.turbulence*scale;
+  s.wavelength=base.wavelength;
+  this.zoneCount=0;this.clipped=0;this.origin=this.world.origin;this.maxSpeed=0;
+  if(!s.enabled){this.gain=1;this.phase=0;this.packGPU();return;}
+  this.phase=mod(time,s.period)/s.period*TAU;this.gain=1+s.gust*Math.sin(this.phase);
+  const components=this.world.components.get('windZone');
+  if(components)for(const c of components){
+   if(!c.enabled||!c.actant.active||c.actant===this.world.root)continue;
+   if(this.zoneCount>=MAX_WIND_ZONES){this.clipped++;continue;}
+   const v=c.velocity,m=c.actant.transform.update();
+   let z=this.zones[this.zoneCount];
+   if(!z){z={velocity:new Float32Array(3),position:new Float32Array(3),radius:0};this.zones[this.zoneCount]=z;}
+   z.radius=c.radius??10;
+   for(let i=0;i<3;i++){z.velocity[i]=v[i]*scale;z.position[i]=m[12+i];}
+   this.zoneCount++;
+  }
+  this.maxSpeed=Math.hypot(s.velocity[0],s.velocity[1],s.velocity[2])*Math.abs(this.gain)+s.turbulence;
+  for(let i=0;i<this.zoneCount;i++){const v=this.zones[i].velocity;this.maxSpeed+=Math.hypot(v[0],v[1],v[2]);}
+  this.packGPU();
+ }
+ writeGPUValue(i,v){const value=Math.fround(v);if(this.gpuData[i]!==value){this.gpuData[i]=value;this.gpuChanged=true;}}
+ packGPU(){
+  const s=this.frameSettings,n=this.zoneCount;let changed=this.gpuLength!==12+n*8;
+  const write=this.writeGPUValue;this.gpuChanged=false;
+  for(let i=0;i<3;i++)write.call(this,i,s.enabled?s.velocity[i]*this.gain:0);
+  write.call(this,3,s.enabled?s.turbulence/Math.sqrt(3):0);
+  const turbulent=s.enabled&&s.turbulence>0,k=turbulent?TAU/s.wavelength:0;
+  write.call(this,4,k);write.call(this,5,turbulent?mod(this.origin[0],s.wavelength)*k:0);write.call(this,6,turbulent?mod(this.origin[2],s.wavelength)*k:0);write.call(this,7,turbulent?this.phase:0);
+  write.call(this,8,n);write.call(this,9,s.enabled?1:0);write.call(this,11,s.enabled&&this.quality==='performance'?1:0);
+  for(let i=0;i<n;i++){const z=this.zones[i],j=12+i*8;for(let k=0;k<3;k++){write.call(this,j+k,z.position[k]);write.call(this,j+4+k,z.velocity[k]);}write.call(this,j+3,z.radius);}
+  this.gpuLength=12+n*8;if(changed||this.gpuChanged)this.gpuRevision++;
+ }
+ sample(position){
+  const s=this.frameSettings;if(!s.enabled)return [0,0,0];
+  const v=s.velocity.map(x=>x*this.gain);
+  if(s.turbulence){const w=s.wavelength,x=mod(mod(this.origin[0],w)+position[0],w)/w*TAU,z=mod(mod(this.origin[2],w)+position[2],w)/w*TAU,t=this.phase,a=s.turbulence/Math.sqrt(3);
+   v[0]+=a*Math.sin(z+t);v[1]+=a*Math.sin(x-z+t);v[2]+=a*Math.sin(x-t);
+  }
+  for(let zone=0;zone<this.zoneCount;zone++){const q=this.zones[zone],p=q.position,dx=position[0]-p[0],dy=position[1]-p[1],dz=position[2]-p[2],d2=dx*dx+dy*dy+dz*dz;
+   if(d2>=q.radius*q.radius)continue;const t=1-Math.sqrt(d2)/q.radius,k=t*t*(3-2*t);for(let i=0;i<3;i++)v[i]+=q.velocity[i]*k;
+  }
+  return v;
+ }
+ report(){return {enabled:this.frameSettings.enabled,zones:this.zoneCount,clippedZones:this.clipped,globalVelocity:this.frameSettings.velocity,gustGain:this.gain};}
+}
+
+// Only bypass an entire batch when every receiver is eligible AND every possible
+// center/radius in its cached bounds must pass all transitions to the impostor.
+// Mixed or uncertain batches keep the shader-side exact decision.
+export function windBatchOnlyImpostors(b,camera){
+ const l=b.lod,q=b.windBounds;
+ if(!l?.spec.impostor||!q||b.impostorEligible!==b.items.length||!Number.isFinite(q.maxRadius))return false;
+ const f=new Float32Array(l.data),u=new Uint32Array(l.data),{lo,hi,maxRadius:r}=q;
+ if(!lo.every(Number.isFinite)||!hi.every(Number.isFinite)||!(f[4]>0)||!(r>0))return false;
+ const row=[camera[3],camera[7],camera[11]],eye=camera.subarray(16,19);
+ const margin=1e-4*(1+Math.max(...lo.map(Math.abs),...hi.map(Math.abs),Math.abs(camera[15]),...Array.from(eye,Math.abs),r));
+ const depth=camera[15]+row.reduce((sum,v,i)=>sum+v*(v>=0?lo[i]:hi[i]),0)-margin;
+ if(depth<=r+margin)return false;
+ const distance=Math.hypot(...lo.map((v,i)=>Math.max(0,v-eye[i],eye[i]-hi[i])))-margin;
+ const pixels=(r+margin)*f[4]/Math.max(.0001,depth-r-margin);
+ for(let i=0;i<u[6]-1;i++){
+  const meters=(i===u[6]-2)?(u[7]&4):(u[7]&2);
+  if(meters?distance<f[i]+margin:pixels>=f[i])return false;
+ }
+ return u[6]>=2;
+}
+
+export const windFields=freezeSchema({enabled:{value:false},velocity:vector([0,0,0],-100,100),gust:number(0,0,1),period:number(8,.1,3600),turbulence:number(0,0,100),wavelength:number(32,.1,1e6),processPreset:fixedProcessField,weatherInfluence:number(.5,0,1)});
+
+=== src/streaming/chunk-jobs.js ===
+import {chunkPayload} from './chunk-payload.js';
+const abortError=()=>new DOMException('Visual chunk preparation aborted','AbortError');
+// One in-flight job per persistent module worker. VisualStreaming is the
+// scheduler: no secondary unbounded queue. Cancellation terminates a busy
+// worker, so a synchronous generator cannot stall newer regions.
+export class VisualChunkJobs{
+ constructor({module,exportName='prepareVisualChunk',resolve,workers,maxBytes,workerFactory,timeoutMs=30000}){
+  if(!(typeof module==='string'||module instanceof URL)||typeof exportName!=='string'||!exportName||typeof resolve!=='function'||(workerFactory!==undefined&&typeof workerFactory!=='function')||!Number.isInteger(workers)||workers<1||workers>2||!Number.isSafeInteger(maxBytes)||maxBytes<1||!Number.isFinite(timeoutMs)||timeoutMs<=0)throw Error('Invalid visual worker configuration');
+  this.module=new URL(module,import.meta.url).href;this.exportName=exportName;this.resolve=resolve;this.limit=workers;this.maxBytes=maxBytes;this.timeoutMs=timeoutMs;this.factory=workerFactory??(typeof Worker==='function'?()=>new Worker(new URL('./chunk-worker.js',import.meta.url),{type:'module'}):null);this.slots=new Set();this.next=0;this.closed=false;this.unavailable=!this.factory;this.stats={submitted:0,completed:0,cancelled:0,failed:0,created:0,transferredBytes:0,workerMs:0,submitMs:0,elapsedMs:0,receiveMainMs:0,receiveMainMaxMs:0,postMessageMaxMs:0,createMs:0,createMaxMs:0};
+ }
+ get active(){let n=0;for(const slot of this.slots)if(slot.job)n++;return n;}
+ get available(){return !this.closed&&!this.unavailable&&this.active<this.limit;}
+ remove(slot){this.slots.delete(slot);slot.worker.onmessage=slot.worker.onerror=slot.worker.onmessageerror=null;slot.worker.terminate();}
+ finish(slot,error,data,discard=false){const job=slot.job;if(!job)return;slot.job=null;clearTimeout(job.timer);job.signal?.removeEventListener('abort',job.abort);if(discard)this.remove(slot);if(error){if(error.name==='AbortError')this.stats.cancelled++;else this.stats.failed++;job.reject(error);return;}this.stats.completed++;this.stats.transferredBytes+=data.bytes;this.stats.workerMs+=data.workerMs;this.stats.elapsedMs+=performance.now()-job.start;job.resolve(data);}
+ create(){const start=performance.now();let worker;try{worker=this.factory();}finally{const ms=performance.now()-start;this.stats.createMs+=ms;this.stats.createMaxMs=Math.max(this.stats.createMaxMs,ms);}const slot={worker,job:null};this.slots.add(slot);this.stats.created++;
+  worker.onmessage=({data})=>{if(!this.slots.has(slot)||!slot.job||data?.id!==slot.job.id)return;const begin=performance.now();try{if(data.error)throw Error(data.error);const {bytes}=chunkPayload(data.payload,slot.job.maxBytes);if(bytes!==data.bytes||!Number.isFinite(data.workerMs)||data.workerMs<0)throw Error('Invalid visual worker response');if(slot.job.traceTiming){const {receivedAt,postedAt}=data.timing??{};if(Number.isFinite(receivedAt)&&Number.isFinite(postedAt)&&postedAt>=receivedAt){const receivedMainAt=performance.timeOrigin+begin;data.transportTiming={toWorkerMs:receivedAt-slot.job.sentAt,workerHandlerMs:postedAt-receivedAt,toMainMs:receivedMainAt-postedAt};}}this.finish(slot,null,data);}catch(e){this.finish(slot,e);}finally{const ms=performance.now()-begin;this.stats.receiveMainMs+=ms;this.stats.receiveMainMaxMs=Math.max(this.stats.receiveMainMaxMs,ms);}};
+  const fail=e=>{if(!this.slots.has(slot))return;if(slot.job)this.finish(slot,Error(e?.message||'Visual worker transport error'),null,true);else this.remove(slot);};worker.onerror=fail;worker.onmessageerror=fail;return slot;
+ }
+ // Start the same bounded worker before cooperative input preparation when needed.
+ prepare(){
+  if(!this.available)throw Error('Visual worker unavailable or busy');
+  for(const slot of this.slots)if(!slot.job)return slot;
+  try{return this.create();}catch(e){if(!this.slots.size)this.unavailable=true;throw e;}
+ }
+ submit(x,z,{signal,chunkSize,maxBytes=this.maxBytes,input,transfer=[],heightfieldLOD=false,traceTiming=false}){
+  if(signal?.aborted)return Promise.reject(abortError());if(!Number.isSafeInteger(maxBytes)||maxBytes<1)return Promise.reject(Error('Invalid visual worker byte budget'));if(!this.available)return Promise.reject(Error('Visual worker unavailable or busy'));
+  const start=performance.now(),slot=this.prepare();
+  const id=++this.next;maxBytes=Math.min(maxBytes,this.maxBytes);
+  return new Promise((resolve,reject)=>{const job={id,resolve,reject,signal,start,maxBytes,traceTiming};slot.job=job;job.abort=()=>this.finish(slot,abortError(),null,true);signal?.addEventListener('abort',job.abort,{once:true});job.timer=setTimeout(()=>this.finish(slot,Error('Visual worker preparation timed out'),null,true),this.timeoutMs);this.stats.submitted++;
+   try{if(traceTiming)job.sentAt=performance.timeOrigin+performance.now();const posted=performance.now();slot.worker.postMessage({id,module:this.module,exportName:this.exportName,x,z,chunkSize,maxBytes,input,heightfieldLOD,...(traceTiming?{traceTiming:true}: {})},transfer);const end=performance.now();this.stats.postMessageMaxMs=Math.max(this.stats.postMessageMaxMs,end-posted);this.stats.submitMs+=end-start;if(signal?.aborted)job.abort();}catch(e){this.finish(slot,e,null,true);}
+  });
+ }
+ close(){this.closed=true;for(const slot of [...this.slots]){if(slot.job)this.finish(slot,abortError(),null,true);else this.remove(slot);}}
+ report(){return {mode:this.unavailable?'fallback':'worker',limit:this.limit,active:this.active,workers:this.slots.size,maxBytesPerJob:this.maxBytes,reservedBytes:[...this.slots].reduce((n,s)=>n+(s.job?.maxBytes??0),0),...this.stats};}
+}
+
+=== src/streaming/chunk-payload.js ===
+// CPU-only worker payloads. Count unique backing buffers (not views), and
+// transfer ownership once even when several descriptors share a geometry.
+export function chunkPayload(data,maxBytes){
+ // Raster bands, digests and packed vertices are single binary leaves.
+ // The generic walk is only needed for structured payloads.
+ if(ArrayBuffer.isView(data)||data instanceof ArrayBuffer){
+  const buffer=ArrayBuffer.isView(data)?data.buffer:data;
+  if(!(buffer instanceof ArrayBuffer))throw Error('Shared visual worker buffers are not supported');
+  const bytes=buffer.byteLength;if(bytes>maxBytes)throw Error('Visual worker payload exceeds byte budget');
+  return {bytes,transfer:[buffer]};
+ }
+ const seen=new Set(),buffers=new Set();let bytes=0,nodes=0;
+ function visit(v,depth){
+  if(++nodes>65536||depth>32)throw Error('Visual worker payload too complex');
+  if(v===null||v===undefined||typeof v==='string'||typeof v==='boolean'||typeof v==='number')return;
+  if(typeof v!=='object')throw Error('Invalid visual worker payload');
+  if(seen.has(v))return;seen.add(v);
+  const b=ArrayBuffer.isView(v)?v.buffer:v instanceof ArrayBuffer?v:null;
+  if(b){if(!(b instanceof ArrayBuffer))throw Error('Shared visual worker buffers are not supported');if(!buffers.has(b)){buffers.add(b);bytes+=b.byteLength;if(bytes>maxBytes)throw Error('Visual worker payload exceeds byte budget');}return;}
+  if(!Array.isArray(v)&&Object.getPrototypeOf(v)!==Object.prototype&&Object.getPrototypeOf(v)!==null)throw Error('Invalid visual worker payload object');
+  for(const value of Object.values(v))visit(value,depth+1);
+ }
+ visit(data,0);return {bytes,transfer:[...buffers]};
+}
+
+=== src/streaming/chunk-worker.js ===
+import {heightfieldLODs} from './simplified-pages.js';
+import {chunkPayload} from './chunk-payload.js';
+// Application-supplied ES module; no renderer, actant or GPU handles cross
+// this boundary. Native import caching keeps the generator warm per worker.
+self.onmessage=async({data:{id,module,exportName,x,z,chunkSize,maxBytes,input,heightfieldLOD,traceTiming}})=>{
+ const receivedAt=traceTiming?performance.timeOrigin+performance.now():null;
+ try{const prepare=(await import(module))[exportName];if(typeof prepare!=='function')throw Error('Invalid visual worker export');const start=performance.now(),raw=await prepare(x,z,{chunkSize,maxBytes,input});let payload=heightfieldLOD?heightfieldLODs(raw):raw,info;try{info=chunkPayload(payload,maxBytes);}catch(e){if(payload===raw)throw e;payload=raw;info=chunkPayload(raw,maxBytes);}const {bytes,transfer}=info,workerMs=performance.now()-start;const timing=traceTiming?{receivedAt,postedAt:performance.timeOrigin+performance.now()}:undefined;self.postMessage({id,payload,bytes,workerMs,...(timing?{timing}: {})},transfer);}
+ catch(e){self.postMessage({id,error:String(e?.message??e)});}
+};
+
+=== src/streaming/hierarchical-pages.js ===
+import {simplifyHeightPatch} from './simplified-pages.js';
+import {staticLODBytes,alignedBytes} from '../gpu/resource-policy.js';
+// Exact HLOD merge: a compact group becomes one draw-compatible mesh without
+// changing positions, normals, UVs, winding, material or triangle multiplicity.
+// Child vertex views share the parent's backing buffer; only parent indices add
+// persistent CPU payload. Optional simplified variants are stored separately.
+export function pageTree(pages,ids=pages.map((_,i)=>i)){
+ const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];for(const id of ids)for(let a=0;a<3;a++){low[a]=Math.min(low[a],pages[id].low[a]);high[a]=Math.max(high[a],pages[id].high[a]);}
+ if(ids.length===1)return {low,high,id:ids[0]};const span=high.map((x,a)=>x-low[a]),axis=span.indexOf(Math.max(...span));ids.sort((i,j)=>pages[i].low[axis]+pages[i].high[axis]-pages[j].low[axis]-pages[j].high[axis]||i-j);const mid=ids.length>>1;return {low,high,left:pageTree(pages,ids.slice(0,mid)),right:pageTree(pages,ids.slice(mid))};
+}
+function leafIds(node,out=[]){if(node.id!==undefined)out.push(node.id);else{leafIds(node.left,out);leafIds(node.right,out);}return out;}
+export function prepareExactHLOD(partition,maxBytes,{simplify=false}={}){
+ const {pages}=partition,groups=[];let extraBytes=0;
+ // At most 25% additional source bytes, bounded proxy upload, groups of <=4.
+ const available=Math.max(0,Math.min(maxBytes-partition.bytes,Math.floor(partition.bytes*.25)));
+ function visit(node){if(node.id!==undefined)return;const ids=leafIds(node);if(ids.length>4){visit(node.left);visit(node.right);return;}
+  const count=ids.reduce((n,i)=>n+pages[i].geometry.vertices.length,0),indicesCount=ids.reduce((n,i)=>n+pages[i].geometry.indices.length,0),extra=alignedBytes(indicesCount*2);
+  if(count/8>65535||count*4+extra>256*1024||extraBytes+extra>available){visit(node.left);visit(node.right);return;}
+  const vertices=new Float32Array(count),indices=new Uint16Array(indicesCount);let v=0,t=0,radius=0;for(const i of ids){const g=pages[i].geometry;vertices.set(g.vertices,v);for(let j=0;j<g.indices.length;j++)indices[t+j]=g.indices[j]+v/8;g.vertices=vertices.subarray(v,v+g.vertices.length);v+=g.vertices.length;t+=g.indices.length;radius=Math.max(radius,g.radius);}
+  const geometry={vertices,indices,radius};
+  groups.push({ids,low:node.low,high:node.high,geometry,bytes:staticLODBytes(geometry),geometricError:0,originalTriangles:indicesCount/3});extraBytes+=extra;
+ }
+ const tree=pageTree(pages);if(pages.length>1&&available)visit(tree);
+ // Never displace the exact proxies. Additional simplified payload is capped
+ // at another 25% of the detail bytes, within the global source limit.
+ const simplifiedBudget=Math.max(0,Math.min(maxBytes-partition.bytes-extraBytes,Math.floor(partition.bytes*.25)));let simplifiedBytes=0,attemptedTriangles=0;
+ if(simplify&&simplifiedBudget)for(const group of groups){if(attemptedTriangles+group.originalTriangles>65536)break;attemptedTriangles+=group.originalTriangles;const candidate=simplifyHeightPatch(group.geometry);if(!candidate)continue;const bytes=staticLODBytes(candidate.geometry);if(bytes>simplifiedBudget-simplifiedBytes)continue;group.simplified={geometry:candidate.geometry,bytes,geometricError:candidate.error,originalTriangles:group.originalTriangles,low:group.low,high:group.high};simplifiedBytes+=bytes;}
+ extraBytes+=simplifiedBytes;return {...partition,tree,groups,simplifiedSourceBytes:simplifiedBytes,proxySourceBytes:extraBytes,sourceBytes:partition.bytes+extraBytes};
+}
+// Exact merge has zero geometric error. Select based on projected cluster size,
+// keeping granular culling near the eye. Separate entry/exit thresholds.
+export function useExactProxy(bounds,distanceSquared,pixelScale,profile,wasProxy){
+ if(!(distanceSquared>0)||!(pixelScale>0))return false;const diameter=Math.hypot(...bounds.high.map((x,i)=>x-bounds.low[i]));if(!Number.isFinite(diameter)||diameter<=0)return false;
+ const threshold=profile==='performance'?160:profile==='quality'?64:96;
+ return diameter*pixelScale/Math.sqrt(distanceSquared)<=threshold*(wasProxy?1.25:1);
+}
+
+=== src/streaming/simplified-pages.js ===
+// Bounded, deterministic endpoint collapses for upward/downward heightfield-like
+// patches. Keep every topological boundary vertex (including split UV seams),
+// reject non-manifold links and projected triangle flips. General geometry stays
+// on the exact HLOD path. All surviving vertex attributes are copied unchanged.
+import {staticLODBytes,alignedBytes} from '../gpu/resource-policy.js';
+const key=(a,b)=>a<b?a*65536+b:b*65536+a;
+const area=(v,a,b,c)=>{a*=8;b*=8;c*=8;return (v[b+2]-v[a+2])*(v[c]-v[a])-(v[b]-v[a])*(v[c+2]-v[a+2]);};
+export function simplifyHeightPatch(g,{ratio=.2,maxPasses=8}={}){
+ const v=g.vertices,n=v.length/8,original=g.indices;
+ if(n>65535||original.length<96||!Number.isInteger(n))return null;
+ let indices=Array.from(original),sign=0;const error=new Float64Array(n),normalError=new Float64Array(n),locked=new Uint8Array(n);
+ // Only consistently oriented, non-steep XZ surfaces. No walls, caves or
+ // arbitrary closed meshes. Reject near-degenerate input instead of guessing.
+ for(let i=0;i<indices.length;i+=3){const a=indices[i],b=indices[i+1],c=indices[i+2],A=area(v,a,b,c),p=a*8,q=b*8,r=c*8,ux=v[q]-v[p],uy=v[q+1]-v[p+1],uz=v[q+2]-v[p+2],wx=v[r]-v[p],wy=v[r+1]-v[p+1],wz=v[r+2]-v[p+2],length=Math.hypot(uy*wz-uz*wy,A,ux*wy-uy*wx);if(!Number.isFinite(length)||!(length>0)||Math.abs(A)<length*.7||sign&&Math.sign(A)!==sign)return null;sign=Math.sign(A);}
+ // A planar affine UV field is invariant under XZ retriangulation. Reject
+ // arbitrary texture parameterizations instead of introducing texture warps.
+ const a0=indices[0]*8,b0=indices[1]*8,c0=indices[2]*8,dx=v[b0]-v[a0],dz=v[b0+2]-v[a0+2],ex=v[c0]-v[a0],ez=v[c0+2]-v[a0+2],det=dx*ez-dz*ex;
+ for(let k=6;k<8;k++){const u=v[b0+k]-v[a0+k],w=v[c0+k]-v[a0+k],gx=(u*ez-w*dz)/det,gz=(dx*w-ex*u)/det;for(let i=0;i<v.length;i+=8){const predicted=v[a0+k]+gx*(v[i]-v[a0])+gz*(v[i+2]-v[a0+2]);if(!Number.isFinite(predicted)||Math.abs(predicted-v[i+k])>1e-5*Math.max(1,Math.abs(predicted),Math.abs(v[i+k])))return null;}}
+ // Freeze duplicated positions, including discontinuities in normals/UV.
+ const positions=new Map();for(let i=0;i<n;i++){const k=`${v[i*8]},${v[i*8+1]},${v[i*8+2]}`,old=positions.get(k);if(old!==undefined){locked[old]=locked[i]=1;}else positions.set(k,i);}
+ const target=Math.max(12,Math.ceil(original.length/3*ratio));
+ for(let pass=0;pass<maxPasses&&indices.length/3>target;pass++){
+  const edges=new Map(),adj=Array.from({length:n},()=>new Set()),incident=Array.from({length:n},()=>[]);
+  for(let i=0;i<indices.length;i+=3){const tri=indices.slice(i,i+3);for(let j=0;j<3;j++){const a=tri[j],b=tri[(j+1)%3],c=tri[(j+2)%3];incident[a].push(i);adj[a].add(b);adj[b].add(a);const k=key(a,b);let e=edges.get(k);if(!e)edges.set(k,e={a:Math.min(a,b),b:Math.max(a,b),opp:[]});e.opp.push(c);}}
+  for(const e of edges.values()){if(e.opp.length>2)return null;if(e.opp.length===1)locked[e.a]=locked[e.b]=1;}
+  const candidates=[];for(const e of edges.values()){const {a,b,opp}=e;if(locked[a]||locked[b]||opp.length!==2)continue;const p=a*8,q=b*8,d=Math.hypot(v[p]-v[q],v[p+1]-v[q+1],v[p+2]-v[q+2]);if(!Number.isFinite(d)||d<=0)continue;const na=Math.hypot(v[p+3],v[p+4],v[p+5]),nb=Math.hypot(v[q+3],v[q+4],v[q+5]);if(!(na>0&&nb>0))continue;const angle=Math.acos(Math.max(-1,Math.min(1,(v[p+3]*v[q+3]+v[p+4]*v[q+4]+v[p+5]*v[q+5])/(na*nb))));if(angle>Math.acos(.98))continue;
+   const common=[...adj[a]].filter(x=>adj[b].has(x));if(common.length!==2||!opp.every(x=>common.includes(x)))continue;
+   const ab=Math.max(error[a],error[b]+d),ba=Math.max(error[b],error[a]+d);const normalAB=Math.max(normalError[a],normalError[b]+angle),normalBA=Math.max(normalError[b],normalError[a]+angle),limit=Math.PI/12;if(normalAB>limit&&normalBA>limit)continue;const keepA=normalAB<=limit&&(normalBA>limit||ab<=ba);candidates.push({...e,keep:keepA?a:b,remove:keepA?b:a,cost:keepA?ab:ba,normalCost:keepA?normalAB:normalBA});
+  }
+  candidates.sort((a,b)=>a.cost-b.cost||a.a-b.a||a.b-b.b);const touched=new Uint8Array(n),remap=new Int32Array(n).fill(-1);let count=0;
+  for(const e of candidates){if(indices.length/3-count*2<=target)break;const {keep:k,remove:r,cost}=e;if(touched[k]||touched[r]||[...adj[k],...adj[r]].some(i=>touched[i]))continue;
+   let ok=true;for(const i of incident[r]){const tri=indices.slice(i,i+3);if(tri.includes(k))continue;const a=area(v,...tri),b=area(v,...tri.map(x=>x===r?k:x));if(Math.sign(b)!==sign||Math.abs(b)<Math.abs(a)*.05){ok=false;break;}}
+   if(!ok)continue;remap[r]=k;error[k]=cost;normalError[k]=e.normalCost;count++;touched[k]=touched[r]=1;for(const i of adj[k])touched[i]=1;for(const i of adj[r])touched[i]=1;
+  }
+  if(!count)break;const next=[];for(let i=0;i<indices.length;i+=3){const a=remap[indices[i]]<0?indices[i]:remap[indices[i]],b=remap[indices[i+1]]<0?indices[i+1]:remap[indices[i+1]],c=remap[indices[i+2]]<0?indices[i+2]:remap[indices[i+2]];if(a!==b&&b!==c&&a!==c)next.push(a,b,c);}indices=next;
+ }
+ if(indices.length>original.length*.75||!indices.length)return null;
+ const map=new Map(),verts=[],ix=new Uint16Array(indices.length);let maxError=0;
+ for(let i=0;i<indices.length;i++){const id=indices[i];if(!map.has(id)){map.set(id,map.size);verts.push(...v.subarray(id*8,id*8+8));maxError=Math.max(maxError,error[id]);}ix[i]=map.get(id);}
+ for(const e of error)maxError=Math.max(maxError,e);
+ const geometry={vertices:new Float32Array(verts),indices:ix,radius:g.radius};if(staticLODBytes(geometry)>=staticLODBytes(g)*.75||!(maxError>0))return null;
+ return {geometry,error:maxError};
+}
+// Upper bound on linear transform amplification using induced matrix norms.
+export function transformErrorScale(m){let one=0,inf=0;for(let i=0;i<3;i++){let row=0,col=0;for(let j=0;j<3;j++){row+=Math.abs(m[j*4+i]);col+=Math.abs(m[i*4+j]);}one=Math.max(one,col);inf=Math.max(inf,row);}return Math.sqrt(one*inf);}
+// Conservative perspective displacement estimate for the corresponding
+// geometry points, including off-axis projection and nearest view depth.
+export function projectedErrorPixels(error,transform,bounds,snapshot,verticalOnly=false){
+ if(!(error>0)||!(snapshot?.pixelScale>0)||!snapshot.forward||!snapshot.eye)return Infinity;
+ const e=error*transformErrorScale(transform),half=bounds.high.map((x,i)=>(x-bounds.low[i])*.5),center=bounds.low.map((x,i)=>x+half[i]-snapshot.eye[i]),f=snapshot.forward;
+ const depth=center.reduce((n,x,i)=>n+x*f[i],0),near=depth-half.reduce((n,x,i)=>n+x*Math.abs(f[i]),0);
+ if(!Number.isFinite(e)||!Number.isFinite(near)||near<=0)return Infinity;
+ const lateral=Math.hypot(...center.map((x,i)=>x-depth*f[i]))+Math.hypot(...half);
+ // Regular grids have a vertical displacement only. Project that vector
+ // directly rather than treating it as an arbitrary three-dimensional error.
+ let depthError=e,perpendicularError=e;if(verticalOnly){const axis=[transform[4],transform[5],transform[6]],along=axis.reduce((n,x,i)=>n+x*f[i],0);depthError=Math.abs(along)*error;perpendicularError=Math.hypot(...axis.map((x,i)=>x-along*f[i]))*error;}
+ return near>depthError?snapshot.pixelScale*(perpendicularError+lateral*depthError/near)/(near-depthError):Infinity;
+}
+export function useSimplifiedProxy(error,transform,bounds,snapshot,profile,wasProxy,verticalOnly=false){
+ const threshold=profile==='performance'?3:profile==='quality'?1:2;
+ return projectedErrorPixels(error,transform,bounds,snapshot,verticalOnly)<=threshold*(wasProxy?1.25:1);
+}
+
+// Regular heightfield LOD. The provider declares its sample lattice, not a
+// distance policy. All levels retain the entire outer edge (positions, normals,
+// UVs and edge segments), so adjacent regions may use independent levels.
+// A regular-grid recipe retains only the first-level cell mask, counts and
+// error. All levels share the original vertices; no cached variant meshes.
+function gentleCell(x,z,n,emit){const a=z*n+x,b=a+n,c=b+n,d=c+1,e=d+1,f=b+2,h=a+2,i=a+1;emit(a,b,i);emit(b,c,d);emit(d,e,f);emit(f,h,i);emit(b,d,i);emit(d,f,i);}
+function terrainTriangles(n,l,emit){const s=n-1;
+ if(l.mask){let k=0;for(let z=0;z<s;z+=2)for(let x=0;x<s;x+=2){if(l.mask[k++])gentleCell(x,z,n,emit);else for(let j=z;j<z+2;j++)for(let i=x;i<x+2;i++){const a=j*n+i;emit(a,a+n,a+1);emit(a+1,a+n,a+n+1);}}return;}
+ const stride=l.stride;for(let z=0;z<s;z+=stride)for(let x=0;x<s;x+=stride){const e=x+stride,f=z+stride,m=(z+stride/2)*n+x+stride/2,ring=[];
+  for(let j=z;j<f;j+=x===0?1:stride)ring.push(j*n+x);
+  for(let i=x;i<e;i+=f===s?1:stride)ring.push(f*n+i);
+  for(let j=f;j>z;j-=e===s?1:stride)ring.push(j*n+e);
+  for(let i=e;i>x;i-=z===0?1:stride)ring.push(z*n+i);
+  for(let i=0;i<ring.length;i++)emit(m,ring[i],ring[(i+1)%ring.length]);
+ }
+}
+export const terrainLevelBytes=l=>l.geometry?staticLODBytes(l.geometry):l.vertexCount*32+alignedBytes(l.indexCount*2);
+export function materializeHeightfieldLOD(g,l){
+ if(l.geometry)return l.geometry;
+ const n=g.gridSize,vertices=new Float32Array(l.vertexCount*8),indices=new Uint16Array(l.indexCount),map=new Uint32Array(n*n);let count=0,k=0;
+ const add=id=>{if(!map[id]){if(count>=l.vertexCount)throw Error('Terrain recipe vertex count mismatch');for(let j=0;j<8;j++)vertices[count*8+j]=g.vertices[id*8+j];map[id]=++count;}return map[id]-1;};
+ terrainTriangles(n,l,(a,b,c)=>{if(k+3>indices.length)throw Error('Terrain recipe index count mismatch');indices[k++]=add(a);indices[k++]=add(b);indices[k++]=add(c);});
+ if(count!==l.vertexCount||k!==indices.length)throw Error('Terrain recipe size mismatch');return {vertices,indices,radius:g.radius};
+}
+export function heightfieldLODs(g){
+ if(!g)return g;const n=g.gridSize,v=g.vertices,ix=g.indices,s=n-1;
+ if(!Number.isInteger(n)||n<5||n>129||s%4||!(v instanceof Float32Array)||v.length!==n*n*8||!(ix instanceof Uint16Array||ix instanceof Uint32Array)||ix.length!==s*s*6||!v.every(Number.isFinite))return g;
+ const dx=v[8]-v[0],dz=v[n*8+2]-v[2];if(!(dx>0&&dz>0))return g;
+ const low=[v[0],Infinity,v[2]],high=[v[s*8],-Infinity,v[s*n*8+2]];
+ // Require an exact regular XZ lattice, affine UVs and the documented
+ // diagonal convention. Unsupported layouts keep the original geometry.
+ let k=0;for(let z=0;z<n;z++)for(let x=0;x<n;x++){
+  const id=z*n+x,p=id*8;if(v[p]!==v[0]+x*dx||v[p+2]!==v[2]+z*dz)return g;
+  for(let u=6;u<8;u++){const e=v[u]+x*(v[8+u]-v[u])+z*(v[n*8+u]-v[u]);if(Math.abs(e-v[p+u])>1e-5*Math.max(1,Math.abs(e)))return g;}
+  low[1]=Math.min(low[1],v[p+1]);high[1]=Math.max(high[1],v[p+1]);
+  if(x<s&&z<s){const a=id,b=a+1,c=a+n,d=c+1;if(ix[k++]!==a||ix[k++]!==c||ix[k++]!==b||ix[k++]!==b||ix[k++]!==c||ix[k++]!==d)return g;}
+ }
+ const lods=[];let previous=ix.length;
+ const y=(x,z)=>v[(z*n+x)*8+1];
+ const fineHeight=(x,z)=>{const i=Math.max(0,Math.min(s-1,Math.floor(x))),j=Math.max(0,Math.min(s-1,Math.floor(z))),u=x-i,w=z-j,a=y(i,j),b=y(i+1,j),c=y(i,j+1),d=y(i+1,j+1);return u+w<=1?a+(b-a)*u+(c-a)*w:d+(c-d)*(1-u)+(b-d)*(1-w);};
+ const triangleError=(ai,bi,ci)=>{const a=[ai%n,Math.floor(ai/n)],b=[bi%n,Math.floor(bi/n)],c=[ci%n,Math.floor(ci/n)],[ax,az]=a,[bx,bz]=b,[cx,cz]=c,ay=y(ax,az),by=y(bx,bz)-ay,cy=y(cx,cz)-ay,ux=bx-ax,uz=bz-az,wx=cx-ax,wz=cz-az,det=ux*wz-uz*wx;let error=0;
+  // The height difference is affine on each intersection of a coarse and
+  // fine triangle. Its extrema occur at fine vertices inside the coarse
+  // triangle or at crossings of coarse edges with x/z/x+z grid lines.
+  const gx=(by*wz-cy*uz)/det,gz=(ux*cy-wx*by)/det;
+  for(let z=Math.min(az,bz,cz);z<=Math.max(az,bz,cz);z++)for(let x=Math.min(ax,bx,cx);x<=Math.max(ax,bx,cx);x++){const px=x-ax,pz=z-az,u=(px*wz-pz*wx)/det,w=(ux*pz-uz*px)/det;if(u>=-1e-10&&w>=-1e-10&&u+w<=1+1e-10)error=Math.max(error,Math.abs(y(x,z)-(ay+gx*px+gz*pz)));}
+  for(const [p,q] of [[a,b],[b,c],[c,a]]){const ex=q[0]-p[0],ez=q[1]-p[1],h=y(p[0],p[1]),dh=y(q[0],q[1])-h;for(const [start,delta] of [[p[0],ex],[p[1],ez],[p[0]+p[1],ex+ez]]){for(let k=Math.min(start,start+delta)+1;k<Math.max(start,start+delta);k++){const t=(k-start)/delta;error=Math.max(error,Math.abs(fineHeight(p[0]+ex*t,p[1]+ez*t)-(h+dh*t)));}}}return error;
+ };
+ // Count vertices without duplicating their attributes or retaining indices.
+ // For the gentle level the error is already known from the selected cells.
+ const build=(recipe,knownError)=>{const seen=new Uint8Array(n*n);let vertexCount=0,indexCount=0,error=knownError??0;const mark=id=>{if(!seen[id]){seen[id]=1;vertexCount++;}};
+  terrainTriangles(n,recipe,(a,b,c)=>{if(knownError===undefined)error=Math.max(error,triangleError(a,b,c));mark(a);mark(b);mark(c);indexCount+=3;});
+  const l={...recipe,vertexCount,indexCount,error:Math.max(error+1e-7,lods.at(-1)?.error??0)};
+  if(indexCount>=previous||terrainLevelBytes(l)>=staticLODBytes(g))return;previous=indexCount;lods.push(l);
+ };
+ // Gentle first level: remove centers from the lowest-error 3/4 of the
+ // 2x2 blocks, preserving every block edge.
+ const cells=[];for(let z=0;z<s;z+=2)for(let x=0;x<s;x+=2){let error=0;gentleCell(x,z,n,(a,b,c)=>{error=Math.max(error,triangleError(a,b,c));});cells.push({id:cells.length,error});}
+ cells.sort((a,b)=>a.error-b.error);const count=Math.floor(cells.length*.75),mask=new Uint8Array(cells.length);for(let k=0;k<count;k++)mask[cells[k].id]=1;
+ build({mask},count?cells[count-1].error:0);
+ for(const stride of [2,4])build({stride});
+ return lods.length?{...g,heightfieldLOD:{low,high,lods}}:g;
+}
+
+=== src/streaming/static-assets.js ===
+import {geometryBounds} from '../renderer/geometry.js';
+import {releaseStaticMesh} from '../gpu/resources.js';
+import {VisualChunkJobs} from './chunk-jobs.js';
+import {partitionStaticGeometry} from './static-partition.js';
+import {staticLODBytes} from '../gpu/resource-policy.js';
+import {useSimplifiedProxy} from './simplified-pages.js';
+import {pageTree,prepareExactHLOD,useExactProxy} from './hierarchical-pages.js';
+import {StreamingVisibility,worldBounds,boundsDistance2,classifyStreamingBounds,requestPriority,cameraReach} from './visibility-priority.js';
+const MiB=1048576;
+function groupPages(pages){const groups=new Map();for(const p of pages){const key=p.group??p;let list=groups.get(key);if(!list)groups.set(key,list=[]);list.push(p);}return groups;}
+export class StaticAssetStreaming{
+ constructor(renderer,world,procedural){this.r=renderer;this.world=world;this.procedural=procedural;this.visibility=procedural?.visibility??new StreamingVisibility(renderer,world);this.assets=new Set();this.sources=new Set();this.resident=new Map();this.bytes=0;this.sourceBytes=0;this.loaded=0;this.unloaded=0;this.failures=0;this.lastError=null;this.jobs=null;this.closed=false;this.preparing=false;this.dirty=true;this.candidates=[];this.plans=[];this.plansByPage=new Map();this.hlodEnabled=true;this.simplifiedEnabled=true;this.lastMs=0;this.uploadedBytes=0;this.partitionWorkers=0;this.partitionFallbacks=0;this.transitionBlocked=0;this.transitions=0;this.cacheHits=0;this.cacheExpired=0;this.cacheEvicted=0;this.nextCacheExpiry=Infinity;}
+ cpuBudget(){return this.r.resourcePolicy.streamingSourceBudget(this.procedural?.sourceBytes??0);}
+ budget(){return this.r.resourcePolicy.streamingBudget(this.bytes,this.procedural?.bytes??0);}
+ async prepare(geometry,options={},signal){
+  signal?.throwIfAborted();
+  if(this.closed)throw Error('Static asset streaming closed');if(this.preparing||geometry.uv2)return {geometry};const limit=this.cpuBudget()-this.sourceBytes;
+  if(staticLODBytes(geometry)>limit||geometry.indices.length/3<(options.minTriangles??8192))return {geometry};
+  this.preparing=true;try{let result;
+   if(typeof Worker==='function'){
+    if(!this.jobs)this.jobs=new VisualChunkJobs({module:new URL('./static-partition.js',import.meta.url),exportName:'prepareStaticPartition',resolve:x=>x,workers:1,maxBytes:Math.max(1,this.cpuBudget())});
+    if(!this.jobs.unavailable){const input={geometry,options};const transfer=[...new Set([geometry.vertices.buffer,geometry.indices.buffer])];result=(await this.jobs.submit(0,0,{chunkSize:1,input,transfer,maxBytes:limit,signal})).payload;this.partitionWorkers++;}
+   }
+   if(!result){if(staticLODBytes(geometry)>MiB)return {geometry};this.partitionFallbacks++;let partition=partitionStaticGeometry(geometry,{...options,maxBytes:limit});if(partition&&options.hlod!==false)partition=prepareExactHLOD(partition,limit);result={partition,geometry};}
+   signal?.throwIfAborted();if(this.closed)throw Error('Static asset streaming closed');if(!result.partition)return {geometry:result.geometry};const p=result.partition;
+   const asset={...p,detailBytes:p.bytes,bytes:p.sourceBytes??p.bytes,tree:p.tree??pageTree(p.pages),refs:0,proxies:[]};
+   for(const page of asset.pages){page.asset=asset;page.bytes=staticLODBytes(page.geometry);page.users=new Map();page.mesh=null;}
+   for(const descriptor of p.groups??[]){const children=descriptor.ids.map(id=>asset.pages[id]),proxy={...descriptor,asset,users:new Map(),mesh:null,proxy:true};const group={children,proxy};proxy.group=group;delete proxy.simplified;for(const page of children)page.group=group;asset.proxies.push(proxy);if(descriptor.simplified){const simplified={...descriptor.simplified,asset,users:new Map(),mesh:null,proxy:true,group};group.simplified=simplified;asset.proxies.push(simplified);}}
+   delete asset.groups;this.assets.add(asset);this.sourceBytes+=asset.bytes;return {asset};
+  }finally{this.preparing=false;}}
+ // UV2 geometry is kept whole; splitting or HLOD could invalidate its charts.
+ prepareWhole(geometry,atlases){
+  if(this.closed||!geometry?.uv2)return null;
+  const detailBytes=staticLODBytes(geometry),bytes=detailBytes+[...atlases].reduce((n,a)=>n+a.rgb.byteLength,0);
+  if(detailBytes>Math.min(8*MiB,Math.floor(this.r.resourcePolicy.plan.trackedTarget/32))||bytes>this.cpuBudget()-this.sourceBytes)return null;
+  const {low,high}=geometryBounds(geometry);
+  const page={geometry,low,high,bytes:detailBytes,users:new Map(),mesh:null};
+  const asset={pages:[page],proxies:[],refs:0,detailBytes,bytes,tree:{low,high,id:0},atlases};page.asset=asset;
+  for(const a of atlases)a.assetRefs=(a.assetRefs??0)+1;
+  this.assets.add(asset);this.sourceBytes+=bytes;return asset;
+ }
+ discard(asset){if(!asset||asset.refs||!this.assets.delete(asset))return;this.sourceBytes-=asset.bytes;for(const a of asset.atlases??[])if(--a.assetRefs===0)a.rgb=null;asset.atlases?.clear();for(const page of [...asset.pages,...asset.proxies]){this.release(page);page.geometry=null;page.group=null;}asset.pages.length=0;asset.proxies.length=0;asset.tree=null;this.dirty=true;}
+ register(actant,asset,config){if(this.closed||!this.assets.has(asset))throw Error('Invalid streamed static asset');const s={actant,asset,config,leaves:new Map(),wanted:new Map(),activePages:new Set(),version:-1,active:false};asset.refs++;this.sources.add(s);this.dirty=true;return s;}
+ detach(page,s,retain=false){const e=page.users.get(s);if(!e)return;e.destroy();page.users.delete(s);s.activePages.delete(page);
+  const atlas=s.config.lightmap?.atlas,group=page.lightmaps?.get(atlas);
+  if(group&&--group.refs===0){this.procedural.releaseLightmaps(group);page.lightmaps.delete(atlas);}
+  if(!retain&&!page.users.size)this.release(page);}
+ release(page){if(!page.mesh)return;for(const s of page.users.keys())this.detach(page,s,true);const mesh=page.mesh;releaseStaticMesh(this.r,mesh);this.bytes-=page.bytes;this.resident.delete(page);page.mesh=null;this.unloaded++;}
+ // Map values are deadlines for unreferenced GPU pages, zero for admitted pages.
+ // Never retain another representation of active coverage at its expense.
+ evictCached(required=Infinity){let freed=0;if(required<=0)return freed;for(const [page,until] of this.resident){if(!until)continue;this.release(page);this.cacheEvicted++;freed+=page.bytes;if(freed>=required)break;}if(freed)this.dirty=true;return freed;}
+ expireCache(now){if(now<this.nextCacheExpiry)return;this.nextCacheExpiry=Infinity;for(const [page,until] of this.resident){if(!until)continue;if(until<=now){this.release(page);this.cacheExpired++;this.dirty=true;}else this.nextCacheExpiry=Math.min(this.nextCacheExpiry,until);}}
+ unregister(s){if(!this.sources.delete(s))return;for(const [page,until] of this.resident)if(until&&page.asset===s.asset)this.release(page);for(const page of s.activePages)this.detach(page,s);s.wanted.clear();s.leaves.clear();s.asset.refs--;this.discard(s.asset);this.dirty=true;this.plans=[];this.plansByPage.clear();if(!this.sources.size){this.candidates=[];this.accepted?.clear();this.cursor=0;this.lastEye=null;}}
+ attach(page,s){if(page.users.has(s)||!s.actant.active)return;const e=this.world.createActant(page.proxy?(page.geometricError>0?'HLOD simplified proxy':'HLOD exact proxy'):'Streamed geometry');let group,created=false;
+  const {lightmap,...config}=s.config;
+  try{
+   if(lightmap){page.lightmaps??=new Map();group=page.lightmaps.get(lightmap.atlas);if(!group){group={owner:{},atlases:new Map(),variants:new Map(),materials:[],fallbacks:0,sourceBytes:0,refs:0};page.lightmaps.set(lightmap.atlas,group);created=true;}
+    try{config.material=this.procedural.regionalMaterial(s.config,group,0);}
+    catch(error){this.failures++;this.lastError=String(error.message??error);if(created){this.procedural.releaseLightmaps(group);page.lightmaps.delete(lightmap.atlas);group=null;created=false;}}
+   }
+   s.actant.addChild(e);e.addComponent('render',{...config,mesh:page.mesh,lod:false,impostor:false,mobility:'static'});
+   if(lightmap&&config.material!==s.config.material)this.r.setLightmapChart(e,lightmap.rect,lightmap.matrix);
+   page.users.set(s,e);s.activePages.add(page);if(group)group.refs++;
+  }catch(err){e.destroy();if(created){this.procedural.releaseLightmaps(group);page.lightmaps.delete(lightmap.atlas);}throw err;}
+ }
+ select(s,transform,eye,reach,snapshot,profile){
+  const leaves=new Map();const visit=node=>{const b=worldBounds(node,transform),d=boundsDistance2(b,eye);if(d>reach*reach*1.21)return;if(node.id!==undefined){const page=s.asset.pages[node.id];if(d<=reach*reach||s.leaves.has(page)){const hint=classifyStreamingBounds(snapshot,b);leaves.set(page,{d,hint,priority:requestPriority(d,hint)});}}else{visit(node.left);visit(node.right);}};visit(s.asset.tree);
+  const wanted=new Map(leaves);for(const exact of this.hlodEnabled?s.asset.proxies:[]){const group=exact.group;if(exact!==group.proxy)continue;let proxy=exact;if(!group.children.every(p=>leaves.has(p)))continue;const bounds=worldBounds(proxy,transform),d=boundsDistance2(bounds,eye);if(!useExactProxy(bounds,d,snapshot?.pixelScale,profile,s.wanted.has(exact)||s.wanted.has(group.simplified)))continue;if(this.simplifiedEnabled&&group.simplified&&useSimplifiedProxy(group.simplified.geometricError,transform,bounds,snapshot,profile,s.wanted.has(group.simplified)))proxy=group.simplified;for(const p of group.children)wanted.delete(p);const hint=classifyStreamingBounds(snapshot,bounds);wanted.set(proxy,{d,hint,priority:requestPriority(d,hint)});}
+  s.leaves=leaves;s.wanted=wanted;
+ }
+ // Reserve both representations only during a transition; preserve old coverage
+ // until every requested replacement is ready. If overlap does not fit, keep old.
+ replan(cap,eye,reach,now){
+  this.dirty=false;this.lastBudget=cap;this.transitionBlocked=0;const tasks=[];const accepted=new Set(),entries=new Map();let bytes=0;
+  for(const s of this.sources){const groups=groupPages(s.wanted.keys()),old=groupPages(s.activePages);for(const [key,target] of groups){const current=old.get(key)??[];tasks.push({s,target,current,d:Math.min(...target.map(p=>s.wanted.get(p).d)),transition:current.length>0&&(current.find(p=>p.proxy)!==target.find(p=>p.proxy))});}}
+  // Cached procedural tiles cannot displace requested imported coverage.
+  const demand=new Set();let requestedBytes=0;for(const task of tasks)for(const page of task.target)if(!demand.has(page)){demand.add(page);requestedBytes+=page.bytes;}
+  if(requestedBytes>cap){this.procedural?.evictCached(requestedBytes-cap);cap=this.budget();this.lastBudget=cap;}
+  tasks.sort((a,b)=>a.d-b.d);this.plans=[];
+  const fits=list=>bytes+[...new Set(list)].reduce((n,p)=>n+(accepted.has(p)?0:p.bytes),0)<=cap;
+  const reserve=p=>{if(!accepted.has(p)){accepted.add(p);bytes+=p.bytes;}};
+  const add=(p,s)=>{reserve(p);const v=s.wanted.get(p);let e=entries.get(p);if(!e)entries.set(p,e={page:p,...v});else{if(v.priority<e.priority||v.priority===e.priority&&v.hint<e.hint){e.priority=v.priority;e.hint=v.hint;}e.d=Math.min(e.d,v.d);}};
+  // First budget the stable visible coverage. Only spend remaining headroom
+  // on overlap; an early transition must not evict later existing groups.
+  const deferred=[];
+  for(const task of tasks){const {s,target,current,transition}=task;
+   if(transition&&fits(current)){for(const p of current)reserve(p);const plan={...task,target:[],fallback:true};this.plans.push(plan);deferred.push({plan,target});continue;}
+   const allowed=[];for(const p of target.sort((a,b)=>s.wanted.get(a).d-s.wanted.get(b).d))if(fits([p])){add(p,s);allowed.push(p);}
+   this.plans.push({...task,target:allowed,transition:false});if(transition)this.transitionBlocked++;
+  }
+  for(const {plan,target} of deferred){if(fits(target)){for(const p of target)add(p,plan.s);plan.target=target;plan.fallback=false;}else this.transitionBlocked++;}
+  const retainBySource=new Map();for(const plan of this.plans){let keep=retainBySource.get(plan.s);if(!keep)retainBySource.set(plan.s,keep=new Set());for(const p of plan.target)keep.add(p);if(plan.transition||plan.fallback)for(const p of plan.current)keep.add(p);}
+  // Cache only spatial exits just beyond the existing 10% distance hysteresis.
+  // A pure frustum/occlusion hint is never a reason to detach a shadow caster.
+  const cacheable=new Set();
+  for(const s of this.sources)for(const p of s.activePages)if(!retainBySource.get(s)?.has(p)){
+   if(s.actant.active&&!s.wanted.has(p)&&!demand.has(p)&&!p.proxy){const d=boundsDistance2(worldBounds(p,s.actant.transform.update()),eye);if(d>reach*reach*1.21&&d<=reach*reach*1.5625)cacheable.add(p);}
+   this.detach(p,s,true);
+  }
+  let coldBytes=0;const ttl=this.r.resourcePolicy.streamingCacheTTL(),coldCap=Math.min(Math.max(0,cap-bytes),this.lastCacheBudget=this.r.resourcePolicy.streamingCacheBudget());
+  this.nextCacheExpiry=Infinity;
+  for(const [page,previous] of this.resident){
+   if(accepted.has(page)){if(previous){this.cacheHits++;this.resident.set(page,0);}continue;}
+   const until=previous||(cacheable.has(page)?now+ttl:0);
+   if(ttl>0&&until>now&&!page.users.size&&!demand.has(page)&&coldBytes+page.bytes<=coldCap){this.resident.set(page,until);coldBytes+=page.bytes;this.nextCacheExpiry=Math.min(this.nextCacheExpiry,until);}
+   else{if(previous)this.cacheEvicted++;this.release(page);}
+  }
+  this.plansByPage.clear();for(const plan of this.plans)for(const page of plan.target){let list=this.plansByPage.get(page);if(!list)this.plansByPage.set(page,list=[]);list.push(plan);}
+  this.accepted=accepted;this.candidates=[...entries.values()].sort((a,b)=>a.priority-b.priority||a.d-b.d);this.cursor=0;this.syncAttachments();
+ }
+ syncAttachments(plans=this.plans){for(const plan of plans){const {s,target,current,transition,fallback}=plan;if(fallback||!s.actant.active||transition&&!target.every(p=>p.mesh))continue;
+  const attached=[];try{for(const p of target)if(p.mesh&&!p.users.has(s)){this.attach(p,s);attached.push(p);}}
+  catch(error){for(const p of attached)this.detach(p,s,true);this.failures++;this.lastError=String(error.message??error);continue;}
+  if(transition){for(const p of current)if(!target.includes(p))this.detach(p,s,true);plan.transition=false;plan.current=[];this.transitions++;this.dirty=true;}
+ }}
+ update(camera,{allowUpload=true,now=performance.now()}={}){if(this.closed||!this.sources.size)return false;const begin=performance.now();try{
+  this.expireCache(now);
+  for(const s of this.sources){if(s.actant.destroyed)this.unregister(s);else if(!s.actant.active&&s.active)for(const [page,until] of this.resident)if(until&&page.asset===s.asset)this.release(page);}
+  if(!this.sources.size)return false;const reach=cameraReach(camera?.getComponent('camera'),this.r);if(!camera?.active||!reach){if(this.lastCacheBudget!==this.r.resourcePolicy.streamingCacheBudget()||this.bytes>this.budget())this.evictCached();return false;}
+  const m=camera.transform.update(),eye=[m[12],m[13],m[14]];
+  if(this.lastEye&&Math.hypot(eye[0]-this.lastEye[0],eye[1]-this.lastEye[1],eye[2]-this.lastEye[2])>reach)this.evictCached();this.lastEye=eye;
+  const snapshot=this.visibility.snapshot(camera),profile=this.r.lod?.adaptiveProfile??this.r.resourcePolicy.plan.lodProfile,signature=eye.join(',')+','+reach+','+(snapshot?.revision??0)+','+profile+','+this.hlodEnabled+','+this.simplifiedEnabled,changed=signature!==this.signature;this.signature=signature;
+  for(const s of this.sources){const active=s.actant.active,transform=s.actant.transform.update(),version=s.actant.transform.version;if(!changed&&version===s.version&&active===s.active)continue;s.version=version;s.active=active;this.dirty=true;if(active)this.select(s,transform,eye,reach,snapshot,profile);else{s.wanted.clear();s.leaves.clear();}}
+  const cap=this.budget();if(this.dirty||cap!==this.lastBudget||this.lastCacheBudget!==this.r.resourcePolicy.streamingCacheBudget())this.replan(cap,eye,reach,now);
+  if(!allowUpload)return false;while(this.cursor<this.candidates.length){const e=this.candidates[this.cursor++],page=e.page;if(page.mesh)continue;if(this.bytes+page.bytes>this.budget()){this.dirty=true;break;}
+   try{page.mesh=this.r.createMesh(page.geometry,{rigidGLB:true});page.mesh.boundsCenter=page.low.map((v,i)=>(v+page.high[i])*.5);page.mesh.boundsRadius=Math.hypot(...page.high.map((v,i)=>(v-page.low[i])*.5));this.resident.set(page,0);this.bytes+=page.bytes;this.loaded++;this.uploadedBytes+=page.bytes;this.syncAttachments(this.plansByPage.get(page)??[]);}catch(error){this.release(page);this.failures++;this.lastError=String(error.message??error);}return true;
+  }return false;
+ }finally{this.lastMs=performance.now()-begin;}}
+ retryFailed(){this.failures=0;this.lastError=null;this.dirty=true;}
+ meshesFor(sources){return [...new Set(sources.flatMap(s=>[...s.activePages].map(p=>p.mesh)))];}
+ report(){const pages=[...this.resident.keys()],proxies=pages.filter(p=>p.proxy),all=[...this.assets];const atlases=new Set();let fallbackReceivers=0,cachedPages=0,cachedBytes=0;for(const p of pages){if(this.resident.get(p)>0){cachedPages++;cachedBytes+=p.bytes;}for(const group of p.lightmaps?.values()??[])for(const h of group.atlases.values())if(h)atlases.add(h);for(const [s,e] of p.users)if(s.config.lightmap&&!e.getComponent('render')?.material.lightmap)fallbackReceivers++;}return {lightmaps:{residentAtlases:atlases.size,residentBytes:[...atlases].reduce((n,h)=>n+h.bytes,0),fallbackReceivers},assets:this.assets.size,sources:this.sources.size,totalPages:all.reduce((n,a)=>n+a.pages.length,0),detailSourceBytes:all.reduce((n,a)=>n+a.detailBytes,0),sourceBytes:this.sourceBytes,sourceBudget:this.cpuBudget(),residentPages:this.resident.size,cache:{pages:cachedPages,bytes:cachedBytes,budgetBytes:this.r.resourcePolicy.streamingCacheBudget(),hits:this.cacheHits,expired:this.cacheExpired,evicted:this.cacheEvicted,ttlMs:this.r.resourcePolicy.streamingCacheTTL()},geometryBytes:this.bytes,geometryBudget:this.budget(),residentTriangles:pages.reduce((n,p)=>n+p.geometry.indices.length/3,0),desiredPages:this.accepted?.size??0,loadedPages:this.loaded,unloadedPages:this.unloaded,uploadedBytes:this.uploadedBytes,failures:this.failures,lastError:this.lastError,partitionWorkers:this.partitionWorkers,partitionFallbacks:this.partitionFallbacks,hlod:{simplifiedSourceBytes:all.reduce((n,a)=>n+(a.simplifiedSourceBytes??0),0),simplifiedProxies:all.reduce((n,a)=>n+a.proxies.filter(p=>p.geometricError>0).length,0),residentSimplifiedProxies:proxies.filter(p=>p.geometricError>0).length,activeSimplifiedInstances:proxies.filter(p=>p.geometricError>0).reduce((n,p)=>n+p.users.size,0),availableProxies:all.reduce((n,a)=>n+a.proxies.length,0),residentProxies:proxies.length,proxySourceBytes:all.reduce((n,a)=>n+(a.proxySourceBytes??0),0),transitions:this.transitions,transitionBlocked:this.transitionBlocked,activeProxyInstances:proxies.reduce((n,p)=>n+p.users.size,0),activeRenderPages:[...this.sources].reduce((n,s)=>n+s.activePages.size,0),activeTriangles:[...this.sources].reduce((n,s)=>n+[...s.activePages].reduce((q,p)=>q+p.geometry.indices.length/3,0),0)},priority:{outside:this.candidates.filter(e=>e.hint===1).length,occluded:this.candidates.filter(e=>e.hint===2).length,occluderScans:this.visibility.scanCount},updateMs:this.lastMs};}
+ close(){this.closed=true;this.jobs?.close();for(const s of [...this.sources])this.unregister(s);for(const a of [...this.assets])this.discard(a);this.candidates=[];this.plans=[];this.plansByPage.clear();this.accepted?.clear();}
+}
+
+=== src/streaming/static-partition.js ===
+// Exact triangle partitioning: no simplification, clipping, welding or material changes.
+// Retain all eight vertex attributes; each triangle belongs to exactly one page.
+import {geometryBounds} from '../renderer/geometry.js';
+import {staticLODBytes} from '../gpu/resource-policy.js';
+import {prepareExactHLOD} from './hierarchical-pages.js';
+export function partitionStaticGeometry(g,{minTriangles=8192,minExtent=0,pageTriangles=null,maxPages=512,maxBytes=32*1048576}={}){
+ const {vertices:v,indices:ix}=g,n=ix.length/3;
+ // Keep at least two spatial groups and reserve page slots for bucket rounding.
+ // A page uses Uint16 indices even when none of its vertices are shared.
+ pageTriangles??=Math.max(2048,Math.ceil(n/Math.max(1,Math.floor(maxPages/2))));
+ if(g.uv2||!Number.isSafeInteger(minTriangles)||minTriangles<1||!Number.isFinite(minExtent)||minExtent<0||!Number.isSafeInteger(pageTriangles)||pageTriangles<1||pageTriangles>21845||!Number.isSafeInteger(maxPages)||maxPages<2||maxPages>512||!Number.isFinite(maxBytes)||maxBytes<=0||n<minTriangles||!Number.isInteger(n)||n>maxPages*pageTriangles||staticLODBytes(g)>maxBytes)return null;
+ const {low:lo,high:hi}=geometryBounds(g);
+ const extent=Math.max(...hi.map((x,a)=>x-lo[a]));if(!Number.isFinite(extent)||extent<=0||extent<minExtent)return null;
+ // Grid resolution follows complexity, not a particular demo or world name.
+ const cell=Math.max(minExtent/4,extent/Math.max(2,Math.ceil(Math.cbrt(n/pageTriangles))*2));
+ const buckets=new Map();for(let i=0;i<ix.length;i+=3){const a=ix[i]*8,b=ix[i+1]*8,c=ix[i+2]*8;const k=[0,1,2].map(j=>Math.floor(((v[a+j]+v[b+j]+v[c+j])/3-lo[j])/cell)).join(',');let bucket=buckets.get(k);if(!bucket)buckets.set(k,bucket=[]);bucket.push(i);if(buckets.size>maxPages)return null;}
+ if(buckets.size<2)return null;
+ let bytes=0;const pages=[];
+ for(const bucket of buckets.values())for(let start=0;start<bucket.length;start+=pageTriangles){
+  const map=new Map(),indices=new Uint16Array(Math.min(pageTriangles,bucket.length-start)*3),old=[];let cursor=0;
+  const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+  for(let j=start;j<Math.min(start+pageTriangles,bucket.length);j++)for(let k=0;k<3;k++){const id=ix[bucket[j]+k];let index=map.get(id);if(index===undefined){index=old.length;old.push(id);map.set(id,index);for(let a=0;a<3;a++){low[a]=Math.min(low[a],v[id*8+a]);high[a]=Math.max(high[a],v[id*8+a]);}}indices[cursor++]=index;}
+  // Keep original coordinates bit-for-bit. Bounds are independent of renderer's origin sphere.
+  const vertices=new Float32Array(old.length*8);let radius=0;for(let i=0;i<old.length;i++){const offset=old[i]*8;vertices.set(v.subarray(offset,offset+8),i*8);radius=Math.max(radius,Math.hypot(v[offset],v[offset+1],v[offset+2]));}
+  const geometry={vertices,indices,radius};bytes+=staticLODBytes(geometry);if(pages.length>=maxPages||bytes>maxBytes||bytes>staticLODBytes(g)*1.5)return null;pages.push({geometry,low,high});
+ }
+ return {pages,bytes,triangles:n};
+}
+export function prepareStaticPartition(_x,_z,{maxBytes,input}){const result=partitionStaticGeometry(input.geometry,{...input.options,maxBytes});return result?{partition:input.options?.hlod===false?result:prepareExactHLOD(result,maxBytes,{simplify:input.options?.simplifiedHLOD!==false})}:{geometry:input.geometry};}
+
+=== src/streaming/visibility-priority.js ===
+import { cameraViewTarget } from '../core/camera.js';
+import {lookAt,perspective,multiply,frustumPlanes} from '../core/math.js';
+import {boxOcclusionCone,sphereOccludedByBoxCones} from '../renderer/box-occlusion.js';
+import {canOcclude,depthSourceEnabled} from '../renderer/material-policy.js';
+// Streaming visibility is deliberately a scheduling hint, not a residency veto.
+// Bounded CPU work, no GPU readback, no new depth targets, no physics decisions.
+export const StreamingHint=Object.freeze({visible:0,outside:1,occluded:2});
+export const requestPriority=(distanceSquared,hint)=>distanceSquared*(hint===2?4:hint===1?2:1);
+// Conservative frustum corner reach shared by both visual sources.
+export function cameraReach(c,r){
+ const fov=c?.fov??60,far=c?.far,aspect=Math.max(1,(r.width||1)/(r.height||1));
+ if(!c?.enabled||!Number.isFinite(far)||far<=0||!Number.isFinite(fov)||fov<=0||fov>=180)return 0;
+ const tan=Math.tan(fov*Math.PI/360),reach=far*Math.hypot(1,tan,tan*aspect);return Number.isFinite(reach)?reach:0;
+}
+export {worldBounds} from '../core/math.js';
+export function boundsDistance2(b,p){let d=0;for(let a=0;a<3;a++){const delta=Math.max(b.low[a]-p[a],p[a]-b.high[a],0);d+=delta*delta;}return d;}
+function validBounds(b){return b?.low?.length===3&&b?.high?.length===3&&b.low.every((v,i)=>Number.isFinite(v)&&Number.isFinite(b.high[i])&&v<=b.high[i]);}
+export function classifyStreamingBounds(snapshot,b){
+ if(!snapshot?.planes||!validBounds(b))return StreamingHint.visible;
+ const {planes,eye,cones}=snapshot,d=boundsDistance2(b,eye),radius=Math.hypot(...b.high.map((v,i)=>(v-b.low[i])*.5));
+ // Keep imminent/near objects at normal priority even if behind camera.
+ if(d<=radius*radius)return StreamingHint.visible;
+ for(let i=0;i<24;i+=4){let x=planes[i+3],margin=1e-5;for(let a=0;a<3;a++){const n=planes[i+a],p=n>=0?b.high[a]:b.low[a];x+=n*p;margin+=Math.abs(n*p)*1e-5;}if(x < -margin)return StreamingHint.outside;}
+ if(snapshot.cells?.containsHiddenBounds(eye,b))return StreamingHint.occluded;
+ if(cones.length){const m=new Float64Array(16);for(let a=0;a<3;a++)m[12+a]=(b.low[a]+b.high[a])*.5;if(sphereOccludedByBoxCones(cones,m,radius))return StreamingHint.occluded;}
+ return StreamingHint.visible;
+}
+export function chunkDirectionHint(snapshot,x,z,size){
+ if(!snapshot?.planes)return 0;const {eye,forward}=snapshot,h=Math.hypot(forward[0],forward[2]);if(h<.25)return 0;
+ const dx=(x+.5)*size-eye[0],dz=(z+.5)*size-eye[2],radius=size*Math.SQRT1_2;
+ if(Math.hypot(dx,dz)<=size*2)return 0;
+ // Unknown height: only a coarse horizontal back-facing hint. Never claim occlusion.
+ return dx*forward[0]+dz*forward[2] < -radius*h ? StreamingHint.outside:0;
+}
+export function sameBoxCones(a,b){
+ if(a===b)return true;
+ if(!a||!b||a.length!==b.length)return false;
+ for(let i=0;i<a.length;i++){
+  const x=a[i],y=b[i];
+  if(x.axis!==y.axis||x.sign!==y.sign||x.distance!==y.distance||x.pixelScale!==y.pixelScale||x.eye.length!==y.eye.length||x.sides.length!==y.sides.length)return false;
+  for(let j=0;j<x.eye.length;j++)if(x.eye[j]!==y.eye[j])return false;
+  for(let j=0;j<x.sides.length;j++){
+   if(x.sides[j].length!==y.sides[j].length)return false;
+   for(let k=0;k<x.sides[j].length;k++)if(x.sides[j][k]!==y.sides[j][k])return false;
+  }
+ }
+ return true;
+}
+export class StreamingVisibility{
+ constructor(renderer,world){this.r=renderer;this.world=world;this.revision=0;this.scanCount=0;this.lastScan=-Infinity;this.cached=null;this.occluderCandidates=[];}
+ snapshot(camera,now=performance.now()){
+  const c=camera?.getComponent('camera');if(!camera?.active||!c?.enabled)return null;
+  const m=camera.transform.update(),eye=[m[12],m[13],m[14]],target=Array.from(cameraViewTarget(camera,m)),fov=c.fov??60,near=c.near??.1,far=c.far??1000,width=this.r.width||1,height=this.r.height||1,enabled=this.r.culling!==false,occlusion=enabled&&this.r.occlusion?.enabled===true;
+  const forward=target.map((v,i)=>v-eye[i]),length=Math.hypot(...forward);if(!eye.every(Number.isFinite)||!target.every(Number.isFinite)||!Number.isFinite(length)||!length||!Number.isFinite(fov)||fov<=0||fov>=180||!Number.isFinite(near)||!Number.isFinite(far)||near<=0||far<=near||width<=0||height<=0)return null;
+  const cells=occlusion?this.r.occlusion.cells:null;
+  const sig=[...eye,...target,fov,near,far,width,height,enabled,occlusion,cells?.generation,cells?.current?.row.length].join(',');const changed=this.cached?.signature!==sig;
+  if(!changed&&(!occlusion||now-this.lastScan<100))return this.cached;
+  const planes=enabled?frustumPlanes(multiply(perspective(fov*Math.PI/180,width/height,near,far),lookAt(eye,target))):null,pixelScale=height/(2*Math.tan(fov*Math.PI/360));const cones=[];
+  if(occlusion&&planes){
+   const valid=item=>item.enabled&&item.actant.active&&item.mesh?.solidBox&&this.r.meshes.has(item.mesh)&&this.r.materials.has(item.material)&&depthSourceEnabled(this.r,item)&&canOcclude(item)&&!item.material.customPipeline;
+   if(now-this.lastScan>=100||!this.cached?.occlusion){this.lastScan=now;this.occluderCandidates=[];let visited=0;for(const item of this.world.components.get('render')??[]){if(++visited>128||this.occluderCandidates.length>=8)break;if(valid(item))this.occluderCandidates.push(item);}this.scanCount++;}
+   for(const item of this.occluderCandidates){if(!valid(item))continue;const cone=boxOcclusionCone(item.actant.transform.update(),eye,planes,pixelScale);if(cone)cones.push(cone);}
+  }else this.occluderCandidates=[];
+  if(!changed&&sameBoxCones(this.cached?.cones,cones))return this.cached;
+  return this.cached={signature:sig,occlusion,cells,revision:++this.revision,planes,eye,forward:forward.map(v=>v/length),cones,pixelScale};
+ }
+}
+

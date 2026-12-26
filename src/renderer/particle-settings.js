@@ -1,13 +1,15 @@
+import {fixedProcessField} from '../gpu/resource-policy.js';
 import {effectLOD} from './wind.js';
 
 const vector=(v,n,min=-1e4,max=1e4)=>{
  if(!v||v.length!==n||!Array.from(v).every(x=>Number.isFinite(x)&&x>=min&&x<=max))throw Error('Invalid particle vector');return Array.from(v);
 };
 export function particleSettings(o={}){
- const {count=1024,lifetime=2,size=.05,seed=1,velocity=[0,1,0],spread=[1,1,1],acceleration=[0,-1,0],windResponse=0,windLOD='auto',particleLOD='auto',color=[1,.6,.2,.7]}=o;
+ const {processPreset=fixedProcessField.value,count=1024,lifetime=2,size=.05,seed=1,velocity=[0,1,0],spread=[1,1,1],acceleration=[0,-1,0],windResponse=0,windLOD='auto',particleLOD='auto',color=[1,.6,.2,.7]}=o;
+ if(!fixedProcessField.options.includes(processPreset))throw Error('Invalid particle process preset');
  if(!Number.isSafeInteger(count)||count<0||count>1000000||!Number.isFinite(lifetime)||lifetime<.001||lifetime>3600||!Number.isFinite(size)||size<=0||size>1000||!Number.isSafeInteger(seed)||seed<0||seed>16777215||!Number.isFinite(windResponse)||windResponse<0||windResponse>10)throw Error('Invalid particle settings');
  const rgba=vector(color,4,0,64);if(rgba[3]>1)throw Error('Invalid particle alpha');
- return {count,lifetime,size,seed,windResponse,windLOD:effectLOD(windLOD),particleLOD:effectLOD(particleLOD),velocity:vector(velocity,3),spread:vector(spread,3,0),acceleration:vector(acceleration,3),color:rgba};
+ return {processPreset,count,lifetime,size,seed,windResponse,windLOD:effectLOD(windLOD),particleLOD:effectLOD(particleLOD),velocity:vector(velocity,3),spread:vector(spread,3,0),acceleration:vector(acceleration,3),color:rgba};
 }
 
 // Inherited authored presets. Each uses the same bounded analytical emitter.
@@ -32,8 +34,8 @@ export const vfxPresetNames=Object.freeze(Object.keys(presets));
 export const vfxDefaultPreset='fire';
 export const vfxStyles=Object.freeze({flame:4,smoke:5,glow:6,streak:7});
 export function vfxSettings(options={}){
- const preset=options.preset??vfxDefaultPreset;
- if(!Object.hasOwn(presets,preset))throw Error('Invalid VFX preset');
- const defaults=presets[preset];
- return {...particleSettings({...defaults,...options}),preset,style:defaults.style};
+ const effectPreset=options.effectPreset??vfxDefaultPreset;
+ if(!Object.hasOwn(presets,effectPreset))throw Error('Invalid VFX preset');
+ const defaults=presets[effectPreset];
+ return {...particleSettings({...defaults,...options}),effectPreset,style:defaults.style};
 }

@@ -7,7 +7,7 @@ import {Clock} from './clock.js';
 import {ScriptSystem,registerModuleScripts} from './scripts.js';
 import {Physics,physicsGridRangeBytes} from '../physics/physics.js';
 import {ParallelContacts} from '../physics/parallel-contacts.js';
-import {AnimationSystem} from '../animation/animator.js';
+import {AnimationSystem,animationPresets} from '../animation/animator.js';
 import {continuousPoseClip,validLocalPose} from '../animation/pose.js';
 import {stepSimulation,simulationSystems} from './simulation-step.js';
 import {cameraViewTarget,updateCameraController} from './camera.js';
@@ -457,8 +457,13 @@ export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
                 return clock.current;
             }
         };
-        const animationPreset=message.options?.animationPreset;
-        if(animationPreset!==undefined){if(!['performance','balanced','realistic'].includes(animationPreset))throw Error('Invalid animation preset');engine.animation.preset=animationPreset;}
+        const processPreset = message.options?.processPreset;
+        if (processPreset !== undefined) {
+            if (typeof processPreset !== 'string' || !Object.hasOwn(animationPresets, processPreset)) {
+                throw Error('Invalid animation process preset');
+            }
+            engine.animation.processPreset = processPreset;
+        }
         if(systems.physics&&createContactWorker&&message.options?.parallelContactAdmission){
             engine.physics.parallelContacts=new ParallelContacts(message.options.parallelContactAdmission,createContactWorker);
         }

@@ -13,21 +13,21 @@ import {gaussianProjectWGSL} from '../src/renderer/gaussian-splat.js';
 import {WindField,WIND_WORDS} from '../src/renderer/wind.js';
 import {World} from '../src/core/world.js';
 
-const policy=quality=>({plan:{animationPreset:quality}});
+const policy=quality=>({plan:{processPreset:quality}});
 
-test('scene v2 environment defaults and quality overrides remain backward compatible',()=>{
+test('scene v2 environment defaults and processing overrides remain independent',()=>{
  const defaults=sceneSettings().environment;
  assert.equal(defaults.atmosphere.cycleEnabled,false);
  assert.equal(defaults.atmosphere.timeOfDay,12);
  assert.equal(defaults.atmosphere.dayDurationSeconds,600);
- assert.equal(defaults.wind.qualityPreset,'global');
+ assert.equal(defaults.wind.processPreset,'global');
  assert.equal(defaults.wind.weatherInfluence,.5);
  assert.equal(createSceneComponent('render').mobility,'static');
- for(const qualityPreset of ['global','performance','balanced','realistic']){
-  const settings=sceneSettings({environment:{atmosphere:{qualityPreset},weather:{qualityPreset},wind:{qualityPreset}}});
-  assert.equal(settings.environment.wind.qualityPreset,qualityPreset);
-  assert.equal(settings.environment.weather.qualityPreset,qualityPreset);
-  assert.equal(settings.environment.atmosphere.qualityPreset,qualityPreset);
+ for(const processPreset of ['global','performance','balanced','realistic']){
+  const settings=sceneSettings({environment:{atmosphere:{processPreset},weather:{processPreset},wind:{processPreset}}});
+  assert.equal(settings.environment.wind.processPreset,processPreset);
+  assert.equal(settings.environment.weather.processPreset,processPreset);
+  assert.equal(settings.environment.atmosphere.processPreset,processPreset);
  }
  assert.throws(()=>sceneSettings({environment:{wind:{weatherInfluence:2}}}));
  assert.throws(()=>sceneSettings({environment:{atmosphere:{timeOfDay:25}}}));
@@ -68,7 +68,7 @@ test('Camera packs both distance fog and weather fog simultaneously without over
 });
 
 test('day/night advances by authoritative time, preserves fixed hour and reuses sky sunlight',()=>{
- const settings={enabled:true,cycleEnabled:true,sunSource:'manual',timeOfDay:12,dayDurationSeconds:600,sunAzimuth:0,qualityPreset:'global'};
+ const settings={enabled:true,cycleEnabled:true,sunSource:'manual',timeOfDay:12,dayDurationSeconds:600,sunAzimuth:0,processPreset:'global'};
  const scratch={hour:0,direction:[0,0,0],color:[0,0,0],intensity:0};
  const noon=dayNightSun(settings,0,scratch);
  assert.equal(noon,scratch);
@@ -137,8 +137,8 @@ test('wind quality follows global policy; prepare reuses GPU data, frame and zon
  wind.refreshQuality(policy('realistic'));
  wind.prepare(1);
  assert.equal(wind.gpuData[11],0);
- wind.configure({qualityPreset:'balanced'});
+ wind.configure({processPreset:'balanced'});
  assert.equal(wind.quality,'balanced');
- assert.throws(()=>wind.configure({qualityPreset:'invalid'}));
- assert.equal(wind.settings.qualityPreset,'balanced');
+ assert.throws(()=>wind.configure({processPreset:'invalid'}));
+ assert.equal(wind.settings.processPreset,'balanced');
 });

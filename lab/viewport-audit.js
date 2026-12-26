@@ -47,7 +47,7 @@ async function expandedLayout(css){
 // A separate camera looks at an off-scene fixture, so occlusion cannot explain savings.
 async function auditDistanceLOD(engine){
     const r=engine.renderer;
-    const previous={profile:r.lod.profile,mode:r.lod.mode,enabled:r.lod.enabled,
+    const previous={processPreset:r.lod.processPreset,mode:r.lod.mode,enabled:r.lod.enabled,
         errorPixels:r.lod.manualErrorPixels,thresholds:r.lod.manualThresholds,
         impostor:r.lod.manualImpostor,occlusion:r.occlusion.enabled,impostors:r.impostors.enabled,debug:r.lod.debug};
     let actor,camera,mesh,levels=[],sharedActors=[];
@@ -76,7 +76,7 @@ async function auditDistanceLOD(engine){
         // probes from earlier profiles cannot assert which LOD should be selected.
         const thresholdsFor=()=>r.lod.effectiveThresholds(mesh.lod);
         const sample=async(profile,pixels,target=[0,10000,0])=>{
-            r.lod.configure({profile,mode:'auto'});
+            r.lod.configure({processPreset:profile,mode:'auto'});
             const thresholds=thresholdsFor();
             camera.transform.setPosition(0,10000,transitionDepth(mesh.radius,r.height,60,pixels));
             camera.updateComponent('camera',{target});
@@ -84,7 +84,7 @@ async function auditDistanceLOD(engine){
             return {profile,pixels,thresholds,triangles:g.submittedTriangles,saved:g.lodTrianglesSaved,
                 lodInstances:g.lodInstances,impostors:g.impostorInstances};
         };
-        r.lod.configure({profile:'performance',mode:'auto'});
+        r.lod.configure({processPreset:'performance',mode:'auto'});
         const effective=r.lod.effectiveThresholds(mesh.lod);
         const pixels=[effective[0]*1.2,(effective[0]+effective[1])/2,effective[1]*.5];
         const progression=[];
@@ -105,7 +105,7 @@ async function auditDistanceLOD(engine){
         // profile, then approach the object again to verify mesh restoration.
         const transitions=[];
         for(const profile of ['quality','balanced','performance']){
-            r.lod.configure({profile,mode:'auto'});
+            r.lod.configure({processPreset:profile,mode:'auto'});
             const boundary=r.lod.effectiveThresholds(r.impostors.spec({mesh,material,items:[actor],impostorEligible:1})).at(-1);
             const near=await sample(profile,boundary*1.05);
             const far=await sample(profile,boundary*.95);
@@ -118,7 +118,7 @@ async function auditDistanceLOD(engine){
         // Three independent Actants share exactly the same GPU mesh and material.
         // Verify the GPU selects their LODs independently, then swap their depths.
         actor.transform.setPosition(10000,10000,0);
-        r.lod.configure({profile:'performance',mode:'auto'});
+        r.lod.configure({processPreset:'performance',mode:'auto'});
         const sizes=[1080,675,40];
         for(let index=0;index<3;index++){
             const instance=engine.createActant(`Shared LOD instance ${index}`);
@@ -189,7 +189,7 @@ async function auditDistanceLOD(engine){
         actor?.destroy();camera?.destroy();
         if(mesh){for(const child of levels)releaseStaticMesh(r,child);releaseStaticMesh(r,mesh);}
         r.lod.enabled=previous.enabled;
-        r.lod.configure({profile:previous.profile,mode:previous.mode,
+        r.lod.configure({processPreset:previous.processPreset,mode:previous.mode,
             thresholds:previous.thresholds,impostor:previous.impostor,errorPixels:previous.errorPixels});
         r.occlusion.enabled=previous.occlusion;r.impostors.enabled=previous.impostors;r.lod.debug=previous.debug;
     }
@@ -309,7 +309,7 @@ export async function auditViewport(){
             realtime.hiZ&&revealed.occlusionRejected===0&&revealed.submittedTriangles===baseline.submittedTriangles;
         // Admit all automatic candidates so the selection budget cannot hide a
         // redundant depth source. The explicit wall contributes one source.
-        Object.assign(doc.settings.occlusion,{automaticOccluders:true,processing:'manual',
+        Object.assign(doc.settings.occlusion,{automaticOccluders:true,processPreset:'manual',
             maxOccluders:1024,minCoverage:0,adaptive:false});
         mode('hybrid');
         await game.editActant(wall,{position:[0,0,6]});

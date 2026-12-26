@@ -2,7 +2,7 @@ import {CAMERA_TYPE,fogWGSL} from './fog.js';
 import {shadowSampling} from './shaders.js';
 import {buf,makeGroup} from '../gpu/bindings.js';
 import {sphereVisible,frustumPlanes,matrixScaleBound} from '../core/math.js';
-import {resolveQualityPreset} from '../gpu/resource-policy.js';
+import {resolveProcessPreset} from '../gpu/resource-policy.js';
 import {SPLAT_WORDS,SPLAT_DISTANCE_LEVELS,SPLAT_ANTIALIAS_FLAG} from '../assets/gaussian-splat.js';
 import {gaussianSplatSettings,splatModelMatrix} from './gaussian-splat-settings.js';
 import {gaussianSortWGSL,splatRadixStages,encodeSplatRadix,SPLAT_RADIX_GROUP,SPLAT_RADIX_BINS} from './gaussian-radix.js';
@@ -293,10 +293,10 @@ export class GaussianSplatRenderer{
  }
  prepare(time){const r=this.r,s=this.stats;Object.assign(s,{splatAssets:this.assets.size,splatRegistered:0,splatCandidates:0,splatAdmitted:0,splatPages:0,splatVisiblePages:0,splatPlannedPages:0,splatBudgetCoarsened:0,splatBudgetOmittedPages:0,splatDraws:0,splatShadowDraws:0,splatDispatches:0,splatUploadBytes:0,splatSourceBytes:this.sourceBytes,splatCPUBytes:0,splatStreamPending:0,splatStreamResidentPages:0,splatBudget:0,splatGPUCapacity:0,splatSortRecords:0});this.count=0;
   if(!this.pipeline||!this.assets.size){this.invalidateShadow(null);return;}this.wanted.clear();
-  const profile=resolveQualityPreset('global',r.resourcePolicy),actors=[],pages=[],eye=r.cameraF.subarray(16,19),planes=r.culling?r.cameraF.subarray(20,44):null,pixelScale=r.height*Math.abs(r.proj[5]);
+  const profile=resolveProcessPreset('global',r.resourcePolicy),actors=[],pages=[],eye=r.cameraF.subarray(16,19),planes=r.culling?r.cameraF.subarray(20,44):null,pixelScale=r.height*Math.abs(r.proj[5]);
   for(const c of r.world.query('gaussianSplat')){const settings=gaussianSplatSettings(c);if(!settings.asset)continue;const asset=this.assets.get(settings.asset);if(!asset)throw Error('Unloaded Gaussian asset '+settings.asset);const world=c.actant.transform.update(),m=splatModelMatrix(world,settings.sourceAxes,this.splatMatrices.get(c));
    if(m!==world&&!this.splatMatrices.has(c))this.splatMatrices.set(c,m);
-   const index=actors.length,quality=settings.qualityPreset==='global'?profile:settings.qualityPreset;
+   const index=actors.length,quality=settings.processPreset==='global'?profile:settings.processPreset;
    actors.push({c,m,settings,quality});s.splatRegistered+=asset.count;
    const visible=selectSplatPages(asset.pages,m,eye,planes,pixelScale,quality,settings.lod,settings.windResponse);
    for(const item of visible)pages.push({...item,index,asset,lod:settings.lod});

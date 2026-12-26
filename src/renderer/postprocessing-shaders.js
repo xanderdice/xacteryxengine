@@ -1,8 +1,8 @@
 // All post passes share the fullscreen vertex and uniform contract. HDR is linear.
-export const POST_UNIFORM_BYTES=208;
+export const POST_UNIFORM_BYTES=240;
 export const postCommon = /* wgsl */ `
 struct Post { exposure:f32, mode:u32, gamma:u32, flags:u32,
- projection:vec4f, effects:vec4f, lens:vec4f, flare:vec4f, flareColor:vec4f, options:vec4f, adaptation:vec4f, grading:vec4f, optics:vec4f, lutMin:vec4f, lutScale:vec4f, gi:vec4f }
+ projection:vec4f, effects:vec4f, lens:vec4f, flare:vec4f, flareColor:vec4f, options:vec4f, adaptation:vec4f, grading:vec4f, optics:vec4f, lutMin:vec4f, lutScale:vec4f, gi:vec4f, halation:vec4f, halationTint:vec4f }
 struct Out { @builtin(position) pos:vec4f, @location(0) uv:vec2f }
 @vertex fn vs(@builtin(vertex_index) i:u32)->Out {
  let points=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
@@ -132,8 +132,7 @@ export const brightWGSL=postCommon+exposureWGSL+/* wgsl */`
 @group(0) @binding(3) var<storage,read> eye:Eye;
 fn extract(c:vec3f)->vec3f {
  let color=clamp(c,vec3f(0),vec3f(60000));
- // Classic soft threshold or thresholdless HDR scatter (energy-conscious mix at composition).
- if(post.lens.w>0.5){return color;}
+ // Both lens modes extract only HDR energy above the soft threshold.
  let lum=max(color.r,max(color.g,color.b))*effectiveExposure(eye,post);
  let threshold=max(post.effects.z,.0001);let knee=threshold*.5;
  let soft=clamp(lum-threshold+knee,0.0,2.0*knee);
@@ -156,6 +155,25 @@ fn blur(uv:vec2f,axis:vec2f)->vec3f {
  c+=(textureSampleLevel(source,smp,uv+off*1.384615,0).rgb+textureSampleLevel(source,smp,uv-off*1.384615,0).rgb)*.316216;
  c+=(textureSampleLevel(source,smp,uv+off*3.230769,0).rgb+textureSampleLevel(source,smp,uv-off*3.230769,0).rgb)*.070270;
  return c;
+}
+@group(0) @binding(4) var coarse:texture_2d<f32>;
+@fragment fn downsample(v:Out)->@location(0) vec4f {
+ let step=1.0/vec2f(textureDimensions(source));
+ var c=textureSampleLevel(source,smp,v.uv,0).rgb*4.0;
+ c+=textureSampleLevel(source,smp,v.uv+step,0).rgb;
+ c+=textureSampleLevel(source,smp,v.uv-step,0).rgb;
+ c+=textureSampleLevel(source,smp,v.uv+step*vec2f(-1,1),0).rgb;
+ c+=textureSampleLevel(source,smp,v.uv+step*vec2f(1,-1),0).rgb;
+ return vec4f(c*.125,1);
+}
+@fragment fn upsample(v:Out)->@location(0) vec4f {
+ let step=1.0/vec2f(textureDimensions(coarse));
+ var c=textureSampleLevel(coarse,smp,v.uv,0).rgb*4.0;
+ c+=textureSampleLevel(coarse,smp,v.uv+step,0).rgb;
+ c+=textureSampleLevel(coarse,smp,v.uv-step,0).rgb;
+ c+=textureSampleLevel(coarse,smp,v.uv+step*vec2f(-1,1),0).rgb;
+ c+=textureSampleLevel(coarse,smp,v.uv+step*vec2f(1,-1),0).rgb;
+ return vec4f(textureSampleLevel(source,smp,v.uv,0).rgb*.5+c*.0625,1);
 }
 @fragment fn horizontal(v:Out)->@location(0) vec4f{return vec4f(blur(v.uv,vec2f(post.optics.x,0)),1);}
 @fragment fn vertical(v:Out)->@location(0) vec4f{return vec4f(blur(v.uv,vec2f(0,post.optics.x)),1);}
@@ -288,7 +306,55 @@ fn ghost(uv:vec2f,center:vec2f,radius:f32)->f32 {
   c+=bounce;
  }
  if((post.flags&${VOLUME_FLAG}u)!=0u){c+=depthAwareRadiance(volumeMap,v.uv,true);}
- if((post.flags&2u)!=0u){let b=textureSampleLevel(bloomMap,smp,v.uv,0).rgb;if(post.lens.w>.5){c=mix(c,b,clamp(post.effects.w,0.0,1.0));}else{c+=b*post.effects.w;}}
+ if((post.flags&2u)!=0u){
+  let radius=clamp(post.optics.x,0.5,2.5);
+  // Apply radius at composition: upsample cannot read post without changing its auto bind layout.
+  let bloomStep=(radius-1.0)*2.0/vec2f(textureDimensions(depth));
+  var b=textureSampleLevel(bloomMap,smp,v.uv,0).rgb;
+  if(abs(radius-1.0)>0.001){
+   b=(b*4.0+textureSampleLevel(bloomMap,smp,clamp(v.uv+bloomStep,vec2f(0),vec2f(1)),0).rgb
+     +textureSampleLevel(bloomMap,smp,clamp(v.uv-bloomStep,vec2f(0),vec2f(1)),0).rgb
+     +textureSampleLevel(bloomMap,smp,clamp(v.uv+bloomStep*vec2f(-1,1),vec2f(0),vec2f(1)),0).rgb
+     +textureSampleLevel(bloomMap,smp,clamp(v.uv+bloomStep*vec2f(1,-1),vec2f(0),vec2f(1)),0).rgb)*0.125;
+  }
+  let bloomEnergy=select(post.effects.w,post.effects.w/(1.0+post.effects.w*0.35),post.lens.w>0.5)*2.5;
+  c+=b*bloomEnergy;
+  if(post.halation.x>0.0||post.halation.y>0.0){
+   let dims=textureDimensions(depth);
+   let centerDepth=textureLoad(depth,pixel(v.uv,dims),0);
+   if(centerDepth<0.999){
+    let centerLum=max(c.r,max(c.g,c.b));
+    let pixelStep=1.0/vec2f(dims);
+    let offsets=array<vec2f,8>(vec2f(1,0),vec2f(-1,0),vec2f(0,1),vec2f(0,-1),vec2f(1,1),vec2f(-1,1),vec2f(1,-1),vec2f(-1,-1));
+    var wrapRadiance=vec3f(0.0);
+    var haloRadiance=vec3f(0.0);
+    var silhouetteMask=0.0;
+    var edgeMask=0.0;
+    for(var i=0u;i<8u;i++){
+     let ring=select(2.0,5.0,i>=4u);
+     let uv=clamp(v.uv+offsets[i]*pixelStep*ring,vec2f(0),vec2f(1));
+     let otherDepth=textureLoad(depth,pixel(uv,dims),0);
+     let farther=otherDepth>centerDepth+0.0003;
+     if(farther){
+      let separation=otherDepth-centerDepth;
+      let mask=select(smoothstep(0.0003,0.015,separation),1.0,otherDepth>=0.999);
+      let bgRadiance=clamp(textureSampleLevel(hdr,smp,uv,0).rgb,vec3f(0.0),vec3f(32.0))+textureSampleLevel(bloomMap,smp,uv,0).rgb;
+      let excess=max(bgRadiance-vec3f(centerLum),vec3f(0.0));
+      wrapRadiance+=bgRadiance*mask;
+      haloRadiance+=excess*mask;
+      silhouetteMask+=mask;
+      edgeMask=max(edgeMask,mask);
+     }
+    }
+    let samplesHit=max(silhouetteMask,1.0);
+    wrapRadiance/=samplesHit;
+    haloRadiance/=samplesHit;
+    let silhouette=clamp(silhouetteMask/3.0,0.0,1.0);
+    c+=wrapRadiance*silhouette*post.halation.y*0.55;
+    c+=haloRadiance*edgeMask*post.halation.x*0.75*post.halationTint.rgb;
+   }
+  }
+ }
  if((post.flags&4u)!=0u){c+=textureSampleLevel(streakMap,smp,v.uv,0).rgb*post.lens.x;}
  if((post.flags&8u)!=0u){let visibility=textureLoad(flareMap,vec2i(0),0).r;if(visibility>0.0){let source=post.flare.xy;let axis=vec2f(.5)-source;
   let flare=ghost(v.uv,source,.065)*.5+ghost(v.uv,source+axis*1.55,.09)*.23+ghost(v.uv,source+axis*2.25,.045)*.15;

@@ -6,7 +6,9 @@ Build 3D browser games and interactive websites with **JavaScript, WebGPU and WG
 
 [Quick start](#quick-start) · [First scene in JavaScript](#first-scene-in-javascript) · [Editor guide](docs/EDITOR.md) · [API](docs/API.md) · [Performance test](#webgpu-occlusion-test) · [Changelog](CHANGELOG.md)
 
-**0.10.130 · Pre-1.0** · No npm packages to install for the core build.
+**0.10.131 · Pre-1.0** · No npm packages to install for the core build.
+
+**Scene contract change in 0.10.131.** Scalable systems use `processPreset` and inherit project quality through `global`. Use `weatherPreset` for weather, `visualPreset` for atmosphere and `effectPreset` for particle and volume styles. AO and bloom are now groups under `rendering`. Update older scene documents and scripts before loading them. The engine does not translate retired names. See the [preset examples and schema](src/manual.md#processing-and-content-presets).
 
 ## Quick start
 
@@ -108,7 +110,7 @@ Read [AGENTS.md](AGENTS.md) before making changes. Only the project owner edits 
 
 ## License
 
-The 0.10.130 source distribution includes no project-wide license grant. Contact the maintainer for permission before redistributing the engine or using it commercially. Bundled third-party components retain their own terms.
+The 0.10.131 source distribution includes no project-wide license grant. Contact the maintainer for permission before redistributing the engine or using it commercially. Bundled third-party components retain their own terms.
 
 
 ### Optional external GLB regression fixtures
@@ -145,7 +147,7 @@ Extract the companion `xactora-test-assets.zip` **beside** the extracted engine 
 
 ```text
 parent/
-  xactora-engine-0.10.130/
+  xactora-engine-0.10.131/
   xactora-test-assets/
     editor/public/audits/assets/*.glb
     tests/fixtures/animated-robot.glb

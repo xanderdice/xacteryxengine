@@ -99,7 +99,7 @@ test('new component values are independent of other creations and Inspector hint
 });
 
 test('mixed preset axis edits use each inherited vector and clearing restores inheritance', () => {
-    const d = doc('particleSystem', {enabled:true, preset:'fire'}, {enabled:true, preset:'smoke'});
+    const d = doc('particleSystem', {enabled:true, effectPreset:'fire'}, {enabled:true, effectPreset:'smoke'});
     const components = () => Object.values(d.entities).map(node => node.components.particleSystem);
     const velocity = () => componentFields('particleSystem', components()).find(field => field.key === 'velocity');
     const before = velocity();

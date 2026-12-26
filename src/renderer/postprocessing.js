@@ -1,12 +1,12 @@
 import { TemporalAA } from './temporal-aa.js';
-import {fitsTrackedBudget,resolveQualityPreset} from '../gpu/resource-policy.js';
+import {fitsTrackedBudget,resolveProcessPreset} from '../gpu/resource-policy.js';
 import { screenFlags, SCREEN_FLAGS, SCREEN_AA, SCREEN_SHARP, screenWGSL } from './screen-filter.js';
 import { buf, makeGroup } from '../gpu/bindings.js';
 import { volumeWGSL, volumeDefaults, volumeQuality, packVolume, resolveSharedVolume, VOLUME_BYTES } from './volumetric.js';
 import { lutWGSL, postCommon, giWGSL, GI_FLAG, VOLUME_FLAG, POST_UNIFORM_BYTES, aoWGSL, brightWGSL, blurWGSL, visibilityWGSL, composeWGSL, basePostWGSL, adaptWGSL, POST_EXACT_TEXEL } from './postprocessing-shaders.js';
 import { ColorLUT, uploadLUT, parseCube } from './color-lut.js';
 import { half } from './environment.js';
-import { POST_PRESETS, applyPostPreset, streakStride, GI_PROFILES, giFields } from './post-presets.js';
+import { postEffectNames, applyPostPreset, streakStride, GI_PROFILES, giFields } from './post-presets.js';
 // Optional pipelines are initialized sequentially: every validation scope is
 // drained before opening the next one, and a failure leaves other effects intact.
 async function optionalPipeline(device,create){
@@ -20,6 +20,7 @@ async function optionalPipeline(device,create){
 const COMPOSE_FLAGS=255|GI_FLAG|VOLUME_FLAG;
 const modes={linear:0,none:0,reinhard:1,aces:2,neutral:3,agx:4};
 const clamp=(v,min,max,fallback=min)=>Number.isFinite(v)?Math.max(min,Math.min(max,v)):fallback;
+export function bloomLevelCount(quality){return quality==='high'?5:quality==='medium'?4:2;}
 export function postDimensions(width,height,divisor){return [Math.max(1,Math.ceil(width/divisor)),Math.max(1,Math.ceil(height/divisor))];}
 export function projectFlare(vp,position,directional=false){
  const [x,y,z]=position,w=directional?0:1;
@@ -34,18 +35,25 @@ export class PostProcessing {
   this.ao={enabled:false,mode:'ssao',quality:'low',radius:1,strength:.65};
   this.volumeAuthored=volumeDefaults;this.volume=volumeQuality(volumeDefaults,renderer.resourcePolicy);this.volumeData=new ArrayBuffer(VOLUME_BYTES);this.volumeF=new Float32Array(this.volumeData);this.volumeU=new Uint32Array(this.volumeData);this.sharedVolume={...volumeDefaults};
   this.gi=Object.fromEntries(Object.entries(giFields).map(([key,d])=>[key,d.value]));
-  this.bloom={enabled:false,mode:'classic',threshold:1,intensity:.18,quality:'low'};
+  this.bloom={enabled:false,mode:'classic',threshold:1,intensity:.18,quality:'low',halationIntensity:0,halationTint:[1,.45,.3],lightWrap:0};this.bloomLevels=0;this.bloomDownGroups=[];this.bloomUpGroups=[];
   this.streak={enabled:false,intensity:.16,length:5,quality:'low',threshold:1.2};
   this.flare={enabled:false,hdr:true,intensity:.75};
-  this.vignette={enabled:false,intensity:.2};this.autoExposure={enabled:false};this.grading={enabled:false};this.aa={enabled:false,mode:'spatial'};this.temporal=new TemporalAA(renderer);this.temporalPass=this.pass.bind(this);this.sharpen={enabled:false};this.lut=new ColorLUT(this.device,this.resources);applyPostPreset(this,'performance');this.lastAdaptTime=null;this.lastAdaptCamera=null;this.debug='none';this.targets=new Map();this.groups={};this.flags=0;this.drawCalls=0;
+  this.vignette={enabled:false,intensity:.2};this.autoExposure={enabled:false};this.grading={enabled:false};this.aa={enabled:false,mode:'spatial'};this.temporal=new TemporalAA(renderer);this.temporalPass=this.pass.bind(this);this.sharpen={enabled:false};this.lut=new ColorLUT(this.device,this.resources);applyPostPreset(this,'global');this.lastAdaptTime=null;this.lastAdaptCamera=null;this.debug='none';this.targets=new Map();this.groups={};this.flags=0;this.drawCalls=0;
   this.available=false;this.postBytes=0;this.lastUniform=null;this.data=new ArrayBuffer(POST_UNIFORM_BYTES);this.f=new Float32Array(this.data);this.u=new Uint32Array(this.data);
  }
- preset(name,effect=null){applyPostPreset(this,name,effect);return this;}
+ setProcessPreset(name,effect=null){applyPostPreset(this,name,effect);return this;}
  configureGI(settings){this.gi={...settings};this.refreshGI();}
- refreshGI(){const preset=resolveQualityPreset(this.gi.qualityPreset,this.r.resourcePolicy);if(preset!=='manual')Object.assign(this.gi,GI_PROFILES[preset]);}
+ refreshGI(){const preset=resolveProcessPreset(this.gi.processPreset,this.r.resourcePolicy);if(preset!=='manual')Object.assign(this.gi,GI_PROFILES[preset]);}
  configureVolume(settings){this.volumeAuthored={...settings};this.refreshVolume();}
  refreshVolume(){this.volume=volumeQuality(this.volumeAuthored,this.r.resourcePolicy);}
- refreshPresets(){this.refreshGI();this.refreshVolume();for(const key of Object.keys(POST_PRESETS.performance)){const preset=this[key].preset;if(preset==='global'||preset==='auto')applyPostPreset(this,preset,key);}}
+ refreshPresets() {
+  this.refreshGI();
+  this.refreshVolume();
+  for (const key of postEffectNames) {
+   const {processPreset} = this[key];
+   if (processPreset === 'global' || processPreset === 'auto') applyPostPreset(this, processPreset, key);
+  }
+ }
  async init(module){
   const d=this.device,r=this.resources;this.compileModule=module;this.buffer=r.buffer('post uniforms',POST_UNIFORM_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);this.sampler=d.createSampler({magFilter:'linear',minFilter:'linear'});
   const pipeline=(m,entryPoint='fs',format='rgba16float')=>d.createRenderPipelineAsync({layout:'auto',vertex:{module:m,entryPoint:'vs'},fragment:{module:m,entryPoint,targets:[{format}]},primitive:{topology:'triangle-list'}});
@@ -54,6 +62,7 @@ export class PostProcessing {
   try{
    const [ao,bright,blur,visibility,compose]=await Promise.all([[aoWGSL,'SSAO'],[brightWGSL,'HDR bloom extract'],[blurWGSL,'HDR blur'],[visibilityWGSL,'Lens flare visibility'],[composeWGSL,'HDR composition']].map(([code,label])=>module(code,label)));
    [this.aoPipeline,this.brightPipeline,this.horizontalPipeline,this.verticalPipeline,this.streakSeedPipeline,this.streakPipeline,this.visibilityPipeline,this.composePipeline]=await Promise.all([pipeline(ao,'fs','rg16float'),pipeline(bright),pipeline(blur,'horizontal'),pipeline(blur,'vertical'),pipeline(blur,'streakSeed'),pipeline(blur,'streak'),pipeline(visibility),pipeline(compose,'fs',this.r.format)]);
+   this.bloomDownPipeline=await pipeline(blur,'downsample');this.bloomUpPipeline=await pipeline(blur,'upsample');
    const adaptation=await module(adaptWGSL,'GPU eye adaptation');this.adaptPipeline=await d.createComputePipelineAsync({layout:'auto',compute:{module:adaptation,entryPoint:'adapt'}});
   }catch(e){error=e;}
   finally{const validation=await d.popErrorScope?.();if(validation&&!error)error=validation;}
@@ -117,7 +126,7 @@ export class PostProcessing {
   const gi=giRequested&&this.giSupported&&!this.giBudgetDenied;
   const weather=r.environment?.weather?.frame;
   const volumeSettings=this.sharedVolume;
-  const volumeRequested=active&&this.volumeSupported&&resolveSharedVolume(volumeSettings,this.volume,r.atmosphereMedium,weather,r.environment?.weather?.qualityPreset??'global',r.resourcePolicy);
+  const volumeRequested=active&&this.volumeSupported&&resolveSharedVolume(volumeSettings,this.volume,r.atmosphereMedium,weather,r.environment?.weather?.processPreset??'global',r.resourcePolicy);
   const [volumeW,volumeH]=volumeRequested?postDimensions(r.width,r.height,volumeSettings.resolutionDivisor):[0,0];
   const previousVolume=this.targets.get('volume'),volumeAdditional=(previousVolume?.w===volumeW&&previousVolume?.h===volumeH?0:volumeW*volumeH*8)+(this.volumeBuffer?0:VOLUME_BYTES);
   this.volumeBudgetDenied=!!(volumeRequested&&!fitsTrackedBudget(this.resources,r.resourcePolicy,volumeAdditional+(gi?giAdditional:0)));
@@ -134,16 +143,21 @@ export class PostProcessing {
   this.lastAdaptTime=adapt?now:null;this.lastAdaptCamera=adapt?camera:null;
   this.flags=Number(ao)|Number(bloom)*2|Number(streak)*4|Number(!!source)*8|Number(vignette)*16|Number(adapt)*32|Number(grading)*64|Number(useLut)*128|Number(gi)*GI_FLAG|Number(volume)*VOLUME_FLAG|screenFlags(this.temporal.active?null:this.aa,this.sharpen,active&&this.screenSupported&&this.debug==='none'&&!(gi&&this.gi.debug));this.drawCalls=0;this.dispatches=0;
   this.depthNeeded=!!(ao||source||gi||volume||this.temporal.active);const aoDiv=this.ao.quality==='high'?2:4,divisor=this.bloom.quality==='high'?2:4;
+  this.bloomLevels=bloom?bloomLevelCount(this.bloom.quality):0;
   const streakDiv=this.streak.quality==='high'?2:4;const sourceWidth=this.temporal.active?this.temporal.width:r.width,sourceHeight=this.temporal.active?this.temporal.height:r.height;
-  const resourceKey=`${sourceWidth}:${sourceHeight}:${this.flags&(15|GI_FLAG|VOLUME_FLAG|SCREEN_FLAGS)}:${r.width}:${r.height}:${aoDiv}:${divisor}:${streakDiv}:${gi?this.gi.resolutionDivisor:0}:${volume?volumeSettings.resolutionDivisor:0}`;
+  const resourceKey=`${sourceWidth}:${sourceHeight}:${this.flags&(15|GI_FLAG|VOLUME_FLAG|SCREEN_FLAGS)}:${r.width}:${r.height}:${aoDiv}:${divisor}:${this.bloomLevels}:${streakDiv}:${gi?this.gi.resolutionDivisor:0}:${volume?volumeSettings.resolutionDivisor:0}`;
   if(this.resourceKey!==resourceKey){
    this.resourceKey=null; // a partially rebuilt target set must never be treated as complete
    const wanted=new Set(),add=(name,w,h,format)=>{wanted.add(name);return this.target(name,w,h,format);};
    if(ao)add('ao',...postDimensions(r.width,r.height,aoDiv),'rg16float');
    if(gi)add('gi',giW,giH);
    if(volume)add('volume',volumeW,volumeH);
-   if(bloom){const size=postDimensions(r.width,r.height,divisor);add('bright',...size);add('blur',...size);}
-   if(streak){const size=postDimensions(r.width,r.height,streakDiv);if(!bloom||streakDiv!==divisor)add('streakScratch',...size);add('streak',...size);}
+   if(bloom){
+    let [w,h]=postDimensions(r.width,r.height,divisor);add('bright',w,h);
+    for(let i=1;i<this.bloomLevels;i++){w=Math.max(1,Math.ceil(w/2));h=Math.max(1,Math.ceil(h/2));add('bloom'+i,w,h);}
+    for(let i=this.bloomLevels-2;i>=0;i--){const source=i===0?this.targets.get('bright'):this.targets.get('bloom'+i);add('bloomUp'+i,source.w,source.h);}
+   }
+   if(streak){const size=postDimensions(r.width,r.height,streakDiv);add('streakScratch',...size);add('streak',...size);}
    if(source)add('visibility',1,1);
    if(this.flags&SCREEN_FLAGS)add('screen',sourceWidth,sourceHeight,r.format);
    for(const [name,t] of this.targets)if(!wanted.has(name)){this.resources.release(t.texture);this.targets.delete(name);this.dirty=true;}
@@ -166,6 +180,8 @@ export class PostProcessing {
   this.f.set([...(lut?.min??[0,0,0]),clamp(this.lut.intensity,0,1,.65)],40);
   this.f.set(lut?lut.max.map((v,i)=>1/(v-lut.min[i])):[1,1,1],44);
   this.f[47]=clamp(this.sharpen.intensity,0,1,.3);
+  this.f[52]=clamp(this.bloom.halationIntensity,0,2,0);this.f[53]=clamp(this.bloom.lightWrap,0,2,0);
+  this.f[56]=this.bloom.halationTint?.[0]??1;this.f[57]=this.bloom.halationTint?.[1]??.45;this.f[58]=this.bloom.halationTint?.[2]??.3;
   this.f.set([this.gi.radius,this.gi.intensity,this.gi.samples,Number(gi&&this.gi.debug)],48);
   if(!this.lastUniform||this.u.some((v,i)=>v!==this.lastUniform[i])){d.queue.writeBuffer(this.buffer,0,this.data);if(this.lastUniform)this.lastUniform.set(this.u);else this.lastUniform=this.u.slice();}
   const hdrView=this.temporal.outputView??r.hdrView;
@@ -183,10 +199,14 @@ export class PostProcessing {
    else{this.volumeShadowView=null;this.volumeLightBuffer=null;}
    if(adapt)g.adapt=makeGroup(d,this.adaptPipeline,0,[hdrView,uniform,buf(this.eye)]);
    if(bloom)g.bright=makeGroup(d,this.brightPipeline,0,[hdrView,s,uniform,buf(this.eye)]);
-   if(bloom){g.horizontal=makeGroup(d,this.horizontalPipeline,0,[view('bright'),s,uniform]);g.vertical=makeGroup(d,this.verticalPipeline,0,[view('blur'),s,uniform]);}
-   if(streak){g.streakSeed=makeGroup(d,this.streakSeedPipeline,0,[hdrView,s,uniform,buf(this.eye)]);g.streak=makeGroup(d,this.streakPipeline,0,[view(this.targets.has('streakScratch')?'streakScratch':'blur'),s,uniform]);}
+   if(bloom){
+    g.bloomDown=[];g.bloomUp=[];
+    for(let i=1;i<this.bloomLevels;i++)g.bloomDown.push(d.createBindGroup({layout:this.bloomDownPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:view(i===1?'bright':'bloom'+(i-1))},{binding:1,resource:s}]}));
+    for(let i=this.bloomLevels-2;i>=0;i--)g.bloomUp[i]=d.createBindGroup({layout:this.bloomUpPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:view(i===0?'bright':'bloom'+i)},{binding:1,resource:s},{binding:4,resource:view(i===this.bloomLevels-2?'bloom'+(i+1):'bloomUp'+(i+1))}]});
+   }
+   if(streak){g.streakSeed=makeGroup(d,this.streakSeedPipeline,0,[hdrView,s,uniform,buf(this.eye)]);g.streak=makeGroup(d,this.streakPipeline,0,[view('streakScratch'),s,uniform]);}
    if(source)g.visibility=makeGroup(d,this.visibilityPipeline,0,[r.depthView,uniform]);
-   if(this.flags&COMPOSE_FLAGS)g.compose=makeGroup(d,this.composePipeline,0,[hdrView,s,uniform,view('ao'),bloom?view('bright'):this.blackView,view('streak'),view('visibility'),r.depthView,buf(this.eye),lut.view,view('gi'),view('volume')]);
+   if(this.flags&COMPOSE_FLAGS)g.compose=makeGroup(d,this.composePipeline,0,[hdrView,s,uniform,view('ao'),bloom?view('bloomUp0'):this.blackView,view('streak'),view('visibility'),r.depthView,buf(this.eye),lut.view,view('gi'),view('volume')]);
    if(this.flags&SCREEN_FLAGS)g.screen=makeGroup(d,this.screenPipeline,0,[view('screen'),s,uniform]);
    this.groupCache.set(hdrView,g);
   }
@@ -199,9 +219,12 @@ export class PostProcessing {
   if(this.flags&GI_FLAG)run('Screen-space diffuse GI','gi',this.giPipeline,g.gi);
   if(this.flags&VOLUME_FLAG)run('Volumetric lighting','volume',this.volumePipeline,g.volume);
   if(this.flags&1)run(this.ao.mode==='horizon'?'Horizon AO reduced resolution':'SSAO reduced resolution','ao',this.aoPipeline,g.ao);
-  if(this.flags&4){run('Anamorphic dense seed',t.has('streakScratch')?'streakScratch':'blur',this.streakSeedPipeline,g.streakSeed);run('Anamorphic streak','streak',this.streakPipeline,g.streak);}
+  if(this.flags&4){run('Anamorphic dense seed','streakScratch',this.streakSeedPipeline,g.streakSeed);run('Anamorphic streak','streak',this.streakPipeline,g.streak);}
   if(this.flags&2)run('HDR bloom extraction','bright',this.brightPipeline,g.bright);
-  if(this.flags&2){run('Bloom horizontal','blur',this.horizontalPipeline,g.horizontal);run('Bloom vertical','bright',this.verticalPipeline,g.vertical);}
+  if(this.flags&2){
+   for(let i=1;i<this.bloomLevels;i++)this.pass(encoder,'HDR bloom downsample',this.bloomDownPipeline,g.bloomDown[i-1],t.get('bloom'+i).view);
+   for(let i=this.bloomLevels-2;i>=0;i--)this.pass(encoder,'HDR bloom upsample',this.bloomUpPipeline,g.bloomUp[i],t.get('bloomUp'+i).view);
+  }
   if(this.flags&8)run('Lens flare visibility','visibility',this.visibilityPipeline,g.visibility);
  }
  present(encoder,outputView=null){
@@ -288,7 +311,7 @@ export class PostProcessing {
    return {centerHalf:center,secondaryPeaks,asymmetryHalf:asymmetry,activeRows,width:w};
   }finally{for(const texture of owned)r.release(texture);}
  }
- async readTarget(name){if(name==='bloom'){if(!(this.flags&2))return null;name='bright';}const t=this.targets.get(name);return t?this.readTextureTarget(t):null;}
+ async readTarget(name){if(name==='bloom'){if(!(this.flags&2))return null;name='bloomUp0';}const t=this.targets.get(name);return t?this.readTextureTarget(t):null;}
  async readTextureTarget(t){
   const format=t.format??'rgba16float',channels=format==='rg16float'?2:4;
   const unorm=/^(rgba|bgra)8unorm(-srgb)?$/.test(format);

@@ -1,6 +1,7 @@
 import {engineAPI} from './engine-api.js';
 import {nodeDocument,insertNode} from './authoring.js';
 import {componentDefaults,componentFields,field,patchComponents} from './inspector.js';
+import {t} from './i18n.js';
 const {openProjectGame,sceneSettings,vfxPresetNames,volumePresetNames}=engineAPI;
 const types=Object.freeze({particleSystem:vfxPresetNames,volumeEffect:volumePresetNames});
 const ids={subject:'effects-subject',camera:'effects-camera'};
@@ -15,8 +16,8 @@ export function effectsPreviewDocument(type,component){
     return doc;
 }
 export class EffectsEditor {
-    constructor(host,{run,apply}){
-        this.host=host;this.run=run;this.apply=apply;this.get=id=>host.querySelector('#'+id);this.canvas=this.get('effectsCanvas');
+    constructor(host,{run,apply,openScene=null}){
+        this.host=host;this.run=run;this.apply=apply;this.openScene=openScene;this.get=id=>host.querySelector('#'+id);this.canvas=this.get('effectsCanvas');
         this.type='volumeEffect';this.component=componentDefaults(this.type);this.game=null;this.wantsPlaying=true;
         const action=(id,fn)=>this.get(id).onclick=()=>run(fn);
         action('effectsPlay',async()=>{this.wantsPlaying=true;await this.game?.play();});action('effectsPause',async()=>{this.wantsPlaying=false;await this.game?.pause();});
@@ -31,7 +32,23 @@ export class EffectsEditor {
         library.replaceChildren();fields.replaceChildren();
         for(const [type,names] of Object.entries(types)){
             const title=doc.createElement('h3');title.textContent=type;library.append(title);
-            for(const preset of names){const b=doc.createElement('button');b.type='button';b.textContent=preset;b.dataset.effectType=type;b.dataset.effectPreset=preset;b.setAttribute('aria-pressed',String(type===this.type&&preset===this.component.preset));b.onclick=()=>this.run(()=>this.change(type,{...componentDefaults(type),preset}));library.append(b);}
+            for (const effectPreset of names) {
+                const button = doc.createElement('button');
+                button.type = 'button';
+                button.textContent = effectPreset;
+                button.dataset.effectType = type;
+                button.dataset.effectPreset = effectPreset;
+                button.setAttribute('aria-pressed', String(type === this.type && effectPreset === this.component.effectPreset));
+                button.onclick = () => this.run(() => {
+                    const component = componentDefaults(type);
+                    component.effectPreset = effectPreset;
+                    if (type === this.type && this.component.processPreset !== undefined) {
+                        component.processPreset = this.component.processPreset;
+                    }
+                    return this.change(type, component);
+                });
+                library.append(button);
+            }
         }
         for(const f of componentFields(this.type,[this.component])){
             const {key,kind,values,hint,options,required}=f;
@@ -45,6 +62,14 @@ export class EffectsEditor {
                 kind, values, hint, effective:f.effective, unset, inherited:unset && hint !== undefined,
                 clear:required ? null : () => change(undefined)
             });
+        }
+        // Scene-owned atmospheric effects remain in the scene inspector; do not
+        // duplicate their state in the isolated particle/volume-effect preview.
+        if(this.openScene){
+            const button=doc.createElement('button');button.type='button';
+            button.textContent=t('Editar Bloom HDR y dispersión atmosférica');
+            button.onclick=()=>this.run(this.openScene);
+            fields.append(button);
         }
         this.get('effectsApply').disabled=!this.canApply;
     }

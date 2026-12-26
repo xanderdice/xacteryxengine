@@ -13,8 +13,8 @@ export function registerSimulationScripts(scripts){
             else if(this.attributes.change==='component')this.actant.addComponent('audioSource');
             else if(this.attributes.change==='particleSystem'){
                 const frame=this.engine.clock.fixedFrame;
-                if(frame===1){const a=world.createActant('VFX probe',true,{guid:'worker-particleSystem-test'});this.engine.scenes.current.addChild(a);a.addComponent('particleSystem',{preset:'smoke'});}
-                else if(frame===2){this.actant.updateComponent('particleSystem',{preset:'embers'});world.guids.get('worker-particleSystem-test').setComponentEnabled('particleSystem',false);}
+                if(frame===1){const a=world.createActant('VFX probe',true,{guid:'worker-particleSystem-test'});this.engine.scenes.current.addChild(a);a.addComponent('particleSystem',{effectPreset:'smoke'});}
+                else if(frame===2){this.actant.updateComponent('particleSystem',{effectPreset:'embers'});world.guids.get('worker-particleSystem-test').setComponentEnabled('particleSystem',false);}
                 else if(frame===3){this.actant.removeComponent('particleSystem');world.guids.get('worker-particleSystem-test').destroy();}
             }
             else if(this.attributes.change==='origin')world.rebaseOrigin(100,0);

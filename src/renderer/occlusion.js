@@ -275,7 +275,7 @@ export class OcclusionManager {
         this.cachedVP.set(this.r.vp);this.cachedRevision=this.r.occluderRevision;
     }
     submitted(){if(this.active&&this.dirty)this.valid=true;}
-    stats(){return {occlusionMode:this.settings?.mode,occlusionProcessing:this.plan?.processing,occlusionCacheError:this.cells.error,
+    stats(){return {occlusionMode:this.settings?.mode,occlusionProcessing:this.plan?.processPreset,occlusionCacheError:this.cells.error,
         visibilityCellHits:this.cells.hits,visibilityCellMisses:this.cells.misses,visibilityCellBytes:this.cells.bytes,
         cellRejected:this.active?this.rejected:0,cellSkippedDraws:this.skippedDraws,occlusionAB:this.trial?.result??null,
         occlusionCached:this.active&&!this.dirty&&this.u[2]!==0,occlusionActive:this.active,occluders:this.occluderCount,occlusionDrawCalls:this.drawCalls,occlusionDispatches:this.dispatches,hiZMips:this.layout?.levels.length??0,hiZBytes:this.layout?.bytes??0};}

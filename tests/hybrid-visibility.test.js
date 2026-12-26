@@ -110,16 +110,16 @@ test('rigid GLB uses triangle depth only, never an AABB proof, with profile and 
     assert.equal(occluderFlag({mesh,material}),3);
     assert.equal(occluderFlag({mesh,material,mobility:'dynamic'}),0);
     assert.equal(occluderFlag({mesh,material:{alphaMode:'mask'}}),0);
-    const f=fixture({processing:'manual',maxOccluders:1});
+    const f=fixture({processPreset:'manual',maxOccluders:1});
     f.wall.mesh.solidBox=false;f.wall.data[25]=3;
     assert.equal(f.update(),0);assert.equal(f.o.sources,1);
     const settings=sceneSettings().occlusion;
-    assert.equal(occlusionPlan(settings,{plan:{animationPreset:'performance'}}).depthReduction,4);
+    assert.equal(occlusionPlan(settings,{plan:{processPreset:'performance'}}).depthReduction,4);
     assert.ok(pyramidLayout(1920,1080,4).bytes<pyramidLayout(1920,1080,2).bytes);
-    const pressure=occlusionPlan(settings,{plan:{animationPreset:'balanced'}},4);
+    const pressure=occlusionPlan(settings,{plan:{processPreset:'balanced'}},4);
     assert.equal(pressure.depthReduction,8);
     assert.ok(pressure.maxOccluders<=16);
-    assert.equal(occlusionPlan({...settings,adaptiveBudget:false},{plan:{animationPreset:'balanced'}},4).depthReduction,2);
+    assert.equal(occlusionPlan({...settings,adaptiveBudget:false},{plan:{processPreset:'balanced'}},4).depthReduction,2);
 });
 
 test('adaptive comparison only acts on completed GPU timestamps and rechecks after cooldown',()=>{
@@ -322,7 +322,7 @@ test('project GLB bounds cover 1M instanced triangles and stay separate from mas
 });
 
 test('mixed GLB batch skips proven targets in depth and restores them after a cell change',()=>{
-    const {o,wall,targets,update}=fixture({processing:'manual',maxOccluders:64,minCoverage:0});
+    const {o,wall,targets,update}=fixture({processPreset:'manual',maxOccluders:64,minCoverage:0});
     wall.data[25]=wall.explicitDepth=1;
     Object.assign(targets.mesh,{solidBox:false,rigidGLB:true,bounds:{low:[-.5,-.5,-.5],high:[.5,.5,.5]}});
     for(let i=0;i<25;i++){

@@ -197,9 +197,17 @@ export function particleQuadPixels(width,height,proj,nearestDepth,size,screenSiz
  const x=Math.min(width,Math.ceil(extent*scaleX)+2),y=Math.min(height,Math.ceil(extent*scaleY)+2);
  return {pixels:x*y,factor};
 }
-export function particleScreenLimits(plan,profile){
- const low=profile==='performance'||plan.lodProfile==='performance';
- return low||plan.tier==='small'?[.5,.04]:plan.tier==='large'?[2,.08]:[1,.06];
+const particleLimits = Object.freeze({
+    performance: Object.freeze([.5, .04]),
+    balanced: Object.freeze([1, .06]),
+    realistic: Object.freeze([2, .08])
+});
+
+export function particleScreenLimits(plan, profile) {
+    if (profile === 'performance' || plan.processPreset === 'performance' || plan.tier === 'small') {
+        return particleLimits.performance;
+    }
+    return plan.tier === 'large' ? particleLimits.realistic : particleLimits.balanced;
 }
 export class ParticleSystem {
  constructor(renderer){this.r=renderer;this.records=new Map();this.active=[];this.maxParticles=null;this.maxScreenCoverage=null;this.maxScreenSize=null;this.stats={particleEmitters:0,particleInstances:0,particleDraws:0,particleCulledEmitters:0,particleBudgetClipped:0,particleBytes:0,particleUploadBytes:0,particleLODClipped:0,particleWindSamples:0,particleWindLODSkipped:0,particleScreenClipped:0,particleEstimatedPixels:0,particleScreenBudgetPixels:0,particleScreenSizeFraction:0};}
@@ -236,7 +244,7 @@ export class ParticleSystem {
  }
  prepare(time){
   const r=this.r,s=this.stats,components=r.world.components.get('particles'),particleSystem=r.world.components.get('particleSystem'),volumes=r.world.components.get('volumeEffect');this.active.length=0;
-  const weather=r.environment?.weather?.frame,low=r.resourcePolicy.plan.tier==='small'||(r.lod?.adaptiveProfile??r.lod?.profile)==='performance';
+  const weather=r.environment?.weather?.frame,low=r.resourcePolicy.plan.tier==='small'||(r.lod?.adaptiveProfile??r.resourcePolicy.plan.processPreset)==='performance';
   const processing=r.environment?.weather?.processing;
   let rainCount=Math.floor((weather?.rain??0)*(processing?.rainCount??(low?800:2400))),snowCount=Math.floor((weather?.snow??0)*(processing?.snowCount??(low?400:1200)));
   // Camera-local shelter, sampled at 4 Hz of game time; no per-drop casts.
@@ -272,7 +280,7 @@ export class ParticleSystem {
   if(!this.pipeline||(!components?.size&&!particleSystem?.size&&!volumes?.size&&!rainCount&&!snowCount)){s.particleBytes=this.records.size*PARTICLE_BYTES;this.releaseVolumeBatch();return;}
   const tier=r.resourcePolicy.plan.tier,limit=this.maxParticles??(tier==='small'?8192:tier==='large'?65536:32768);
   if(!Number.isSafeInteger(limit)||limit<0||limit>1000000)throw Error('Invalid particle budget');
-  const [defaultCoverage,defaultSize]=particleScreenLimits(r.resourcePolicy.plan,r.lod?.adaptiveProfile??r.lod?.profile);
+  const [defaultCoverage,defaultSize]=particleScreenLimits(r.resourcePolicy.plan,r.lod?.adaptiveProfile);
   const coverage=this.maxScreenCoverage??defaultCoverage,screenSize=this.maxScreenSize??defaultSize;
   if(!(coverage===Infinity||Number.isFinite(coverage)&&coverage>=0&&coverage<=100)||!(screenSize===Infinity||Number.isFinite(screenSize)&&screenSize>0&&screenSize<=1))throw Error('Invalid particle screen budget');
   const screen=Number.isFinite(r.width)&&r.width>0&&Number.isFinite(r.height)&&r.height>0;
@@ -307,7 +315,11 @@ export class ParticleSystem {
     const minVelocity=x*p.velocity[0]+y*p.velocity[1]+z*p.velocity[2]-Math.abs(x)*p.spread[0]-Math.abs(y)*p.spread[1]-Math.abs(z)*p.spread[2];
     const minAcceleration=x*acceleration[0]+y*acceleration[1]+z*acceleration[2];
     const nearest=centerDepth+Math.min(0,minVelocity*p.lifetime)+Math.min(0,minAcceleration*halfLife2);
-    const q=particleQuadPixels(r.width,r.height,r.proj,precip||splash?0:nearest,p.size,precip||splash?Math.min(screenSize,.025):screenSize);quadPixels=q.pixels;screenFactor=q.factor;
+    // Local presets may reduce the footprint but never bypass the shared frame budget.
+    const localSize = p.processPreset === 'global' ? screenSize : Math.min(screenSize, particleLimits[p.processPreset][1]);
+    const q = particleQuadPixels(r.width,r.height,r.proj,precip||splash?0:nearest,p.size,precip?Math.min(localSize,.025):localSize);
+    quadPixels=q.pixels;
+    screenFactor=q.factor;
    }
    const count=quadPixels>0?Math.min(admitted,Math.max(0,Math.floor((pixelBudget-s.particleEstimatedPixels)/quadPixels))):admitted;
    s.particleScreenClipped+=admitted-count;if(!count)continue;
@@ -394,7 +406,7 @@ export class ParticleSystem {
   s.volumeEffectUploadBytes=count*PARTICLE_BYTES;
  }
  prepareVolumes(time){
-  const r=this.r,s=this.stats,profile=r.lod?.adaptiveProfile??r.volumeQualityProfile??r.lod?.profile??r.resourcePolicy.plan.lodProfile;
+  const r=this.r,s=this.stats,profile=r.lod?.adaptiveProfile??r.resourcePolicy.plan.processPreset;
   const tier=r.resourcePolicy.plan.tier,quality=tier==='small'?'performance':profile==='quality'?'realistic':profile??'balanced';
   const screen=r.width*r.height;if(!(screen>0))return;
   const target=screen*(quality==='performance'?2:quality==='realistic'?8:4);
@@ -427,7 +439,7 @@ export class ParticleSystem {
     const offAxis=Math.max(Math.abs(cx/(depth*r.proj[0])),Math.abs(cy/(depth*r.proj[5])));
     size=radius*depth/(depth-radius)*(1+offAxis);pixels=particleQuadPixels(r.width,r.height,r.proj,depth,size,Infinity).pixels;
    }
-   const requested=p.qualityPreset==='global'?quality:p.qualityPreset;
+   const requested=p.processPreset==='global'?quality:p.processPreset;
    const desired=volumeSampleCount(quality==='performance'?'performance':requested);
    const rows=[cross3(y,z),cross3(z,x),cross3(x,y)],det=dot(x,rows[0]);if(Math.abs(det)<1e-12)continue;
    candidates.push({origin,size,rows,det,p,depth,pixels,desired});totalPixels+=pixels;largest=Math.max(largest,pixels);

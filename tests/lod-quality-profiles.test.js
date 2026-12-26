@@ -4,14 +4,14 @@ import {resolveGeometryLODProfile} from '../src/renderer/lod-quality.js';
 import {LOD_PROFILES,estimateThresholds,resolveThresholds} from '../src/renderer/lod-policy.js';
 import {sceneSettings} from '../src/core/scene-settings.js';
 
-test('global LOD inherits project quality; explicit legacy overrides survive',()=>{
+test('global LOD inherits project quality; explicit scene overrides survive',()=>{
  const global=sceneSettings().rendering.geometryLOD;
  for(const [quality,expected] of [['performance','performance'],['balanced','balanced'],['realistic','quality'],['manual','balanced']])
   assert.equal(resolveGeometryLODProfile(global,{profile:quality}),expected);
- assert.equal(resolveGeometryLODProfile({profile:'performance'},{profile:'realistic'}),'performance');
- assert.equal(resolveGeometryLODProfile({profile:'realistic'},{profile:'performance'}),'quality');
- assert.equal(resolveGeometryLODProfile({profile:'global'},{profile:'auto',memoryHint:2}),'performance');
- assert.equal(resolveGeometryLODProfile({profile:'global'},{profile:'auto',memoryHint:8}),'balanced');
+ assert.equal(resolveGeometryLODProfile({processPreset:'performance'},{profile:'realistic'}),'performance');
+ assert.equal(resolveGeometryLODProfile({processPreset:'realistic'},{profile:'performance'}),'quality');
+ assert.equal(resolveGeometryLODProfile({processPreset:'global'},{profile:'auto',memoryHint:2}),'performance');
+ assert.equal(resolveGeometryLODProfile({processPreset:'global'},{profile:'auto',memoryHint:8}),'balanced');
 });
 test('screen-space profiles and manual pixel error have distinct thresholds',()=>{
  const levels=[{lodErrorRatio:.05},{lodErrorRatio:.1}];
