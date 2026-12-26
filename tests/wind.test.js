@@ -24,7 +24,7 @@ test('Wind receiver instance data expands GPU culling sphere and does not stream
  Renderer.prototype.updateInstances.call(r);assert.equal(b.data[23],2.5);assert.equal(b.data[25],-.5);assert.equal(r.stats.windInstanceUploadBytes,112);assert.equal(r.occluderRevision,0);w.configure({enabled:true,velocity:[5,0,1],gust:1});w.prepare(1);Renderer.prototype.updateInstances.call(r);assert.equal(writes.length,1);assert.equal(r.stats.windInstanceUploadBytes,0);
 });
 test('GPU wind snapshot uses bounded zone count, stable revisions and common field data',()=>{
- const world=new World(),w=new WindField(world);assert.equal(CAMERA_BYTES,CAMERA_BASE_BYTES+WIND_WORDS*4);w.configure({enabled:true,velocity:[4,0,0]});w.prepare(0);const rev=w.gpuRevision;assert.equal(w.gpuLength,12);w.prepare(2);assert.equal(w.gpuRevision,rev);
+ const world=new World(),w=new WindField(world);assert.equal(CAMERA_BYTES,CAMERA_BASE_BYTES+WIND_WORDS*4+32);w.configure({enabled:true,velocity:[4,0,0]});w.prepare(0);const rev=w.gpuRevision;assert.equal(w.gpuLength,12);w.prepare(2);assert.equal(w.gpuRevision,rev);
  const z=world.createActant();z.transform.setPosition(8,1,2);w.createZone(z,{radius:9,velocity:[-4,2,1]});w.prepare(2);assert.equal(w.gpuLength,20);assert.deepEqual([...w.gpuData.subarray(12,20)],[8,1,2,9,-4,2,1,0]);assert.equal(w.gpuData[8],1);assert.ok(w.gpuRevision>rev);w.configure({enabled:false});w.prepare(2);assert.equal(w.gpuLength,12);assert.deepEqual([...w.gpuData.subarray(0,12)],Array(12).fill(0));
 });
 test('Main and both shadow vertex passes share the bounded wind deformation',()=>{

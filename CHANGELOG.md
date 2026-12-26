@@ -1,3 +1,12 @@
+## 0.10.130 — Unified environment candidate (physical WebGPU validation pending)
+
+- Add independent distance and climate fog layers to the shared Camera uniform and existing geometry, sky, particle and Gaussian Splat WGSL passes; climate haze no longer disables authored far fog.
+- Add optional deterministic day/night cycle driven by engine simulation time, reusing the selected directional light or the existing environment fallback; weather attenuates the same sunlight.
+- Combine weather scattering and authored volumetric lighting in the existing budgeted PostProcessing pass and buffer, including weather-only scattering.
+- Add wind quality presets and weather influence; reuse zone/frame/GPU scratch across stable frames, with a low-cost shader branch for performance mode.
+- Keep render component creation mobility static, legacy mobility inference unchanged, and expose scene fields through the existing editor schema.
+- Tests cover schema, WGSL composition, sun cycle, shared volume configuration and wind scratch reuse. Browser Unified Update Lab physical certification is required before promoting this candidate.
+
 ## 0.10.129 — Hot-path allocations and scene quality precedence
 
 - Compare streaming box cones and validated scene settings structurally, without JSON serialization.

@@ -2,7 +2,7 @@ import { TemporalAA } from './temporal-aa.js';
 import {fitsTrackedBudget,resolveQualityPreset} from '../gpu/resource-policy.js';
 import { screenFlags, SCREEN_FLAGS, SCREEN_AA, SCREEN_SHARP, screenWGSL } from './screen-filter.js';
 import { buf, makeGroup } from '../gpu/bindings.js';
-import { volumeWGSL, volumeDefaults, volumeQuality, packVolume, VOLUME_BYTES } from './volumetric.js';
+import { volumeWGSL, volumeDefaults, volumeQuality, packVolume, resolveSharedVolume, VOLUME_BYTES } from './volumetric.js';
 import { lutWGSL, postCommon, giWGSL, GI_FLAG, VOLUME_FLAG, POST_UNIFORM_BYTES, aoWGSL, brightWGSL, blurWGSL, visibilityWGSL, composeWGSL, basePostWGSL, adaptWGSL, POST_EXACT_TEXEL } from './postprocessing-shaders.js';
 import { ColorLUT, uploadLUT, parseCube } from './color-lut.js';
 import { half } from './environment.js';
@@ -32,7 +32,7 @@ export function projectFlare(vp,position,directional=false){
 export class PostProcessing {
  constructor(renderer){this.r=renderer;this.device=renderer.device;this.resources=renderer.resources;this.enabled=true;
   this.ao={enabled:false,mode:'ssao',quality:'low',radius:1,strength:.65};
-  this.volumeAuthored=volumeDefaults;this.volume=volumeQuality(volumeDefaults,renderer.resourcePolicy);this.volumeData=new ArrayBuffer(VOLUME_BYTES);
+  this.volumeAuthored=volumeDefaults;this.volume=volumeQuality(volumeDefaults,renderer.resourcePolicy);this.volumeData=new ArrayBuffer(VOLUME_BYTES);this.volumeF=new Float32Array(this.volumeData);this.volumeU=new Uint32Array(this.volumeData);this.sharedVolume={...volumeDefaults};
   this.gi=Object.fromEntries(Object.entries(giFields).map(([key,d])=>[key,d.value]));
   this.bloom={enabled:false,mode:'classic',threshold:1,intensity:.18,quality:'low'};
   this.streak={enabled:false,intensity:.16,length:5,quality:'low',threshold:1.2};
@@ -115,11 +115,13 @@ export class PostProcessing {
   const previousGI=this.targets.get('gi'),giAdditional=previousGI?.w===giW&&previousGI?.h===giH?0:giW*giH*8;
   this.giBudgetDenied=!!(giRequested&&!fitsTrackedBudget(this.resources,r.resourcePolicy,giAdditional));
   const gi=giRequested&&this.giSupported&&!this.giBudgetDenied;
-  const volumeRequested=active&&this.volume.enabled&&this.volume.intensity>0&&(r.atmosphereMedium?.density??this.volume.density)>0&&this.volumeSupported;
-  const [volumeW,volumeH]=volumeRequested?postDimensions(r.width,r.height,this.volume.resolutionDivisor):[0,0];
+  const weather=r.environment?.weather?.frame;
+  const volumeSettings=this.sharedVolume;
+  const volumeRequested=active&&this.volumeSupported&&resolveSharedVolume(volumeSettings,this.volume,r.atmosphereMedium,weather,r.environment?.weather?.qualityPreset??'global',r.resourcePolicy);
+  const [volumeW,volumeH]=volumeRequested?postDimensions(r.width,r.height,volumeSettings.resolutionDivisor):[0,0];
   const previousVolume=this.targets.get('volume'),volumeAdditional=(previousVolume?.w===volumeW&&previousVolume?.h===volumeH?0:volumeW*volumeH*8)+(this.volumeBuffer?0:VOLUME_BYTES);
   this.volumeBudgetDenied=!!(volumeRequested&&!fitsTrackedBudget(this.resources,r.resourcePolicy,volumeAdditional+(gi?giAdditional:0)));
-  const volume=!!(volumeRequested&&!this.volumeBudgetDenied&&packVolume(this.volumeData,r,this.volume));
+  const volume=!!(volumeRequested&&!this.volumeBudgetDenied&&packVolume(this.volumeData,r,volumeSettings,this.volumeF,this.volumeU));
   if(volume){if(!this.volumeBuffer){this.volumeBuffer=this.resources.buffer('volume uniforms',VOLUME_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);this.dirty=true;}d.queue.writeBuffer(this.volumeBuffer,0,this.volumeData);}
   else if(this.volumeBuffer){this.resources.release(this.volumeBuffer);this.volumeBuffer=null;this.dirty=true;}
   const source=active&&this.flare.enabled&&this.flare.intensity>0?this.chooseFlare(camera):null;
@@ -133,7 +135,7 @@ export class PostProcessing {
   this.flags=Number(ao)|Number(bloom)*2|Number(streak)*4|Number(!!source)*8|Number(vignette)*16|Number(adapt)*32|Number(grading)*64|Number(useLut)*128|Number(gi)*GI_FLAG|Number(volume)*VOLUME_FLAG|screenFlags(this.temporal.active?null:this.aa,this.sharpen,active&&this.screenSupported&&this.debug==='none'&&!(gi&&this.gi.debug));this.drawCalls=0;this.dispatches=0;
   this.depthNeeded=!!(ao||source||gi||volume||this.temporal.active);const aoDiv=this.ao.quality==='high'?2:4,divisor=this.bloom.quality==='high'?2:4;
   const streakDiv=this.streak.quality==='high'?2:4;const sourceWidth=this.temporal.active?this.temporal.width:r.width,sourceHeight=this.temporal.active?this.temporal.height:r.height;
-  const resourceKey=`${sourceWidth}:${sourceHeight}:${this.flags&(15|GI_FLAG|VOLUME_FLAG|SCREEN_FLAGS)}:${r.width}:${r.height}:${aoDiv}:${divisor}:${streakDiv}:${gi?this.gi.resolutionDivisor:0}:${volume?this.volume.resolutionDivisor:0}`;
+  const resourceKey=`${sourceWidth}:${sourceHeight}:${this.flags&(15|GI_FLAG|VOLUME_FLAG|SCREEN_FLAGS)}:${r.width}:${r.height}:${aoDiv}:${divisor}:${streakDiv}:${gi?this.gi.resolutionDivisor:0}:${volume?volumeSettings.resolutionDivisor:0}`;
   if(this.resourceKey!==resourceKey){
    this.resourceKey=null; // a partially rebuilt target set must never be treated as complete
    const wanted=new Set(),add=(name,w,h,format)=>{wanted.add(name);return this.target(name,w,h,format);};
@@ -208,7 +210,7 @@ export class PostProcessing {
   if(screen)this.pass(encoder,'Spatial AA + sharpening',this.screenPipeline,this.groups.screen,output);
   this.r.gizmos?.encode(encoder,output);
  }
- stats(){return {...this.temporal.stats(),postFlags:this.flags,volumeActive:!!(this.flags&VOLUME_FLAG),volumeSupported:!!this.volumeSupported,volumeError:this.volumeError??null,volumeBudgetDenied:!!this.volumeBudgetDenied,volumeBytes:(this.targets.get('volume')?.bytes??0)+(this.volumeBuffer?VOLUME_BYTES:0),volumeSteps:this.flags&VOLUME_FLAG?this.volume.steps:0,giActive:!!(this.flags&GI_FLAG),giSupported:!!this.giSupported,giError:this.giError??null,giBudgetDenied:!!this.giBudgetDenied,giBytes:this.targets.get('gi')?.bytes??0,giSamples:this.flags&GI_FLAG?this.gi.samples:0,postExactTexel:this.exactTexelActive??false,aoMode:this.flags&1?(this.ao.mode==='horizon'?'horizon':'ssao'):null,aaActive:this.temporal.active||!!(this.flags&SCREEN_AA),sharpenActive:!!(this.flags&SCREEN_SHARP),screenBytes:this.targets.get('screen')?.bytes??0,screenSupported:!!this.screenSupported,screenError:this.screenError??null,postDrawCalls:this.drawCalls,postDispatches:this.dispatches??0,autoExposureActive:!!(this.flags&32),postBytes:this.postBytes+this.lut.bytes+this.temporal.bytes,lutActive:!!(this.flags&128),lutBytes:this.lut.bytes,lutSize:this.lut.active?.size??0,postTargets:this.targets.size,postSupported:this.available,postError:this.error??null};}
+ stats(){return {...this.temporal.stats(),postFlags:this.flags,volumeActive:!!(this.flags&VOLUME_FLAG),volumeSupported:!!this.volumeSupported,volumeError:this.volumeError??null,volumeBudgetDenied:!!this.volumeBudgetDenied,volumeBytes:(this.targets.get('volume')?.bytes??0)+(this.volumeBuffer?VOLUME_BYTES:0),volumeSteps:this.flags&VOLUME_FLAG?this.sharedVolume.steps:0,giActive:!!(this.flags&GI_FLAG),giSupported:!!this.giSupported,giError:this.giError??null,giBudgetDenied:!!this.giBudgetDenied,giBytes:this.targets.get('gi')?.bytes??0,giSamples:this.flags&GI_FLAG?this.gi.samples:0,postExactTexel:this.exactTexelActive??false,aoMode:this.flags&1?(this.ao.mode==='horizon'?'horizon':'ssao'):null,aaActive:this.temporal.active||!!(this.flags&SCREEN_AA),sharpenActive:!!(this.flags&SCREEN_SHARP),screenBytes:this.targets.get('screen')?.bytes??0,screenSupported:!!this.screenSupported,screenError:this.screenError??null,postDrawCalls:this.drawCalls,postDispatches:this.dispatches??0,autoExposureActive:!!(this.flags&32),postBytes:this.postBytes+this.lut.bytes+this.temporal.bytes,lutActive:!!(this.flags&128),lutBytes:this.lut.bytes,lutSize:this.lut.active?.size??0,postTargets:this.targets.size,postSupported:this.available,postError:this.error??null};}
  async readExposure(){if(!this.eye)return null;const staging=this.resources.buffer('exposure audit staging',16,GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST);try{const enc=this.device.createCommandEncoder();enc.copyBufferToBuffer(this.eye,0,staging,0,16);this.device.queue.submit([enc.finish()]);await staging.mapAsync(GPUMapMode.READ);const [value,target,luminance]=new Float32Array(staging.getMappedRange());staging.unmap();return {value,target,luminance};}finally{this.resources.release(staging);}}
  // Synthetic screen-space audit, independent of the live camera and uniforms.
  async auditScreen(){

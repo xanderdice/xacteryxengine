@@ -3,9 +3,9 @@ import {number as numberField,choice,color,freezeSchema} from '../core/settings-
 // are fractions of the active camera far plane, not fixed world distances.
 import {MAX_WIND_ZONES,WIND_WORDS} from './wind.js';
 import {clamp} from '../core/math.js';
-export const CAMERA_BASE_BYTES=288, CAMERA_BYTES=CAMERA_BASE_BYTES+WIND_WORDS*4;
+export const CAMERA_BASE_BYTES=288, CAMERA_BYTES=CAMERA_BASE_BYTES+WIND_WORDS*4+32;
 export const CAMERA_TYPE=`struct WindZoneGPU { centerRadius:vec4f, velocity:vec4f }
-struct Camera { vp:mat4x4f, eye:vec4f, planes:array<vec4f,6>, sun:vec4f, sunColor:vec4f, ambient:vec4f, options:vec4u, fog:vec4f, fogParams:vec4f, timing:vec4f, windVelocity:vec4f, windPhase:vec4f, windOptions:vec4f, windZones:array<WindZoneGPU,${MAX_WIND_ZONES}> }`;
+struct Camera { vp:mat4x4f, eye:vec4f, planes:array<vec4f,6>, sun:vec4f, sunColor:vec4f, ambient:vec4f, options:vec4u, fog:vec4f, fogParams:vec4f, timing:vec4f, windVelocity:vec4f, windPhase:vec4f, windOptions:vec4f, windZones:array<WindZoneGPU,${MAX_WIND_ZONES}>, weatherFog:vec4f, weatherFogParams:vec4f }`;
 export const FOG_MODES=Object.freeze({global:1,distance:2,dense:3});
 const number=(v,fallback)=>Number.isFinite(v)?v:fallback;
 export function fogPreset(mode='global',preset='balanced'){
@@ -19,6 +19,24 @@ export function fogUniform(fog,far,clear,sky){
     const color=(mode===2&&!sky?clear:fog.color??[.42,.48,.54]).slice(0,3).map(v=>Math.max(0,number(v,0)));
     return {color:[...color,intensity>0?clamp(number(fog.density,.006),0,10):0],params:[intensity>0?mode:0,start*far,end*far,intensity]};
 }
+// Camera's distance and climate fog occupy independent, fixed uniform slots.
+// Keep both layers populated when weather and authored fog are enabled together.
+export function packCameraFog(cameraF, fogSettings, weather, haze, far, clearColor, skyVisible) {
+    const fog = fogUniform(fogSettings, far, clearColor, skyVisible);
+    cameraF.set(fog.color, 60);
+    cameraF.set(fog.params, 64);
+
+    const weatherOffset = (CAMERA_BYTES - 32) / 4;
+    const climateDensity = (weather?.fogDensity ?? 0) + (haze?.density ?? 0);
+    if (climateDensity > 0) {
+        const tint = weather?.fogDensity > 0 ? weather.fogColor : haze.color;
+        cameraF.set([tint[0], tint[1], tint[2], Math.min(10, climateDensity), 1, 0, far, 1], weatherOffset);
+    } else {
+        cameraF.fill(0, weatherOffset, weatherOffset + 8);
+    }
+    return fog;
+}
+
 export function fogAmount(distance,depth,color,params){const [mode,start,end,intensity]=params;let a=0;const x=Math.max(0,distance)*color[3];if(mode===1||mode===4)a=1-Math.exp(-x);else if(mode===2){const t=clamp((depth-start)/Math.max(.0001,end-start),0,1);a=t*t*(3-2*t);}else if(mode===3)a=1-Math.exp(-x*x);return a*intensity;}
 export const fogWGSL=`
 fn fogAmount(distance:f32,depth:f32,color:vec4f,params:vec4f)->f32 {

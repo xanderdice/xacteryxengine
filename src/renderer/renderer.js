@@ -7,7 +7,7 @@ import {isSolidBoxGeometry,geometryBounds} from './geometry.js';
 import { SkinningManager } from './skinning.js';
 import { skinWorldScale } from './skin-lod-policy.js';
 import {windStrength,windLODFlag,windBatchBounds,windBatchMayDeform,windBatchOnlyImpostors} from './wind.js';
-import { CAMERA_BASE_BYTES, CAMERA_BYTES, fogPreset, fogUniform, fogAmount } from './fog.js';
+import { CAMERA_BASE_BYTES, CAMERA_BYTES, fogPreset, packCameraFog, fogAmount } from './fog.js';
 import { lightmappingFields, SPECULAR_COLOR, SPECULAR_FACTOR, SPECULAR_MODE, SPECULAR_MAP, SPECULAR_COLOR_MAP, specularPolicy, alphaPolicy, materialBatch, canOcclude, depthSourceEnabled, occluderFlag, sortTransparent, pbrLayout, customSurfaceShader, lightmapRect, bakedReceiver, writeLightmapChart, directBakeState } from './material-policy.js';
 import { TransparentOrder, useOrderedTransparency } from './transparent-order.js';
 import { PostProcessing } from './postprocessing.js';
@@ -29,6 +29,20 @@ import { cullingWGSL, orderedCullingWGSL, renderWGSL, pbrShader, shadowWGSL, mas
 import { ShadowManager, extendShadowBounds, resetShadowBounds } from './shadows.js';
 import { OcclusionManager } from './occlusion.js';
 import { INSTANCE, INSTANCE_FLOATS, INSTANCE_BYTES, INDIRECT_BYTES, INDIRECT_FRUSTUM_OFFSET, indirectData, summarizeGeometry, visibilityWords } from './visibility-metrics.js';
+// Evaluated from the authoritative simulation time; authored lights are never mutated.
+export function dayNightSun(settings,time,out={hour:12,direction:[0,0,-1],color:[1,1,1],intensity:1}){
+    const duration=settings.dayDurationSeconds;
+    const hour=duration>0?((settings.timeOfDay+time*24/duration)%24+24)%24:settings.timeOfDay;
+    const angle=(hour-6)*Math.PI/12;
+    const elevation=Math.sin(angle);
+    const azimuth=settings.sunAzimuth*Math.PI/180;
+    const horizontal=Math.sqrt(Math.max(0,1-elevation*elevation));
+    const daylight=Math.max(0,Math.min(1,(elevation+.12)/.32));
+    const twilight=Math.max(0,Math.min(1,(elevation+.18)/.3));
+    out.hour=hour;out.direction[0]=-Math.sin(azimuth)*horizontal;out.direction[1]=-elevation;out.direction[2]=-Math.cos(azimuth)*horizontal;
+    out.color[0]=.18+.82*daylight;out.color[1]=.25+.75*twilight;out.color[2]=.42+.58*daylight;
+    out.intensity=.04+.96*daylight;return out;
+}
 const INITIAL_LIGHTS = 32;
 const bufferUsage = () => GPUBufferUsage;
 // The ordered texture list is also the ownership/residency dependency list.
@@ -225,6 +239,7 @@ export class Renderer {
         await checkpoint();
         await this.skinning.init(module);
         this.environment = new EnvironmentManager(this);
+        this.cycleSun={hour:12,direction:[0,0,-1],color:[1,1,1],intensity:1};
         this.clusters = new ClusterManager(this);
         await this.clusters.init(module);
         const skyModule=await module(skyWGSL,'HDR sky');
@@ -1099,6 +1114,9 @@ export class Renderer {
         const planes=frustumPlanes(this.vp, f.subarray(20, 44));
         f.fill(0, 44, 60);
         const weather=this.environment.weather?.frame,ambientScale=weather?.ambientScale??1;
+        const atmosphere=this.environment.atmosphereSettings;
+        const cycle=atmosphere?.enabled&&atmosphere.cycleEnabled
+            ?dayNightSun(atmosphere,timing?.time??this.lastGameTime??0,this.cycleSun):null;
         const ambient=this.environment.ambient;
         f.set(ambient.color.map(x=>x*ambient.intensity*ambientScale),52);
         this.shadows.begin(target, c.far ?? 1000,{eye,view:this.view,proj:this.proj,near:c.near??.1,far:c.far??1000});
@@ -1118,10 +1136,12 @@ export class Renderer {
             const mat = light.actant.transform.update();
             if (light.type === 'directional') {
                 if (!sun) {
-                    const direction = normalize(light.direction || [mat[8], mat[9], mat[10]]);
-                    atmosphereDirection=direction;atmosphereColor=color;atmosphereIntensity=intensity*(weather?.sunScale??1);
+                    const direction = cycle?.direction??normalize(light.direction || [mat[8], mat[9], mat[10]]);
+                    const sunColor=cycle?.color??color;
+                    atmosphereDirection=direction;atmosphereColor=sunColor;
+                    atmosphereIntensity=intensity*(cycle?.intensity??1)*(weather?.sunScale??1);
                     f.set([...direction, bake?.omitSun?0:atmosphereIntensity], 44);
-                    f.set([...color, 0], 48);
+                    f.set([...sunColor, 0], 48);
                     this.cameraU[58] = bake?.omitShadow?0:this.shadows.register(light, [mat[12],mat[13],mat[14]], direction,bake?.mask?this.directBake:null);
                     this.volumetricSun=light.volumetric&&intensity>0&&!bake?.omitSun?Math.max(0,Math.min(16,light.volumetricIntensity??1)):0;
                     sun = true;
@@ -1155,6 +1175,14 @@ export class Renderer {
                 if(lightDirty)this.lightData.set(values,j);
             }
         }
+        if(!sun&&cycle){
+            atmosphereDirection=cycle.direction;atmosphereColor=cycle.color;
+            atmosphereIntensity=cycle.intensity*(weather?.sunScale??1);
+            f.set([...cycle.direction,atmosphereIntensity],44);
+            f.set([...cycle.color,0],48);
+            this.volumetricSun=atmosphereIntensity>0?1:0;
+        }
+        if(weather?.fogDensity>0&&sun)this.volumetricSun=Math.max(1,this.volumetricSun);
         f[55]=bake?.mask?2:Number(!!bake?.active);
         this.cameraU[56] = count;
         this.cameraU[57] = Number(this.culling);
@@ -1165,11 +1193,10 @@ export class Renderer {
         this.stats.localLightCapacity = this.lightData.length/16;
         this.cameraU[59] = Number(this.sampleThisFrame);
         if(this.environment.atmosphereSettings?.enabled)this.environment.syncAtmosphereSun(atmosphereDirection,atmosphereColor,atmosphereIntensity,performance.now());
-        // Weather remains the explicit scene override; do not combine two fogs.
-        this.atmosphereMedium=weather?null:this.environment.atmosphereMedium;
+        this.atmosphereMedium=this.environment.atmosphereMedium;
         const sky=this.environment.skyVisible,far=c.far??1000;
-        const fogSettings=weather?{enabled:weather.fogDensity>0,mode:'global',density:weather.fogDensity,color:weather.fogColor,intensity:1}:this.atmosphereMedium??this.fog;
-        const fog=fogUniform(fogSettings,far,this.clearColor,sky);f.set(fog.color,60);f.set(fog.params,64);
+        const fogSettings=this.fog;
+        const fog=packCameraFog(f,fogSettings,this.environment.weather?.frame,this.atmosphereMedium,far,this.clearColor,sky);
         f.set([timing?.time??this.lastGameTime??0,timing?.deltaTime??0,timing?.unscaledTime??this.lastUnscaledTime??0,timing?.unscaledDeltaTime??0],68);
         const amount=(fog.params[0]===2||fog.params[0]===4)?0:fogAmount(far,far,fog.color,fog.params);
         this.fogClear=this.clearColor.map((v,i)=>i<3?v+(fog.color[i]-v)*amount:v);
@@ -1185,7 +1212,7 @@ export class Renderer {
     }
     uploadCamera(){
         const wind=this.environment.wind;
-        this.device.queue.writeBuffer(this.cameraBuffer,0,this.cameraData,0,wind?CAMERA_BASE_BYTES+wind.gpuLength*4:this.cameraData.byteLength);
+        this.device.queue.writeBuffer(this.cameraBuffer,0,this.cameraData,0,this.cameraData.byteLength);
     }
     // Explicit fast mode skips ordered pipeline preparation until requested.
     async prepareVideoSky(){

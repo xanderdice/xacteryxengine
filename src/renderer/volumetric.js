@@ -9,13 +9,35 @@ export const VOLUME_BYTES=96;
 export const VOLUME_PROFILES=Object.freeze({performance:Object.freeze({steps:8,resolutionDivisor:4,maxLocalLights:1}),balanced:Object.freeze({steps:16,resolutionDivisor:4,maxLocalLights:2}),realistic:Object.freeze({steps:32,resolutionDivisor:2,maxLocalLights:4})});
 export const volumeDefaults=Object.freeze({enabled:false,qualityPreset:'global',...VOLUME_PROFILES.balanced,density:.02,intensity:1,anisotropy:.6,maxDistance:100});
 export function volumeQuality(settings,policy){const profile=resolveQualityPreset(settings.qualityPreset,policy);return {...settings,...(profile==='manual'?{}:VOLUME_PROFILES[profile])};}
+// One preallocated configuration combines scene and weather scattering.
+// No second render target, raymarch pass or GPU buffer is introduced.
+export function resolveSharedVolume(out,authored,medium,weather,weatherPreset,policy){
+ const climateDensity=weather?.fogDensity??0;
+ const authoredActive=authored.enabled&&authored.intensity>0;
+ const profile=resolveQualityPreset(weatherPreset,policy);
+ out.steps=authoredActive?authored.steps:profile==='performance'?8:profile==='realistic'?32:16;
+ out.resolutionDivisor=authoredActive?authored.resolutionDivisor:profile==='realistic'?2:4;
+ out.maxLocalLights=authoredActive?authored.maxLocalLights:0;
+ out.density=(authoredActive?(medium?.density??authored.density):0)+climateDensity;
+ out.intensity=authoredActive?authored.intensity:1;
+ out.anisotropy=authoredActive?authored.anisotropy:.5;
+ out.maxDistance=authoredActive?authored.maxDistance:100;
+ return (authoredActive||climateDensity>0)&&out.density>0;
+}
 // Fixed-size uniform, borrowing the active camera and the existing local-light
 // and shadow buffers. Local-light selection is bounded, with no extra geometry.
-export function packVolume(data,renderer,settings){
- const f=new Float32Array(data),u=new Uint32Array(data),v=renderer.view,medium=renderer.atmosphereMedium;
- f.set([v[0],v[4],v[8],medium?.density??settings.density,v[1],v[5],v[9],settings.intensity,v[2],v[6],v[10],medium?.anisotropy??settings.anisotropy,settings.maxDistance,settings.steps,renderer.volumetricSun??0,Number(!!(medium&&renderer.environment?.skyVisible&&!renderer.environment.skyPrepared))]);
- let count=0;for(let i=0;i<(renderer.lightUploadedCount??0)&&count<settings.maxLocalLights;i++)if(renderer.lightData[i*16+15]>0)u[16+count++]=i;
- u[20]=count;return count>0||f[14]>0;
+export function packVolume(data,renderer,settings,f=new Float32Array(data),u=new Uint32Array(data)){
+ const v=renderer.view,medium=renderer.atmosphereMedium;
+ f[0]=v[0];f[1]=v[4];f[2]=v[8];f[3]=settings.density;
+ f[4]=v[1];f[5]=v[5];f[6]=v[9];f[7]=settings.intensity;
+ f[8]=v[2];f[9]=v[6];f[10]=v[10];f[11]=medium?.anisotropy??settings.anisotropy;
+ f[12]=settings.maxDistance;f[13]=settings.steps;f[14]=renderer.volumetricSun??0;
+ f[15]=Number(!!(medium&&renderer.environment?.skyVisible&&!renderer.environment.skyPrepared));
+ let count=0;
+ for(let i=0;i<(renderer.lightUploadedCount??0)&&count<settings.maxLocalLights;i++)
+  if(renderer.lightData[i*16+15]>0)u[16+count++]=i;
+ u[20]=count;u[21]=Number((renderer.environment?.weather?.frame?.fogDensity??0)>0);
+ return count>0||f[14]>0||u[21]>0;
 }
 export const volumeWGSL=postCommon+CAMERA_TYPE+SHADOW_DATA_TYPE+LIGHT_TYPE+/* wgsl */`
 struct Volume { right:vec4f, up:vec4f, back:vec4f, config:vec4f, indices:vec4u, counts:vec4u }
@@ -47,7 +69,7 @@ fn phase(c:f32,g:f32)->f32 {return (1.0-g*g)/(12.5663706*pow(max(1.0+g*g-2.0*g*c
  let end=min(volume.config.x,z/max(dot(ray,-volume.back.xyz),.001));let count=u32(volume.config.y);let ds=end/f32(count);
  let transmit=exp(-volume.right.w*ds);var t=1.0;var sum=vec3f(0);let sunPhase=phase(dot(ray,-camera.sun.xyz),volume.back.w);
  for(var i=0u;i<count;i++){
-  let p=camera.eye.xyz+ray*((f32(i)+.5)*ds);var light=vec3f(0);
+  let p=camera.eye.xyz+ray*((f32(i)+.5)*ds);var light=select(vec3f(0),camera.ambient.rgb*.15,volume.counts.y>0u);
   if(volume.config.z>0.0&&camera.sun.w>0.0&&!(volume.config.w>0.0&&rawDepth>=1.0)){light+=camera.sunColor.rgb*camera.sun.w*volume.config.z*sunPhase*sunVisibility(p);}
   for(var j=0u;j<volume.counts.x;j++){
    let l=lights[volume.indices[j]];let delta=l.position.xyz-p;let d=length(delta);if(d>=l.position.w||d<.001){continue;}let toLight=delta/d;

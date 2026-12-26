@@ -216,6 +216,7 @@ export class xactoraengine {
         }
         r.postprocessing?.refreshPresets();
         r.environment?.weather?.refreshQuality(policy);
+        r.environment?.wind?.refreshQuality(policy);
         r.environment?.refreshLightingQuality();
         r.shadows?.refreshQuality?.();
         return policy.report();

@@ -29,3 +29,20 @@ test('laboratory authors editor cursor only through opaque scene metadata',async
  const main=await readFile(new URL('main.js',lab),'utf8');
  assert.match(main,/\(original\.metadata\?\?=\{\}\)\.editorCursor\s*=\s*\[2,1,3\]/);
 });
+
+test('physical laboratory checks independent distance and weather fog composition',async()=>{
+ const panel=await readFile(new URL('../lab/panel-audit.js',import.meta.url),'utf8');
+ const performance=await readFile(new URL('../lab/performance-audit.js',import.meta.url),'utf8');
+ assert.match(panel,/checks\.atmosphereManagedMedium=.*distanceFogFields/);
+ assert.match(panel,/settings\.environment\.weather\.enabled/);
+ assert.match(panel,/label span, \.vector-property \.property-label/); // Color is a vector row, not a label.
+ assert.ok(performance.indexOf('const hazeRestored=')<performance.indexOf('env.configureAtmosphere({enabled:false})'),'Sky stability must be measured before destructive fog fixtures');
+ assert.match(performance,/mode:'global',color:\[\.85,\.15,\.12\],density:\.035/);
+ assert.match(performance,/fogDensity:\.045,fogColor:\[\.08,\.7,\.9\]/);
+ assert.match(performance,/r\.render\(e\.camera\);ctx\.drawImage\(canvas,0,0\);/);
+ assert.match(performance,/const doubleFog|let doubleFog/);
+ for(const term of ['clearToDistance','distanceToCombined','weatherToCombined','restoration===0','distanceUniformStable','doubleFog.passed']){
+  assert.ok(performance.includes(term),`Missing physical fog verification: ${term}`);
+ }
+ assert.doesNotMatch(performance,/fogMode==='atmosphere'/);
+});

@@ -78,6 +78,11 @@ fn ellipse(c:vec3f,det:f32)->vec4f{
 }
 `;
 export const gaussianProjectWGSL=shared+shadowSampling.replaceAll('@group(2)','@group(1)')+fogWGSL+/* wgsl */`
+fn applyWeatherFog(color:vec3f,distance:f32,depth:f32)->vec3f {
+ let amount=fogAmount(distance,depth,camera.weatherFog,camera.weatherFogParams);
+ return mix(color,camera.weatherFog.rgb,amount);
+}
+
 @group(0) @binding(3) var<storage,read_write> projected:array<Projected>;
 @group(0) @binding(4) var<storage,read_write> keys:array<Key>;
 @group(0) @binding(5) var<storage,read_write> args:DrawArgs;
@@ -110,6 +115,7 @@ export const gaussianProjectWGSL=shared+shadowSampling.replaceAll('@group(2)','@
   let l=-camera.sun.xyz;var shade=1.0;if(a.options.y>0.5){shade=sunShadowFactor(camera.options.z,p,n,l);}
   if(a.options.x>0.5){rgb*=camera.ambient.rgb+camera.sunColor.rgb*camera.sun.w*max(0.0,dot(n,l))*shade;}else{rgb*=shade;}
  }
+ rgb=applyWeatherFog(rgb,distance(camera.eye.xyz,p),clip.w);
  rgb=mix(rgb,camera.fog.rgb,fogAmount(distance(camera.eye.xyz,p),clip.w,camera.fog,camera.fogParams));
  projected[i]=Projected(clip,shape,vec4f(rgb,opacity));keys[i]=Key(~bitcast<u32>(clip.w),i);atomicAdd(&args.instances,1u);
 }`;

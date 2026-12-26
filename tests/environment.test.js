@@ -35,7 +35,7 @@ test('Weather configuration validation is atomic and immutable',()=>{
 });
 test('Weather scales prepared global/local/turbulent wind consistently and restores base settings',()=>{
  const world=new World(),wind=new WindField(world),zone=world.createActant();wind.createZone(zone,{velocity:[1,2,0],radius:10});
- const base=wind.configure({enabled:true,velocity:[2,0,0],gust:.4,period:6,turbulence:.3});wind.prepare(2);const a=wind.sample([0,0,0]),speed=wind.maxSpeed;
+ const base=wind.configure({enabled:true,velocity:[2,0,0],gust:.4,period:6,turbulence:.3,weatherInfluence:1});wind.prepare(2);const a=wind.sample([0,0,0]),speed=wind.maxSpeed;
  wind.prepare(2,1.7);const b=wind.sample([0,0,0]);b.forEach((v,i)=>almost(v,a[i]*1.7));almost(wind.maxSpeed,speed*1.7);almost(wind.gpuData[16],1.7);assert.equal(wind.settings,base);
  wind.prepare(2,0);assert.deepEqual(wind.sample([0,0,0]),[0,0,0]);assert.equal(wind.gpuLength,12);assert.equal(wind.maxSpeed,0);
  wind.prepare(2);assert.deepEqual(wind.sample([0,0,0]),a);assert.throws(()=>wind.prepare(2,-1));

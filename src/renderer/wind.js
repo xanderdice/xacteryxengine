@@ -1,5 +1,6 @@
 import {INSTANCE} from './visibility-metrics.js';
-import {number,vector,freezeSchema} from '../core/settings-schema.js';
+import {number,vector,choice,freezeSchema} from '../core/settings-schema.js';
+import {resolveQualityPreset} from '../gpu/resource-policy.js';
 // Shared environmental wind in world axes (m/s). Sample once per consumer,
 // not per particle. Local coordinates are rebased; spatial phases are global.
 const TAU=2*Math.PI;
@@ -56,11 +57,15 @@ function scalar(v,min,max,name){if(!Number.isFinite(v)||v<min||v>max)throw Error
 function velocity(v){if(!v||v.length!==3||!Array.from(v).every(x=>Number.isFinite(x)&&Math.abs(x)<=100))throw Error('Invalid wind velocity');return Object.freeze(Array.from(v));}
 function zoneSettings(o){return {velocity:velocity(o.velocity??[0,0,0]),radius:scalar(o.radius??10,.01,1e6,'radius')};}
 export class WindField {
- constructor(world){this.world=world;this.settings=Object.freeze(Object.fromEntries(Object.entries(windFields).map(([key,d])=>[key,d.value])));this.frameSettings=this.settings;this.zones=[];this.clipped=0;this.phase=0;this.gain=1;this.origin=world.origin;this.gpuData=new Float32Array(WIND_WORDS);this.gpuLength=12;this.gpuRevision=0;this.maxSpeed=0;}
+ constructor(world,policy=null){this.world=world;this.policy=policy;this.settings=Object.freeze(Object.fromEntries(Object.entries(windFields).map(([key,d])=>[key,d.value])));this.frameSettings={...this.settings,velocity:[0,0,0]};this.zones=[];this.zoneCount=0;this.quality='balanced';this.clipped=0;this.phase=0;this.gain=1;this.origin=world.origin;this.gpuData=new Float32Array(WIND_WORDS);this.gpuLength=12;this.gpuRevision=0;this.maxSpeed=0;}
  configure(options={}){
   const o={...this.settings,...options};
-  this.settings=Object.freeze({enabled:!!o.enabled,velocity:velocity(o.velocity),gust:scalar(o.gust,0,1,'gust'),period:scalar(o.period,.1,3600,'period'),turbulence:scalar(o.turbulence,0,100,'turbulence'),wavelength:scalar(o.wavelength,.1,1e6,'wavelength')});return this.settings;
+  if(!['global','performance','balanced','realistic'].includes(o.qualityPreset??'global'))throw Error('Invalid wind quality preset');
+  this.settings=Object.freeze({enabled:!!o.enabled,velocity:velocity(o.velocity),gust:scalar(o.gust,0,1,'gust'),period:scalar(o.period,.1,3600,'period'),turbulence:scalar(o.turbulence,0,100,'turbulence'),wavelength:scalar(o.wavelength,.1,1e6,'wavelength'),qualityPreset:o.qualityPreset??'global',weatherInfluence:scalar(o.weatherInfluence??.5,0,1,'weatherInfluence')});
+  this.quality=resolveQualityPreset(this.settings.qualityPreset,this.policy);
+  return this.settings;
  }
+ refreshQuality(policy=this.policy){this.policy=policy;this.quality=resolveQualityPreset(this.settings.qualityPreset,policy);}
  createZone(actant,options={}){
   if(actant.world!==this.world||actant===this.world.root||actant.destroyed||actant.getComponent('windZone'))throw Error('Invalid wind zone actant');
   if((this.world.components.get('windZone')?.size??0)>=MAX_WIND_ZONES)throw Error('Wind zone limit');
@@ -70,30 +75,43 @@ export class WindField {
   if(actant.world!==this.world||actant===this.world.root||actant.destroyed||actant.getComponent('wind'))throw Error('Invalid wind receiver actant');
   return actant.addComponent('wind',{maxDisplacement:scalar(options.maxDisplacement??.3,0,4,'displacement'),windLOD:effectLOD(options.windLOD),enabled:options.enabled!==false});
  }
- prepare(time,scale=1){
-  if(!Number.isFinite(scale)||scale<0||scale>4)throw Error('Invalid weather wind scale');
-  const base=this.settings,s=this.frameSettings=scale===1||!base.enabled?base:Object.freeze({...base,enabled:base.enabled&&scale>0,velocity:Object.freeze(base.velocity.map(v=>v*scale)),turbulence:base.turbulence*scale});this.zones.length=0;this.clipped=0;this.origin=this.world.origin;this.maxSpeed=0;
+ prepare(time,weatherScale=1){
+  if(!Number.isFinite(weatherScale)||weatherScale<0||weatherScale>4)throw Error('Invalid weather wind scale');
+  const base=this.settings,s=this.frameSettings;
+  const scale=1+(weatherScale-1)*base.weatherInfluence;
+  s.enabled=base.enabled&&scale>0;
+  for(let i=0;i<3;i++)s.velocity[i]=base.velocity[i]*scale;
+  s.gust=base.gust;s.period=base.period;s.turbulence=base.turbulence*scale;
+  s.wavelength=base.wavelength;
+  this.zoneCount=0;this.clipped=0;this.origin=this.world.origin;this.maxSpeed=0;
   if(!s.enabled){this.gain=1;this.phase=0;this.packGPU();return;}
   this.phase=mod(time,s.period)/s.period*TAU;this.gain=1+s.gust*Math.sin(this.phase);
-  for(const c of this.world.query('windZone')){
-   if(c.actant===this.world.root)continue;
-   if(this.zones.length>=MAX_WIND_ZONES){this.clipped++;continue;}
-   const z=zoneSettings(c),m=c.actant.transform.update();if(scale!==1)z.velocity=z.velocity.map(v=>v*scale);this.zones.push({...z,position:[m[12],m[13],m[14]]});
+  const components=this.world.components.get('windZone');
+  if(components)for(const c of components){
+   if(!c.enabled||!c.actant.active||c.actant===this.world.root)continue;
+   if(this.zoneCount>=MAX_WIND_ZONES){this.clipped++;continue;}
+   const v=c.velocity,m=c.actant.transform.update();
+   let z=this.zones[this.zoneCount];
+   if(!z){z={velocity:new Float32Array(3),position:new Float32Array(3),radius:0};this.zones[this.zoneCount]=z;}
+   z.radius=c.radius??10;
+   for(let i=0;i<3;i++){z.velocity[i]=v[i]*scale;z.position[i]=m[12+i];}
+   this.zoneCount++;
   }
-  this.maxSpeed=Math.hypot(...s.velocity)*Math.abs(this.gain)+s.turbulence;
-  for(const z of this.zones)this.maxSpeed+=Math.hypot(...z.velocity);
+  this.maxSpeed=Math.hypot(s.velocity[0],s.velocity[1],s.velocity[2])*Math.abs(this.gain)+s.turbulence;
+  for(let i=0;i<this.zoneCount;i++){const v=this.zones[i].velocity;this.maxSpeed+=Math.hypot(v[0],v[1],v[2]);}
   this.packGPU();
  }
+ writeGPUValue(i,v){const value=Math.fround(v);if(this.gpuData[i]!==value){this.gpuData[i]=value;this.gpuChanged=true;}}
  packGPU(){
-  const s=this.frameSettings,n=this.zones.length,a=this.gpuData;let changed=this.gpuLength!==12+n*8;
-  const put=(i,v)=>{v=Math.fround(v);if(a[i]!==v){a[i]=v;changed=true;}};
-  for(let i=0;i<3;i++)put(i,s.enabled?s.velocity[i]*this.gain:0);
-  put(3,s.enabled?s.turbulence/Math.sqrt(3):0);
+  const s=this.frameSettings,n=this.zoneCount;let changed=this.gpuLength!==12+n*8;
+  const write=this.writeGPUValue;this.gpuChanged=false;
+  for(let i=0;i<3;i++)write.call(this,i,s.enabled?s.velocity[i]*this.gain:0);
+  write.call(this,3,s.enabled?s.turbulence/Math.sqrt(3):0);
   const turbulent=s.enabled&&s.turbulence>0,k=turbulent?TAU/s.wavelength:0;
-  put(4,k);put(5,turbulent?mod(this.origin[0],s.wavelength)*k:0);put(6,turbulent?mod(this.origin[2],s.wavelength)*k:0);put(7,turbulent?this.phase:0);
-  put(8,n);put(9,s.enabled?1:0);
-  for(let i=0;i<n;i++){const z=this.zones[i],j=12+i*8;for(let k=0;k<3;k++){put(j+k,z.position[k]);put(j+4+k,z.velocity[k]);}put(j+3,z.radius);}
-  this.gpuLength=12+n*8;if(changed)this.gpuRevision++;
+  write.call(this,4,k);write.call(this,5,turbulent?mod(this.origin[0],s.wavelength)*k:0);write.call(this,6,turbulent?mod(this.origin[2],s.wavelength)*k:0);write.call(this,7,turbulent?this.phase:0);
+  write.call(this,8,n);write.call(this,9,s.enabled?1:0);write.call(this,11,s.enabled&&this.quality==='performance'?1:0);
+  for(let i=0;i<n;i++){const z=this.zones[i],j=12+i*8;for(let k=0;k<3;k++){write.call(this,j+k,z.position[k]);write.call(this,j+4+k,z.velocity[k]);}write.call(this,j+3,z.radius);}
+  this.gpuLength=12+n*8;if(changed||this.gpuChanged)this.gpuRevision++;
  }
  sample(position){
   const s=this.frameSettings;if(!s.enabled)return [0,0,0];
@@ -101,12 +119,12 @@ export class WindField {
   if(s.turbulence){const w=s.wavelength,x=mod(mod(this.origin[0],w)+position[0],w)/w*TAU,z=mod(mod(this.origin[2],w)+position[2],w)/w*TAU,t=this.phase,a=s.turbulence/Math.sqrt(3);
    v[0]+=a*Math.sin(z+t);v[1]+=a*Math.sin(x-z+t);v[2]+=a*Math.sin(x-t);
   }
-  for(const q of this.zones){const p=q.position,dx=position[0]-p[0],dy=position[1]-p[1],dz=position[2]-p[2],d2=dx*dx+dy*dy+dz*dz;
+  for(let zone=0;zone<this.zoneCount;zone++){const q=this.zones[zone],p=q.position,dx=position[0]-p[0],dy=position[1]-p[1],dz=position[2]-p[2],d2=dx*dx+dy*dy+dz*dz;
    if(d2>=q.radius*q.radius)continue;const t=1-Math.sqrt(d2)/q.radius,k=t*t*(3-2*t);for(let i=0;i<3;i++)v[i]+=q.velocity[i]*k;
   }
   return v;
  }
- report(){return {enabled:this.frameSettings.enabled,zones:this.zones.length,clippedZones:this.clipped,globalVelocity:this.frameSettings.velocity,gustGain:this.gain};}
+ report(){return {enabled:this.frameSettings.enabled,zones:this.zoneCount,clippedZones:this.clipped,globalVelocity:this.frameSettings.velocity,gustGain:this.gain};}
 }
 
 // Only bypass an entire batch when every receiver is eligible AND every possible
@@ -130,4 +148,4 @@ export function windBatchOnlyImpostors(b,camera){
  return u[6]>=2;
 }
 
-export const windFields=freezeSchema({enabled:{value:false},velocity:vector([0,0,0],-100,100),gust:number(0,0,1),period:number(8,.1,3600),turbulence:number(0,0,100),wavelength:number(32,.1,1e6)});
+export const windFields=freezeSchema({enabled:{value:false},velocity:vector([0,0,0],-100,100),gust:number(0,0,1),period:number(8,.1,3600),turbulence:number(0,0,100),wavelength:number(32,.1,1e6),qualityPreset:choice('global',['global','performance','balanced','realistic']),weatherInfluence:number(.5,0,1)});

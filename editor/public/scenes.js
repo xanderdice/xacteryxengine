@@ -26,19 +26,10 @@ export function backgroundModeChange(background,type,assetPath){
 export function renderSceneSettings(form,info,settings,change,listHDR,backgroundInfo,cubeAuthoring,visibility,lodDebug){
     const doc=form.ownerDocument;form.replaceChildren();
     if(info)properties(form,'Archivo de escena',{Nombre:info.name,Tamaño:formatBytes(info.bytes),Modificado:info.modified,Actantes:info.count});
-    const atmosphereSettings=settings.environment.atmosphere;
-    const sharedMedium=atmosphereSettings.enabled&&atmosphereSettings.hazeEnabled&&(atmosphereSettings.visualPreset!=='manual'||atmosphereSettings.hazeDensity>0)&&!settings.environment.weather.enabled;
     function section(parent,schema,data,path){
         let hdrDraft=false,assetInput,modeInput,note,refreshAssetOptions=()=>{};
         const itemsById=new Map();
         const sectionPath=path.join('.'),isLighting=sectionPath==='environment.lighting',isAtmosphere=sectionPath==='environment.atmosphere';
-        if(sharedMedium&&(sectionPath==='environment.fog'||sectionPath==='volumetricLighting')){
-            const info=doc.createElement('p');
-            info.className='readonly';
-            info.textContent=t('La atmósfera controla el medio: desactivá haze para editar la niebla y la densidad volumétrica independientes.');
-            parent.append(info);
-            if(sectionPath==='environment.fog')return;
-        }
         for(const [key,d] of Object.entries(schema)){
             const next=[...path,key],value=data[key];
             if(!Object.hasOwn(d,'value')){
@@ -62,7 +53,6 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
             }
             if(sectionPath==='occlusion'&&key==='bake')continue;
             if(d.manualPreset&&data[d.manualPreset]!=='manual')continue;
-            if(sharedMedium&&sectionPath==='volumetricLighting'&&['density','anisotropy'].includes(key))continue;
             if(isAtmosphere&&key!=='enabled'&&(!data.enabled||(['sunElevation','sunAzimuth'].includes(key)&&data.sunSource!=='manual')||(key==='hazeDensity'&&!data.hazeEnabled)))continue;
             if(key==='videoUpdateHz'&&(!isLighting||data.source!=='background'||settings.environment.background.type!=='video'))continue;
             if(key.startsWith('video')&&!isLighting&&data.type!=='video'&&backgroundInfo?.projection!=='video')continue;

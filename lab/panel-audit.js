@@ -41,7 +41,17 @@ export async function auditPanels(){
         atmosphereField('qualityPreset').value='performance';atmosphereField('qualityPreset').onchange();await draw();
         checks.atmospherePresetsIndependent=settings.environment.atmosphere.visualPreset==='cinematic'&&settings.environment.atmosphere.qualityPreset==='performance'&&!atmosphereField('hazeDensity');
         const volumeSection=()=>[...settingsHost.querySelectorAll('details.component')].find(e=>e.querySelector(':scope > summary')?.textContent==='volumetricLighting');
-        checks.atmosphereManagedMedium=volumeSection().textContent.includes('La atmósfera controla el medio')&&![...volumeSection().querySelectorAll('label span')].some(e=>e.textContent==='density'||e.textContent==='anisotropy');
+        const fogSection=()=>[...settingsHost.querySelectorAll('details.component')].find(e=>e.querySelector(':scope > summary')?.textContent==='fog');
+        const fogControls=()=>[...fogSection().querySelectorAll('label span, .vector-property .property-label')].map(e=>e.textContent);
+        const distanceFogFields=['enabled','mode','color','density','start','end','intensity'];
+        checks.atmosphereManagedMedium=distanceFogFields.every(key=>fogControls().includes(key))&&settings.environment.fog.enabled===false&&settings.environment.atmosphere.hazeEnabled===true;
+        const distanceFog={...settings.environment.fog,enabled:true,mode:'distance',start:.35,end:.9};
+        settings=sceneSettings({...settings,environment:{...settings.environment,fog:distanceFog,weather:{...settings.environment.weather,enabled:true,preset:'mist'}}});
+        await draw();
+        checks.atmosphereManagedMedium&&=distanceFogFields.every(key=>fogControls().includes(key))&&settings.environment.fog.enabled&&settings.environment.fog.start===.35&&settings.environment.fog.end===.9&&settings.environment.weather.enabled;
+        settings=sceneSettings({...settings,environment:{...settings.environment,weather:{...settings.environment.weather,enabled:false}}});
+        await draw();
+        checks.atmosphereManagedMedium&&=distanceFogFields.every(key=>fogControls().includes(key))&&settings.environment.fog.enabled&&settings.environment.fog.start===.35&&settings.environment.fog.end===.9;
         atmosphereField('hazeEnabled').checked=false;atmosphereField('hazeEnabled').onchange();await draw();
         checks.atmosphereIndependentMedium=[...volumeSection().querySelectorAll('label span')].some(e=>e.textContent==='density');
         atmosphereField('sunSource').value='manual';atmosphereField('sunSource').onchange();await draw();

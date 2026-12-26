@@ -159,7 +159,7 @@ fn windBend(inst:Instance,p:vec3f)->vec3f {
  if(fade<=0.0){return vec3f(0.0);}
  var v=camera.windVelocity.xyz;
  let a=camera.windVelocity.w;
- if(a>0.0){let x=pivot.x*camera.windPhase.x+camera.windPhase.y;let z=pivot.z*camera.windPhase.x+camera.windPhase.z;let t=camera.windPhase.w;v+=a*vec3f(sin(z+t),sin(x-z+t),sin(x-t));}
+ if(a>0.0){let x=pivot.x*camera.windPhase.x+camera.windPhase.y;let z=pivot.z*camera.windPhase.x+camera.windPhase.z;let t=camera.windPhase.w;if(camera.windOptions.w>0.5){v+=a*vec3f(sin(z+t),sin(z+t),sin(z+t));}else{v+=a*vec3f(sin(z+t),sin(x-z+t),sin(x-t));}}
  for(var i=0u;i<u32(camera.windOptions.x);i++){let q=camera.windZones[i];let d=length(pivot-q.centerRadius.xyz);if(d<q.centerRadius.w){let t=1.0-d/q.centerRadius.w;v+=q.velocity.xyz*(t*t*(3.0-2.0*t));}}
  // Horizontal shear with a fixed root, saturated at the declared displacement.
  let horizontal=vec3f(v.x,0.0,v.z);let direction=horizontal/max(10.0,length(horizontal));
@@ -372,14 +372,19 @@ fn directLighting(n:vec3f,v:vec3f,l:vec3f,base:vec3f,metal:f32,rough:f32,radianc
  return brdf(n,v,l,base,metal,rough,radiance,reflectance);
 }
 ${fogWGSL}
+fn applyWeatherFog(color:vec3f,distance:f32,depth:f32)->vec3f {
+ let amount=fogAmount(distance,depth,camera.weatherFog,camera.weatherFogParams);
+ return mix(color,camera.weatherFog.rgb,amount);
+}
 fn applyFog(color:vec3f,p:vec3f)->vec3f{
- if(camera.fogParams.x==0.0){return color;}
  let ray=p-camera.eye.xyz;let distance=length(ray);
  let depth=-(clusters.view*vec4f(p,1.0)).z;
+ let weatherColor=applyWeatherFog(color,distance,depth);
+ if(camera.fogParams.x==0.0){return weatherColor;}
  let amount=fogAmount(distance,depth,camera.fog,camera.fogParams);
  var tint=camera.fog.rgb;
  if(camera.fogParams.x==2.0 && amount>0.0 && environment.params.z>0.5 && environment.params.w>0.5){tint=textureSampleLevel(environmentMap,environmentSampler,ray/max(distance,.0001),0,0.0).rgb*environment.params.x;}
- return mix(color,tint,amount);
+ return mix(weatherColor,tint,amount);
 }
 // CUSTOM_SURFACE_HOOK
 fn customSurface(base:vec3f,worldPosition:vec3f,uv:vec2f,normal:vec3f)->vec3f{return base;}

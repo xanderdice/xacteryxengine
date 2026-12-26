@@ -611,7 +611,7 @@ function sameEnvironmentSource(a,b){
 }
 export class EnvironmentManager {
     constructor(renderer){
-        this.wind=new WindField(renderer.world);
+        this.wind=new WindField(renderer.world,renderer.resourcePolicy);
         this.weather=new WeatherController(()=>renderer.lastGameTime??0);
         this.r=renderer;
         this.device=renderer.device;
@@ -881,7 +881,7 @@ export class EnvironmentManager {
     // Presentation cadence only: no second simulation clock or bake queue.
     syncAtmosphereSun(direction,color,intensity,now){
         const settings=this.atmosphereSettings;
-        if(!settings?.enabled||settings.sunSource!=='directional')return;
+        if(!settings?.enabled||settings.sunSource!=='directional'&&!settings.cycleEnabled)return;
         const previous=this.atmosphereSun;
         if(!direction||!(Math.hypot(...direction)>.5)){
             if(previous){
@@ -1193,6 +1193,7 @@ fn cloudNoise(p:vec2f)->f32 {
   let luminance=dot(color,vec3f(.2126,.7152,.0722));
   color=mix(color,vec3f(luminance*(1.05+.85*density)),opacity);
  }
+ color=mix(color,fogCamera.weatherFog.rgb,fogAmount(c.projection.w*length(ray),c.projection.w,fogCamera.weatherFog,fogCamera.weatherFogParams));
  if(fogCamera.fogParams.x==1.0||fogCamera.fogParams.x==3.0){let amount=fogAmount(c.projection.w*length(ray),c.projection.w,fogCamera.fog,fogCamera.fogParams);color=mix(color,fogCamera.fog.rgb,amount);}return vec4f(color,1.0);}
 `;
 
@@ -1206,6 +1207,7 @@ const ATMOSPHERE_PROCESSING=freezeSchema({performance:{hz:.5,samples:16},balance
 const ATMOSPHERE_VISUAL=freezeSchema({normal:{turbidity:2,groundAlbedo:.2,rayleigh:1,mie:1,anisotropy:.76,hazeDensity:.002},cinematic:{turbidity:3.5,groundAlbedo:.25,rayleigh:1.15,mie:1.2,anisotropy:.8,hazeDensity:.006}});
 export const atmosphereFields=freezeSchema({
     enabled:{value:false},sunSource:choice('directional',['directional','manual']),
+    cycleEnabled:{value:false},timeOfDay:number(12,0,24),dayDurationSeconds:number(600,0,864000),
     sunElevation:number(35,5,90),sunAzimuth:number(0,-180,180),
     qualityPreset:subsystemQualityField,updateHz:manual(number(1,.1,4),'qualityPreset'),bakeSamples:manual(choice(64,[16,32,64]),'qualityPreset'),
     visualPreset:choice('normal',['normal','cinematic','manual']),hazeEnabled:{value:true},

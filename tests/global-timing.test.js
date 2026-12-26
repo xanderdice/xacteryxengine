@@ -16,7 +16,7 @@ test('CPU catch-up gate leaves bounded debt, reports overflow and never changes 
 });
 test('time scale and rebase preserve the game clock across pause and background',()=>{
  const c=new Clock({fps:0});const f=()=>{};let d;const tick=t=>c.tick(t,f,(dt,a,l,ctx)=>{d={...ctx};});tick(0);tick(100);c.setTimeScale(.5);tick(200);close(d.time,.15);close(d.unscaledTime,.2);close(d.deltaTime,.05);c.setTimeScale(0);const steps=c.fixedFrame;tick(300);close(d.time,.15);assert.equal(c.fixedFrame,steps);c.rebase();tick(9000);close(d.time,.15);close(d.deltaTime,0);c.setTimeScale(1);tick(9100);close(d.time,.25);close(d.unscaledTime,.4);});
-test('custom materials share camera time uniform without extra binding',()=>{assert.equal(CAMERA_BYTES,2384);assert.match(CAMERA_TYPE,/timing:vec4f/);assert.match(renderWGSL,/timing:vec4f/);});
+test('custom materials share camera time uniform without extra binding',()=>{assert.equal(CAMERA_BYTES,2416);assert.match(CAMERA_TYPE,/timing:vec4f/);assert.match(renderWGSL,/timing:vec4f/);});
 test('cooperative morph packing matches original CSR ordering and validates malformed data',async()=>{
  const n=8193,targets=Array.from({length:3},(_,t)=>({position:Float32Array.from({length:n*3},(_,i)=>i%17===t?.25:0),normal:Float32Array.from({length:n*3},(_,i)=>i%31===t?.1:0)}));
  let now=0;const work=new CooperativeWork({running:true,clock:{fps:60}},{now:()=>now+=.5,yieldTask:async()=>{}});const result=await work.iterate('morphPack',packMorphSteps(n,targets));assert.deepEqual(result,packMorph(n,targets));assert.ok(work.yields>0);assert.ok(result.entries>0);targets[0].position[1]=NaN;assert.throws(()=>packMorph(n,targets),/Invalid morph/);

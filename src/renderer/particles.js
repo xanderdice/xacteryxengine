@@ -79,7 +79,7 @@ struct Out { @builtin(position) position:vec4f, @location(0) uv:vec2f, @location
  clip.x+=corner.x*size*emitter.projection.x;
  clip.y+=corner.y*size*emitter.projection.y;
  let fade=smoothstep(0.0,0.08,phase)*(1.0-smoothstep(0.65,1.0,phase));
- let fog=1.0-fogAmount(length(center-camera.eye.xyz),max(0.0,clip.w),camera.fog,camera.fogParams);
+ let fog=(1.0-fogAmount(length(center-camera.eye.xyz),max(0.0,clip.w),camera.weatherFog,camera.weatherFogParams))*(1.0-fogAmount(length(center-camera.eye.xyz),max(0.0,clip.w),camera.fog,camera.fogParams));
  var out:Out;out.position=clip;out.uv=uv;out.color=vec4f(emitter.color.rgb,emitter.color.a*fade*fog*edgeFade);out.detail=vec2f(phase,random(seed+5u));out.emitterIndex=emitterIndex;return out;
 }
 // Smooth deterministic value noise; only fire and smoke evaluate it.
@@ -128,7 +128,8 @@ fn volume(i:Out,emitter:Emitter)->vec4f {
   if(inner>0.0){shellLength-=max(0.0,min(endDepth,(-b+sqrt(inner))/a)-max(entry,(-b-sqrt(inner))/a));}
   let point=ro+rd*entry;let pattern=noise3(point*8.0+vec3f(seed*0.017,-time,0.0));
   let alpha=1.0-exp(-max(0.0,shellLength)*length(rd)*emitter.accelerationSeed.w*i.color.a);
-  let fog=1.0-fogAmount(length(center-camera.eye.xyz),max(0.0,(camera.vp*vec4f(center,1.0)).w),camera.fog,camera.fogParams);
+  let depth=max(0.0,(camera.vp*vec4f(center,1.0)).w);
+  let fog=(1.0-fogAmount(length(center-camera.eye.xyz),depth,camera.weatherFog,camera.weatherFogParams))*(1.0-fogAmount(length(center-camera.eye.xyz),depth,camera.fog,camera.fogParams));
   return vec4f(i.color.rgb*(0.4+pattern)*alpha*fog,alpha*fog);
  }
  for(var j=0u;j<n;j++){
@@ -151,7 +152,8 @@ fn volume(i:Out,emitter:Emitter)->vec4f {
   }
   radiance+=transmittance*alpha*light;transmittance*=1.0-alpha;
  }
- let fog=1.0-fogAmount(length(center-camera.eye.xyz),max(0.0,(camera.vp*vec4f(center,1.0)).w),camera.fog,camera.fogParams);
+ let depth=max(0.0,(camera.vp*vec4f(center,1.0)).w);
+  let fog=(1.0-fogAmount(length(center-camera.eye.xyz),depth,camera.weatherFog,camera.weatherFogParams))*(1.0-fogAmount(length(center-camera.eye.xyz),depth,camera.fog,camera.fogParams));
  return vec4f(radiance*fog,(1.0-transmittance)*fog);
 }
 @fragment fn fs(i:Out)->@location(0) vec4f {

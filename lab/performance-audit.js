@@ -187,7 +187,8 @@ export async function auditPerformance(onProgress,soakMode='development'){
     const normal=await timedCase(game,canvas,'atmosphereNormal');row.cases.push(normal.report);
     const solar=env.atmosphereSun,normalSource=env.source,normalRevision=env.revision,normalDensity=env.atmosphereMedium?.density;
     const volumeData=new Float32Array(r.postprocessing.volumeData);
-    const sharedMedium=!!(r.stats.volumeActive&&r.stats.fogMode==='atmosphere'&&Math.abs(volumeData[3]-normalDensity)<1e-6&&Math.abs(volumeData[11]-env.atmosphereMedium?.anisotropy)<1e-6);
+    const weatherOffset=(r.cameraF.length-8);
+    const sharedMedium=!!(r.stats.volumeActive&&r.stats.fogMode==='off'&&Math.abs(volumeData[3]-normalDensity)<1e-6&&Math.abs(volumeData[11]-env.atmosphereMedium?.anisotropy)<1e-6&&Math.abs(r.cameraF[weatherOffset+3]-normalDensity)<1e-6&&r.cameraF[60+3]===0);
     const aligned=!!solar&&solar.direction.every((v,i)=>Math.abs(v-r.cameraF[44+i])<1e-6);
     r.render(e.camera);await e.device.queue.onSubmittedWorkDone();
     const stable=env.source===normalSource&&env.revision===normalRevision;
@@ -195,6 +196,43 @@ export async function auditPerformance(onProgress,soakMode='development'){
     const hazeOnlyStable=env.atmosphereMedium===null&&env.atmosphereSun===solar&&env.source===normalSource&&env.revision===normalRevision;
     env.configureAtmosphere(linked);r.render(e.camera);await e.device.queue.onSubmittedWorkDone();
     const hazeRestored=env.atmosphereMedium?.density===normalDensity&&env.source===normalSource&&env.revision===normalRevision;
+    // Real GPU captures: distance fog and weather fog must each affect the same
+    // geometry, compose together, and leave distance fog unchanged after weather.
+    const captureFog=async()=>{
+     const image=document.createElement('canvas');image.width=canvas.width;image.height=canvas.height;
+     const ctx=image.getContext('2d',{willReadFrequently:true});
+     // WebGPU canvas presentation must be copied in the submitting task.
+     // Waiting for the queue before drawImage can capture a stale presentation.
+     r.render(e.camera);ctx.drawImage(canvas,0,0);
+     await e.device.queue.onSubmittedWorkDone();
+     const pixels=ctx.getImageData(0,0,image.width,image.height).data;
+     image.width=image.height=1;
+     return pixels;
+    };
+    const savedFog=r.fog;
+    let doubleFog;
+    try{
+     env.configureAtmosphere({enabled:false});env.weather.disable();
+     r.fog={enabled:false};
+     const clear=await captureFog();
+     r.fog={enabled:true,mode:'global',color:[.85,.15,.12],density:.035,start:0,end:.8,intensity:1};
+     const distance=await captureFog();
+     const distanceUniform=Array.from(r.cameraF.subarray(60,68));
+     // Partial extinction at the fixture's ~16-unit viewing distance; distinct
+     // colors expose each layer without either one saturating the other.
+     env.weather.transitionTo({fogDensity:.045,fogColor:[.08,.7,.9]},{duration:0});
+     const combined=await captureFog();
+     const combinedDistanceUniform=Array.from(r.cameraF.subarray(60,68));
+     const weatherDensity=r.cameraF[weatherOffset+3];
+     r.fog={enabled:false};
+     const weatherOnly=await captureFog();
+     r.fog={enabled:true,mode:'global',color:[.85,.15,.12],density:.035,start:0,end:.8,intensity:1};
+     env.weather.disable();
+     const restored=await captureFog();
+     const restoredUniform=Array.from(r.cameraF.subarray(60,68));
+     const clearToDistance=imageMAE(clear,distance),distanceToCombined=imageMAE(distance,combined),weatherToCombined=imageMAE(weatherOnly,combined),restoration=imageMAE(distance,restored);
+     doubleFog={clearToDistance,distanceToCombined,weatherToCombined,restoration,weatherDensity,distanceUniformStable:distanceUniform.every((v,i)=>v===combinedDistanceUniform[i]&&v===restoredUniform[i]),passed:clearToDistance>0&&distanceToCombined>0&&weatherToCombined>0&&restoration===0&&weatherDensity>0&&distanceUniform.every((v,i)=>v===combinedDistanceUniform[i]&&v===restoredUniform[i])};
+    }finally{env.weather.disable();r.fog=savedFog;env.configureAtmosphere(linked);r.render(e.camera);await e.device.queue.onSubmittedWorkDone();}
     env.configureAtmosphere({...linked,visualPreset:'cinematic'});
     const cinematic=await timedCase(game,canvas,'atmosphereCinematic');row.cases.push(cinematic.report);
     const visual=compare(normal,cinematic);row.comparisons.push(visual);
@@ -207,8 +245,8 @@ export async function auditPerformance(onProgress,soakMode='development'){
     const manualFallback=env.atmosphereSun===null;
     await game.editActant('sun',{enabled:true});r.render(e.camera);await e.device.queue.onSubmittedWorkDone();
     const restored=!!env.atmosphereSun&&env.atmosphereSun.direction.every((v,i)=>Math.abs(v-r.cameraF[44+i])<1e-6);
-    row.atmosphere={aligned,stable,hazeOnlyStable,hazeRestored,sharedMedium,normalDensity,cinematicDensity,visualMAE:visual.pixelMAE,processingIndependent,manualFallback,restored};
-    row.atmosphere.passed=aligned&&stable&&hazeOnlyStable&&hazeRestored&&sharedMedium&&cinematicDensity>normalDensity&&visual.pixelMAE>0&&processingIndependent&&manualFallback&&restored;
+    row.atmosphere={aligned,stable,hazeOnlyStable,hazeRestored,sharedMedium,doubleFog,normalDensity,cinematicDensity,visualMAE:visual.pixelMAE,processingIndependent,manualFallback,restored};
+    row.atmosphere.passed=aligned&&stable&&hazeOnlyStable&&hazeRestored&&sharedMedium&&doubleFog.passed&&cinematicDensity>normalDensity&&visual.pixelMAE>0&&processingIndependent&&manualFallback&&restored;
     correct&&=row.atmosphere.passed;
 
    }
