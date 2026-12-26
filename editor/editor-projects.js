@@ -8,6 +8,7 @@ import {environmentCubeDocument,isEnvironmentAsset,isEnvironmentFaceAsset,isEnvi
 import {pipeline} from 'node:stream/promises';
 import {sceneSettings} from '../src/core/scene-settings.js';
 import {resolveGeometryLODProfile} from '../src/renderer/lod-quality.js';
+import {sanitizeSceneForClient} from '../src/core/scene-authority.js';
 import {scriptBindings} from '../src/core/scripts.js';
 import { mkdir, readdir, readFile, writeFile, stat, rename, unlink, lstat, realpath, rmdir, link, open, mkdtemp, copyFile, rm } from 'node:fs/promises';
 import { resolve, join, relative, isAbsolute, sep, extname, dirname, basename } from 'node:path';
@@ -195,14 +196,51 @@ export async function defaultProjectBase({platform=process.platform,home=homedir
     }
     return join(documents??join(home,'Documents'),'xactora proyects');
 }
-async function validateExportScripts(target,entries,scripts){
+// Apply the same split to the public Play origin and the exported game.
+function clientDocuments(project) {
+    const registry = project.registry;
+    const scripts = new Set(), excluded = new Set();
+    function prepare(source) {
+        const {document, clientScriptAssets, serverScriptAssets} = sanitizeSceneForClient(source);
+        for (const id of serverScriptAssets) {
+            if (!/\.js$/i.test(registeredPath(registry, id))) throw Error('Invalid private script asset');
+            excluded.add(id);
+        }
+        for (const id of clientScriptAssets) scripts.add(id);
+        return document;
+    }
+    async function includeModules(assets) {
+        for (const id of excluded) {
+            if (scripts.has(id) || assets.has(id)) throw Error('Conflicting script authority for ' + id);
+        }
+        if (!scripts.size) return;
+        const modules = new Map();
+        for (const [id, path] of registry) {
+            if (!/\.js$/i.test(path) || excluded.has(id)) continue;
+            if (excluded.size) {
+                const file = await inside(project.assets, path, false);
+                if ((await lstat(file)).size > ASSET_LIMIT) throw Error('Script exceeds byte limit');
+            }
+            modules.set(id, path);
+        }
+        // Private helpers may have no binding of their own. Only grant the
+        // client the static import closure, before Play or a build can read it.
+        const linked = excluded.size ? await validateExportScripts(project.assets,
+            [...scripts].map(id => modules.get(id)), [...modules.values()], true) : null;
+        for (const [id,path] of modules) if (!linked || linked.has(path)) assets.set(id,path);
+    }
+    return {scripts, excluded, prepare, includeModules};
+}
+
+async function validateExportScripts(target,entries,scripts,inventory = false){
     try{
-        const command=executeFile(process.execPath,['--experimental-vm-modules',fileURLToPath(new URL('./validate-game-scripts.js',import.meta.url)),target],{
-            timeout:30000,maxBuffer:65536,windowsHide:true,env:{...process.env,NODE_OPTIONS:''}
+        const command=executeFile(process.execPath,['--experimental-vm-modules',fileURLToPath(new URL('./validate-game-scripts.js',import.meta.url)),target,inventory?'inventory':'stage'],{
+            timeout:30000,maxBuffer:8*1024*1024,windowsHide:true,env:{...process.env,NODE_OPTIONS:''}
         });
         command.child.stdin.on('error',()=>{});
         command.child.stdin.end(JSON.stringify({entries,scripts}));
-        await command;
+        const {stdout} = await command;
+        return inventory ? new Set(JSON.parse(stdout)) : null;
     }catch(error){throw Error('Script export preflight: '+(error.stderr?.trim().slice(-4000)||error.message));}
 }
 
@@ -723,21 +761,24 @@ export class EditorProjects {
         const scene=sceneName(data.scene);
         const source=checkScene(await readJSON(await inside(p.scenes,scene,false),SCENE_LIMIT));
         if(source.version!==2)throw Error('Play requires a v2 scene; save it first');
-        const assets=new Map(),models=new Set(),scripts=new Set();
+        const assets=new Map(),models=new Set(),prefabFiles=new Map();
+        const split=clientDocuments(p), {scripts}=split;
         const collect=async document=>{
-            for(const component of scriptDocuments(document))for(const binding of scriptBindings(component))scripts.add(binding.asset);
             const derived=await this.sceneDocument(p,p.registry,document,null,true);
             for(const entry of derived.assets){assets.set(entry.id,entry.path);if(/\.glb$/i.test(entry.path))models.add(entry.id);}
             return derived;
         };
-        const document=await collect(source);
+        const document=await collect(split.prepare(source));
         delete document.metadata;
         const prefabs=runtimePrefabSelection(p.manifest.runtimePrefabs);
         for(const id of prefabs){
             const path=registeredPath(p.registry,id);
             if(!isPrefabAsset(path))throw Error('Invalid runtime prefab');
             const prefab=runtimePrefabDocument(await readJSON(await inside(p.assets,path,false),JSON_LIMIT));
-            await collect(prefab);assets.set(id,path);
+            const clean=split.prepare(prefab);
+            await collect(clean);
+            prefabFiles.set(path,clean);
+            assets.set(id,path);
         }
         const hud=gameHUD(p.manifest.hud),layout=touchLayout(p.manifest.touchLayout);
         for(const widget of hud)if(widget.type==='image'){
@@ -749,7 +790,7 @@ export class EditorProjects {
         if(models.size)for(const mesh of await this.modelLinks(p,p.registry,models))modelLinks[mesh.source].push(mesh.id);
         for(const id of scripts)if(!/\.js$/i.test(registeredPath(p.registry,id)))throw Error('Invalid game script');
         // Relative imports in authored scripts may reference other registered modules.
-        if(scripts.size)for(const [id,path] of p.registry)if(/\.js$/i.test(path))assets.set(id,path);
+        await split.includeModules(assets);
         const manifest={version:2,name:p.manifest.name,startScene:scene,scenes:[scene],assets:Object.fromEntries(assets),modelLinks,
             settings:gameSettings({...p.manifest.gameSettings,deferPrefabs:p.manifest.deferRuntimePrefabs??false}),hud,touchLayout:layout,
             ...(prefabs.length?{prefabs}:{}),...(scripts.size?{scripts:[...scripts]}:{})};
@@ -763,7 +804,7 @@ export class EditorProjects {
         // A bounded catalogue prevents forgotten tabs from retaining sessions.
         for(const [key,session] of this.playSessions)if(Date.now()-session.created>3600000)this.playSessions.delete(key);
         if(this.playSessions.size>=8)throw Error('Too many Play sessions; close a game tab');
-        this.playSessions.set(id,{created:Date.now(),root:p.root,scene,document,manifest,paths:new Set(assets.values()),scripts:[...scripts].map(key=>[key,assets.get(key)])});
+        this.playSessions.set(id,{created:Date.now(),root:p.root,scene,document,manifest,prefabFiles,paths:new Set(assets.values()),scripts:[...scripts].map(key=>[key,assets.get(key)])});
         return {id,scene};
     }
     async servePlay(req,res,url){
@@ -805,6 +846,7 @@ export class EditorProjects {
         if(path.startsWith('assets/')){
             const asset=path.slice(7);
             if(!session.paths.has(asset))throw Error('Unknown Play asset');
+            if(session.prefabFiles.has(asset)){json(session.prefabFiles.get(asset));return;}
             const file=await inside(p.assets,asset,false);
             if(extname(asset).toLowerCase()==='.js'){
                 // The browser Worker has no import map. Resolve the authored
@@ -822,16 +864,13 @@ export class EditorProjects {
         }
         throw Error('Unknown Play resource');
     }
-    async collectBuildAssets(p,data,target){
+    async collectBuildAssets(p,data,target,split=clientDocuments(p)){
         const settings=gameSettings({...p.manifest.gameSettings,deferPrefabs:p.manifest.deferRuntimePrefabs??false,...data.settings}),startScene=sceneName(data.startScene);
         if(!Array.isArray(data.scenes)||!data.scenes.length||data.scenes.length>1000||!data.scenes.includes(startScene)||new Set(data.scenes).size!==data.scenes.length)throw Error('Invalid export scene selection');
-        const assets=new Map(),models=new Set(),scripts=new Set(),prefabs=runtimePrefabSelection(Object.hasOwn(data,'prefabs')?data.prefabs:p.manifest.runtimePrefabs),prefabFiles=new Map();
+        const assets=new Map(),models=new Set(),{scripts}=split,prefabs=runtimePrefabSelection(Object.hasOwn(data,'prefabs')?data.prefabs:p.manifest.runtimePrefabs),prefabFiles=new Map();
         if(data.trustedScripts!==undefined&&typeof data.trustedScripts!=='boolean')throw Error('Invalid script authorization');
         const collectDocument=async(source,name)=>{
-            for(const component of scriptDocuments(source))for(const binding of scriptBindings(component)){
-                if(data.trustedScripts!==true)throw Error('Export of authored scripts requires explicit trusted registration: '+name);
-                scripts.add(binding.asset);
-            }
+            if(scripts.size && data.trustedScripts!==true)throw Error('Export of authored scripts requires explicit trusted registration: '+name);
             const document=await this.sceneDocument(p,p.registry,source,null,true);
             for(const entry of document.assets){assets.set(entry.id,entry.path);if(/\.glb$/i.test(entry.path))models.add(entry.id);}
             return document;
@@ -845,15 +884,15 @@ export class EditorProjects {
                 if(!isPrefabAsset(path))throw Error('Expected runtime prefab asset');
                 const bytes=await readBinaryAsset(await inside(p.assets,path,false),Math.min(JSON_LIMIT,runtimePrefabBudget-prefabBytes));
                 prefabBytes+=bytes.length;
-                const source=runtimePrefabDocument(JSON.parse(bytes.toString('utf8')));
+                const source=split.prepare(runtimePrefabDocument(JSON.parse(bytes.toString('utf8'))));
                 if((prefabNodes+=source.nodes.length)>sceneLimits.maxActants)throw Error('Runtime prefab catalog node budget exceeded');
                 await collectDocument(source,path);
-                assets.set(id,path);prefabFiles.set(path,bytes);
+                assets.set(id,path);prefabFiles.set(path,JSON.stringify(source));
             }
             for(const scene of data.scenes){
                 const source=checkScene(await readJSON(await inside(p.scenes,sceneName(scene),false),SCENE_LIMIT));
                 if(source.version!==2)throw Error('Worker games require v2 scene identities; save the scene in the editor before export');
-                const document=await collectDocument(source,scene);
+                const document=await collectDocument(split.prepare(source),scene);
                 delete document.metadata;
                 await writeFile(join(target,'scenes',scene),sceneJSON(document),{flag:'wx'});
             }
@@ -870,7 +909,7 @@ export class EditorProjects {
             };
             // Relative ES module imports may depend on any registered JS module.
             // Include those files once, preserving their paths; only bound entrypoints are imported.
-            if(scripts.size)for(const [id,path] of p.registry)if(/\.js$/i.test(path))assets.set(id,path);
+            await split.includeModules(assets);
             for(const path of assets.values()){ 
                 const source=await inside(p.assets,path,false);if((await lstat(source)).size>ASSET_LIMIT)throw Error('Export asset exceeds byte limit: '+path);
                 if(prefabFiles.has(path)){const file=join(target,'assets',path);await mkdir(dirname(file),{recursive:true});await writeFile(file,prefabFiles.get(path),{flag:'wx'});}
@@ -962,7 +1001,10 @@ export class EditorProjects {
         let backedUp=false,published=false;
         try{
             // Collect and validate project resources once; no legacy preview package.
-            const manifest=await this.collectBuildAssets(p,{startScene,scenes,trustedScripts:true},stage);
+            const split=clientDocuments(p);
+            const manifest=await this.collectBuildAssets(p,{startScene,scenes,trustedScripts:true},stage,split);
+            // Keep deployment metadata on the trusted side of the export.
+            const authority=split.excluded.size ? {clientScriptAssets:[...split.scripts],serverScriptAssets:[...split.excluded]} : null;
             const packageAssets=join(stage,'assets');
             await mkdir(packageAssets,{recursive:true});
             await rename(join(stage,'scenes'),join(packageAssets,'scenes'));
@@ -1043,7 +1085,7 @@ if errorlevel 1 (
                 }
             }
             await inventory(output);files.sort((a,b)=>a.path.localeCompare(b.path));
-            return {path:output,files,totalBytes:files.reduce((sum,file)=>sum+file.bytes,0),scenes:scenes.length,lodMissing:manifest.lodMissing??[],lodCached:manifest.lodDerivatives?.length??0};
+            return {path:output,files,...(authority?{authority}:{}),totalBytes:files.reduce((sum,file)=>sum+file.bytes,0),scenes:scenes.length,lodMissing:manifest.lodMissing??[],lodCached:manifest.lodDerivatives?.length??0};
         }catch(error){
             if(!published){await rm(stage,{recursive:true,force:true}).catch(()=>{});if(backedUp)await rename(backup,output).catch(()=>{});}
             throw error;

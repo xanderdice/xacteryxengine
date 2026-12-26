@@ -6,7 +6,9 @@ Build 3D browser games and interactive websites with **JavaScript, WebGPU and WG
 
 [Quick start](#quick-start) · [First scene in JavaScript](#first-scene-in-javascript) · [Editor guide](docs/EDITOR.md) · [API](docs/API.md) · [Performance test](#webgpu-occlusion-test) · [Changelog](CHANGELOG.md)
 
-**0.10.131 · Pre-1.0** · No npm packages to install for the core build.
+**0.10.140 · Pre-1.0** · No npm packages to install for the core build.
+
+**Optional network play.** Script bindings support shared, client and server authority. The [network guide](src/manual.md#network-authority) covers client exports, the headless Node host, binary WebSocket sessions and prediction.
 
 **Scene contract change in 0.10.131.** Scalable systems use `processPreset` and inherit project quality through `global`. Use `weatherPreset` for weather, `visualPreset` for atmosphere and `effectPreset` for particle and volume styles. AO and bloom are now groups under `rendering`. Update older scene documents and scripts before loading them. The engine does not translate retired names. See the [preset examples and schema](src/manual.md#processing-and-content-presets).
 

@@ -23,33 +23,64 @@ export function readPlayerControls(camera,input){
 
 // Processed controls crossing the thread boundary, not another raw browser input.
 // Held axes persist; impulses coalesce exactly as Input does until a consumer reads them.
+const validAxis = value => Number.isFinite(value) && Math.abs(value) <= 1;
+const validImpulse = value => Number.isFinite(value) && Math.abs(value) <= 1e6;
+const optionalFlag = value => value === undefined || typeof value === 'boolean';
+
 export class SimulationInput {
-    constructor(){this.clear();}
-    clear(){
-        this.hasFocus=false;
-        this.character={x:0,z:0,jump:false};
-        this.camera={x:0,y:0,z:0,dx:0,dy:0,wheel:0,buttons:0,locked:false,fast:false,touchActive:false,touchMove:false,touchLook:false};
+    constructor() {
+        this.character = {};
+        this.camera = {};
+        this.clear();
     }
-    accept(sample){
-        const c=sample?.character,v=sample?.camera,focus=sample?.focused;
-        const axis=n=>Number.isFinite(n)&&Math.abs(n)<=1;
-        const impulse=n=>Number.isFinite(n)&&Math.abs(n)<=1e6;
-        if(typeof focus!=='boolean'||!c||!v||![c.x,c.z,v.x,v.y,v.z].every(axis)||typeof c.jump!=='boolean'||
-            ![v.dx,v.dy,v.wheel].every(impulse)||!Number.isInteger(v.buttons)||v.buttons<0||v.buttons>31||
-            ![v.locked,v.fast].every(x=>typeof x==='boolean')||['touchActive','touchMove','touchLook'].some(k=>v[k]!==undefined&&typeof v[k]!=='boolean'))throw Error('Invalid remote input sample');
-        if(!focus){this.clear();return;}
-        const dx=this.camera.dx+v.dx,dy=this.camera.dy+v.dy,wheel=this.camera.wheel+v.wheel;
-        if(![dx,dy,wheel].every(impulse))throw Error('Remote input impulse budget exceeded');
-        this.hasFocus=true;
-        this.character={x:c.x,z:c.z,jump:this.character.jump||c.jump};
-        this.camera={x:v.x,y:v.y,z:v.z,dx,dy,wheel,buttons:v.buttons,locked:v.locked,fast:v.fast,
-            touchActive:v.touchActive===true,touchMove:v.touchMove===true,touchLook:v.touchLook===true};
+    clear() {
+        this.hasFocus = false;
+        const c = this.character, v = this.camera;
+        c.x = c.z = 0;
+        c.jump = false;
+        v.x = v.y = v.z = v.dx = v.dy = v.wheel = v.buttons = 0;
+        v.locked = v.fast = v.touchActive = v.touchMove = v.touchLook = false;
+    }
+    accept(sample) {
+        const c = sample?.character, v = sample?.camera, focus = sample?.focused;
+        if (typeof focus !== 'boolean' || !c || !v || !validAxis(c.x) || !validAxis(c.z) ||
+            !validAxis(v.x) || !validAxis(v.y) || !validAxis(v.z) || typeof c.jump !== 'boolean' ||
+            !validImpulse(v.dx) || !validImpulse(v.dy) || !validImpulse(v.wheel) ||
+            !Number.isInteger(v.buttons) || v.buttons < 0 || v.buttons > 31 ||
+            typeof v.locked !== 'boolean' || typeof v.fast !== 'boolean' || !optionalFlag(v.touchActive) ||
+            !optionalFlag(v.touchMove) || !optionalFlag(v.touchLook)) throw Error('Invalid remote input sample');
+        if (!focus) return this.clear();
+        const camera = this.camera, character = this.character;
+        const dx = camera.dx + v.dx, dy = camera.dy + v.dy, wheel = camera.wheel + v.wheel;
+        if (!validImpulse(dx) || !validImpulse(dy) || !validImpulse(wheel)) throw Error('Remote input impulse budget exceeded');
+        this.hasFocus = true;
+        character.x = c.x;
+        character.z = c.z;
+        character.jump ||= c.jump;
+        camera.x = v.x;
+        camera.y = v.y;
+        camera.z = v.z;
+        camera.dx = dx;
+        camera.dy = dy;
+        camera.wheel = wheel;
+        camera.buttons = v.buttons;
+        camera.locked = v.locked;
+        camera.fast = v.fast;
+        camera.touchActive = v.touchActive === true;
+        camera.touchMove = v.touchMove === true;
+        camera.touchLook = v.touchLook === true;
     }
     focused(){return this.hasFocus;}
     pointerLocked(){return this.camera.locked;}
     mouseButtons(){return this.camera.buttons;}
     touchNavigationActive(){return this.camera.touchActive;}
-    readCharacterControls(){const c={...this.character};this.character.jump=false;return c;}
+    readCharacterControls(out = {}) {
+        out.x = this.character.x;
+        out.z = this.character.z;
+        out.jump = this.character.jump;
+        this.character.jump = false;
+        return out;
+    }
     readCameraControls(){const c={...this.camera};this.camera.dx=this.camera.dy=this.camera.wheel=0;return c;}
 }
 
@@ -183,12 +214,14 @@ export class Input {
             else {style.touchAction=this.previousTouchAction??'';delete this.previousTouchAction;}
         }
     }
-    touchMovement(){
+    touchMovement(out = {}) {
         const p=this.moveTouch;
-        if(!p)return {x:0,z:0};
+        if (!p) { out.x = out.z = 0; return out; }
         const x=(p.x-p.originX)/p.radius,z=(p.originY-p.y)/p.radius,n=Math.hypot(x,z);
         const scale=n>.15?Math.min(1,(n-.15)/.85)/n:0;
-        return {x:x*scale,z:z*scale};
+        out.x = x*scale;
+        out.z = z*scale;
+        return out;
     }
     touchNavigationActive(){return !!(this.moveTouch||this.lookTouch||this.touchDX||this.touchDY);}
     readCameraControls(){
@@ -205,18 +238,19 @@ export class Input {
     }
     // Consumer-driven sampling, once per fixed step when a player is enabled.
     // World-space LH axes; keyboard, then held touch stick, then gamepad.
-    readCharacterControls() {
+    readCharacterControls(out = {}) {
         if (!this.focused()) {
             this.jumpPressed = this.touchJump = false;
             this.padJump = null;
-            return {x:0,z:0,jump:false};
+            out.x = out.z = 0;
+            out.jump = false;
+            return out;
         }
-        const key = (a,b) => Number(this.isDown(a) || this.isDown(b));
-        let x=key('KeyD','ArrowRight')-key('KeyA','ArrowLeft');
-        let z=key('KeyW','ArrowUp')-key('KeyS','ArrowDown');
+        let x = Number(this.isDown('KeyD') || this.isDown('ArrowRight')) - Number(this.isDown('KeyA') || this.isDown('ArrowLeft'));
+        let z = Number(this.isDown('KeyW') || this.isDown('ArrowUp')) - Number(this.isDown('KeyS') || this.isDown('ArrowDown'));
         let jump=this.jumpPressed===true||this.touchJump, pad;
         this.jumpPressed=this.touchJump=false;
-        if(!x&&!z&&this.moveTouch)({x,z}=this.touchMovement());
+        if(!x&&!z&&this.moveTouch)({x,z}=this.touchMovement(out));
         try { pad=this.getGamepad(); }
         catch (error) { if(error.name!=='SecurityError')throw error; }
         if(pad?.connected!==false && pad?.mapping==='standard') {
@@ -231,7 +265,10 @@ export class Input {
             jump ||= held && this.padJump===false;
             this.padJump=held;
         }else this.padJump=null;
-        return {x,z,jump};
+        out.x = x;
+        out.z = z;
+        out.jump = jump;
+        return out;
     }
     // Call only when the transport can accept a sample; these readers consume edges.
     captureSimulationControls(){

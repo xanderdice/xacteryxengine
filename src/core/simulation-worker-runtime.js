@@ -5,6 +5,7 @@ import {chunkSizeField,resolveChunkSize} from '../streaming/world-grid.js';
 import {World,validGuid} from './world.js';
 import {Clock} from './clock.js';
 import {ScriptSystem,registerModuleScripts} from './scripts.js';
+import {collectAuthorityAssets} from './scene-authority.js';
 import {Physics,physicsGridRangeBytes} from '../physics/physics.js';
 import {ParallelContacts} from '../physics/parallel-contacts.js';
 import {AnimationSystem,animationPresets} from '../animation/animator.js';
@@ -29,7 +30,7 @@ function usesLocalMatrix(a){
 // The Worker owns authoritative data. The consumer pulls complete matrices
 // for a declared layout; authored scenes publish a new revision when their layout changes.
 // No GPU objects, DOM or editor privileges cross it.
-export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
+export function createSimulationEndpoint(post,{createContactWorker=null,registerScripts=null}={}) {
     let engine,targets,metrics,poseTargets=[],morphTargets=[],snapshotFloats=0,sceneShape,sceneRevision,sceneDataRevision,localMatrices,timer=null,paused=true,closed=false,initializing=false,fault=null,interpolatePoses=false,combinedInterpolation=false,poseEpoch=0,visualMatrixOffset=0,audioActors=[],audioByActor=new Map(),audioSequence=0,sceneRoot,topologyRevision=0,topologyDirty=false,prefabRequest=null,workerRenderCount=0,workerModelNodes=0;
     let recoveryChannel=null,settingsRevision=-1;
     // Fixed-size rolling timing window; no per-step allocations or sorts.
@@ -440,6 +441,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
         const world=new World({retireGuids:true}),clock=new Clock({...message.clock,fps:0});
         engine={
             world,
+            runtimeRole: message.options?.runtimeRole ?? 'standalone',
             systems,
             root:world.root,
             get floatingOrigin(){return originOverride??this.worldSettings?.floatingOrigin??false;},
@@ -488,8 +490,19 @@ export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
             const {SceneManager}=await import('./scene-manager.js');
             if(closed)return;
             engine.scenes=new SceneManager(engine);
+            if (registerScripts) await registerScripts(engine.scripts);
             if(module)await module.registerSimulationScripts(engine.scripts);
-            if(scriptEntries)await registerModuleScripts(engine.scripts,scriptEntries.map(([id,path])=>[id,new URL(path,self.location.href)]));
+            if (scriptEntries) {
+                let entries = scriptEntries;
+                if (engine.runtimeRole === 'client') {
+                    const documents = [message.scene];
+                    for (const [, prefab] of message.options.prefabs ?? []) documents.push(prefab);
+                    const {serverScriptAssets} = collectAuthorityAssets(documents);
+                    const excluded = new Set(serverScriptAssets);
+                    entries = entries.filter(([asset]) => !excluded.has(asset));
+                }
+                await registerModuleScripts(engine.scripts, entries.map(([id,path])=>[id,new URL(path,self.location.href)]));
+            }
             if(closed)return;
             const assets=new Map(),models=message.options?.models??[];
             engine.workerRenderAssets=assets;
@@ -559,6 +572,65 @@ export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
         });
     }
 
+    function packDeformations(values, validatedPoses) {
+        // Resolve any lazy pose before copying the matching world matrices.
+        for(const entry of poseTargets){
+            const {a,animator,skeleton,offset,joints,localOffset}=entry;
+            if(a.getComponent('animator')!==animator||!animator.enabled||animator.skeleton!==skeleton||!a.active&&!sceneShape)throw Error('Worker pose target changed');
+            if(!a.active){values.fill(0,offset,interpolatePoses?localOffset+joints*10+1:offset+joints*16);if(interpolatePoses)entry.previousSample=null;continue;}
+            const pose=engine.animation.getPose(a);
+            if(!pose||pose.palette.length!==joints*16)throw Error('Invalid worker pose');
+            if(validatedPoses?.get(pose)!==skeleton){
+                for(let i=0;i<pose.palette.length;i++)if(!Number.isFinite(pose.palette[i]))throw Error('Invalid worker pose');
+                if(interpolatePoses&&!validLocalPose(skeleton,pose.localTRS))throw Error('Invalid worker local pose');
+                validatedPoses?.set(pose,skeleton);
+            }
+            values.set(pose.palette,offset);
+            if(interpolatePoses){
+                values.set(pose.localTRS,localOffset);values[localOffset+joints*10]=Number(poseContinuous(entry));
+            }
+        }
+        for(const {actor,state,offset,count} of morphTargets){
+            if(!actor.active){values.fill(0,offset,offset+count);continue;}
+            const animator=actor.getComponent('animator');
+            const weights=state.sample(animator.clip,engine.animation.getSampleTime(actor),engine.animation.getBlendSample(actor));
+            if(weights.length!==count||!weights.every(Number.isFinite))throw Error('Invalid worker morph weights');
+            values.set(weights,offset);
+        }
+    }
+    function packMatrices(values, offset, visual) {
+        // With no presentation epoch the combined visual block equals the exact block.
+        if(combinedInterpolation&&visual&&!engine.world.presentationEpoch)values.copyWithin(offset,0,targets.length*17);
+        else {
+            // No gameplay callbacks run during this synchronous pack.
+            // Consecutive siblings share the parent's activation chain.
+            let parent, parentActive=true;
+            for(let i=0,o=offset;i<targets.length;i++,o+=17){
+                const a=targets[i];
+                if(a.parent!==parent){parent=a.parent;parentActive=parent===null||parent.active;}
+                const active=!a.destroyed&&a.enabled&&parentActive;values[o]=active?1:0;
+                if(active){
+                    const t=a.transform,presenting=visual&&t.presenting;
+                    if(localMatrices?.[i]){
+                        // Native descendants publish local TRS. Their world
+                        // presentation matrix is only needed by a world consumer.
+                        if(t.dirty)t.updateSimulation();
+                        values.set(presenting?t.presentationLocal??t.local:t.local,o+1);
+                    }else values.set(presenting?t.update():t.dirty?t.updateSimulation():t.world,o+1);
+                }
+                else if(sceneShape)values.fill(0,o+1,o+17);
+            }
+        }
+    }
+    function packedCamera(visual) {
+        const c=sceneShape&&engine.camera?.active&&engine.camera.getComponent('camera');
+        return c?.enabled?{
+            guid:engine.camera.guid,
+            target:cameraViewTarget(engine.camera,visual?engine.camera.transform.update():engine.camera.transform.updateSimulation(),!visual),
+            projection:{near:c.near??.1,far:c.far??1000,fov:c.fov??60}
+        }:null;
+    }
+
     function publishSnapshot(message,id){
         const packStart=performance.now();
         validateSceneTopology();
@@ -585,67 +657,16 @@ export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
             const buffer=eligible&&deltaScratch?.byteLength===bytes?deltaScratch:message.buffer instanceof ArrayBuffer&&message.buffer.byteLength===bytes?message.buffer:new ArrayBuffer(bytes);
             deltaScratch=null;
             const values=new Float32Array(buffer),validatedPoses=poseTargets.length>1?new Map():null;
-            // Resolve any lazy pose before copying the matching world matrices.
-            for(const entry of poseTargets){
-                const {a,animator,skeleton,offset,joints,localOffset}=entry;
-                if(a.getComponent('animator')!==animator||!animator.enabled||animator.skeleton!==skeleton||!a.active&&!sceneShape)throw Error('Worker pose target changed');
-                if(!a.active){values.fill(0,offset,interpolatePoses?localOffset+joints*10+1:offset+joints*16);if(interpolatePoses)entry.previousSample=null;continue;}
-                const pose=engine.animation.getPose(a);
-                if(!pose||pose.palette.length!==joints*16)throw Error('Invalid worker pose');
-                if(validatedPoses?.get(pose)!==skeleton){
-                    for(let i=0;i<pose.palette.length;i++)if(!Number.isFinite(pose.palette[i]))throw Error('Invalid worker pose');
-                    if(interpolatePoses&&!validLocalPose(skeleton,pose.localTRS))throw Error('Invalid worker local pose');
-                    validatedPoses?.set(pose,skeleton);
-                }
-                values.set(pose.palette,offset);
-                if(interpolatePoses){
-                    values.set(pose.localTRS,localOffset);values[localOffset+joints*10]=Number(poseContinuous(entry));
-                }
-            }
-            for(const {actor,state,offset,count} of morphTargets){
-                if(!actor.active){values.fill(0,offset,offset+count);continue;}
-                const animator=actor.getComponent('animator');
-                const weights=state.sample(animator.clip,engine.animation.getSampleTime(actor),engine.animation.getBlendSample(actor));
-                if(weights.length!==count||!weights.every(Number.isFinite))throw Error('Invalid worker morph weights');
-                values.set(weights,offset);
-            }
-            const packMatrices=(offset,visual)=>{
-                // With no presentation epoch the combined visual block equals the exact block.
-                if(combinedInterpolation&&visual&&!engine.world.presentationEpoch)values.copyWithin(offset,0,targets.length*17);
-                else {
-                    // No gameplay callbacks run during this synchronous pack.
-                    // Consecutive siblings share the parent's activation chain.
-                    let parent, parentActive=true;
-                    for(let i=0,o=offset;i<targets.length;i++,o+=17){
-                        const a=targets[i];
-                        if(a.parent!==parent){parent=a.parent;parentActive=parent===null||parent.active;}
-                        const active=!a.destroyed&&a.enabled&&parentActive;values[o]=active?1:0;
-                        if(active){
-                            const t=a.transform,presenting=visual&&t.presenting;
-                            if(localMatrices?.[i]){
-                                // Native descendants publish local TRS. Their world
-                                // presentation matrix is only needed by a world consumer.
-                                if(t.dirty)t.updateSimulation();
-                                values.set(presenting?t.presentationLocal??t.local:t.local,o+1);
-                            }else values.set(presenting?t.update():t.dirty?t.updateSimulation():t.world,o+1);
-                        }
-                        else if(sceneShape)values.fill(0,o+1,o+17);
-                    }
-                }
-                const c=sceneShape&&engine.camera?.active&&engine.camera.getComponent('camera');
-                return c?.enabled?{
-                    guid:engine.camera.guid,
-                    target:cameraViewTarget(engine.camera,visual?engine.camera.transform.update():engine.camera.transform.updateSimulation(),!visual),
-                    projection:{near:c.near??.1,far:c.far??1000,fov:c.fov??60}
-                }:null;
-            };
-            const camera=packMatrices(0,sampleVisual&&!combinedInterpolation);
+            packDeformations(values,validatedPoses);
+            const firstVisual = sampleVisual && !combinedInterpolation;
+            packMatrices(values,0,firstVisual);
+            const camera=packedCamera(firstVisual);
             // Keep exact matrices and palettes together. A second, optional
             // matrix block is sampled by the existing PhysicsPresentation
             // at the same fraction used by the consumer for joint TRS.
             let visualCamera;
             if(combinedInterpolation){
-                if(sampleVisual){beginVisual();visualCamera=packMatrices(visualMatrixOffset,true);}
+                if(sampleVisual){beginVisual();packMatrices(values,visualMatrixOffset,true);visualCamera=packedCamera(true);}
                 else values.fill(0,visualMatrixOffset);
             }
             let wire=buffer,encoding='full';
@@ -773,5 +794,35 @@ export function createSimulationEndpoint(post,{createContactWorker=null}={}) {
             }
         }
     }
-    return {receive,dispose};
+    // A local headless host drives the same Clock and packing code synchronously.
+    // These methods are never commands on the Worker message channel.
+    const manual = {manualFrame:true};
+    const noRender = () => {};
+    const poseCache = new Map();
+    function requireHost() {
+        if (closed || !paused || !targets || !sceneShape || engine.runtimeRole !== 'server') {
+            throw Error('Paused server endpoint required');
+        }
+    }
+    function advance() {
+        requireHost();
+        engine.clock.rebase();
+        engine.clock.tick(performance.now(), step, noRender, manual);
+    }
+    function layout() {
+        requireHost();
+        validateSceneTopology();
+        return {topologyRevision, snapshotFloats, targets:describeTargets(), ...describePoses(), ...describeMorphs()};
+    }
+    function pack(values) {
+        requireHost();
+        if (values.length !== snapshotFloats) throw Error('Snapshot layout mismatch');
+        poseCache.clear();
+        packDeformations(values, poseCache);
+        packMatrices(values, 0, false);
+    }
+    return {receive,dispose,advance,layout,pack,
+        get engine() { requireHost(); return engine; },
+        get revision() { requireHost(); return topologyRevision; }
+    };
 }

@@ -1,5 +1,6 @@
 // UI labels only; actant names, paths, code and authored data are never translated.
 const en={
+    'Autoridad':'Authority', 'Compartida':'Shared', 'Cliente':'Client', 'Servidor':'Server',
     'Editar Bloom HDR y dispersión atmosférica':'Edit HDR Bloom and aerial scattering',
     'halationIntensity':'Halation intensity',
     'halationTint':'Halation tint',

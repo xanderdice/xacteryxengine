@@ -18,7 +18,8 @@ export {compose,multiply,parentLocalDelta,worldBounds,fromEuler,quatToEuler,rota
 export {audioDocuments,referencedAssets,renderDocuments,sceneCount,scriptDocuments} from './core/scene-references.js';
 export {validateSceneSettingsAssets} from './core/scene-settings.js';
 export {isPrefabAsset,prefabDocument,migrateEffectComponents} from './core/scene.js';
-export {scriptBindings,validateScriptBindings,registerModuleScripts} from './core/scripts.js';
+export {collectAuthorityAssets,sanitizeSceneForClient} from './core/scene-authority.js';
+export {ScriptSystem,scriptAuthorities,scriptBindings,validateScriptBindings,registerModuleScripts} from './core/scripts.js';
 export {Transform,World} from './core/world.js';
 export {toLinear,toSRGB} from './gpu/textures.js';
 export {Physics,physicsComponentError} from './physics/physics.js';
@@ -32,3 +33,4 @@ export {volumeEffectSettings,volumePresetNames,volumeDefaultPreset,volumeProcess
 export {decodeGaussianPLY,gaussianPLYHeader,isGaussianSplatAsset,isStreamedSplatAsset,encodeGaussianStream,openGaussianStream,SPLAT_BYTES} from './assets/gaussian-splat.js';
 export {gaussianSplatSettings,gaussianSplatPresets,splatModelMatrix,splatSourceAxes,defaultSplatAxes} from './renderer/gaussian-splat-settings.js';
 export {splatDocuments} from './core/scene-references.js';
+export {NetworkSession} from './net/network-session.js';

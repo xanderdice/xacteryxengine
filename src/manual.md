@@ -1,6 +1,6 @@
 # Xactora Engine — Programming Manual
 
-**API reference for 0.10.133** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
+**API reference for 0.10.138** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
 
 This manual is written for JavaScript developers integrating Xactora into games, interactive websites and tools, with or without the visual editor. It documents the current application entry, runtime lifecycle, scene and material contracts, resource handling, graphics configuration and public exports. The field tables and member inventory at the end were regenerated from the current source rather than copied from historical line numbers. Scene `metadata` is an optional plain object opaque to the runtime; authoring applications own their metadata contracts and migration. The source validators remain authoritative; an exported implementation detail is not necessarily a supported high-level application operation.
 
@@ -125,6 +125,56 @@ if (target) {
 }
 await game.play();
 ```
+
+### Network authority
+
+Each Script binding accepts `authority`. The Inspector exposes Shared, Client and Server. Omitting the field preserves the original document and means `shared` at execution. A standalone ScriptSystem runs all three. A client runs client and shared bindings. A server runs server and shared bindings. Set `runtimeRole` on the runtime or in the second argument to `new ScriptSystem(engine, {runtimeRole})`. The filter runs before registration lookup. Only register trusted classes for the selected role.
+
+`sanitizeSceneForClient(scene)` returns `{document, clientScriptAssets, serverScriptAssets}`. The source stays intact. Server-only bindings, their serialized attributes, empty Script components and matching script assets are removed from the copy. `collectAuthorityAssets(scene)` also accepts an array of scene and prefab documents. An asset cannot be both private and downloadable in a single selection. Keep secrets out of names, metadata, visible components and client attributes.
+
+Play and the project build use the client copy. In a split project, client script dependencies must be statically imported and registered. Private script IDs appear in the trusted project build result under `authority`, outside the downloadable game. Inspect the same split for a deployment with `node --experimental-vm-modules tools/build.js --authority Main.json Enemy.prefab.json`. This command prints the private inventory when a split exists. The ordinary engine build remains unchanged.
+
+#### Headless host
+
+Use an application-owned HTTP(S) server. Keep server source, dependencies and the original scene outside its static file root. This example uses the default player motor and a game-provided admission check.
+
+```js
+import {AuthorityServer} from './src/net/authority-server.js';
+import {attachAuthorityWebSocket} from './src/net/ws-server.js';
+
+export async function startRoom(http, scene, registerScripts, origin, authorize) {
+    const room = await AuthorityServer.open(scene, {
+        fixedHz: 60, snapshotHz: 20, registerScripts,
+        playerRender: {enabled: true, mesh: 'box', material: 'matte', mobility: 'dynamic'}
+    });
+    const detach = attachAuthorityWebSocket(http, room, {path: '/play', origin, authorize});
+    room.start();
+    return () => {
+        detach();
+        room.close();
+    };
+}
+```
+
+Use a v2 scene with active identity root and fixed world origin. Supply logical GLB definitions in `models` for native rigs. The room runs the same headless simulation endpoint and Clock as a local Worker. For deterministic hosts call `room.step()` once per fixed tick instead of starting the timer. Connections receive fresh player GUIDs. Each peer has a SimulationInput, an eight-command queue and an independent delta base. A tick consumes at most one command. Excessive bursts collapse to the latest intent. Missing input means neutral axes, with gravity still active. The server never accepts client transforms, simulation duration or speed.
+
+Default movement uses world X/Z, speed 4 m/s, normalized diagonals, jump on button bit 0 and ground at Y=0. Use the same deterministic `movement(position, velocity, input, dt, speed)` function on both peers for custom movement. Use `constrain(peer, dt, engine)` on the server to resolve game-specific collision and movement rules in `peer.position` and `peer.velocity`. The built-in player motor does not automatically sweep scene colliders. Use TLS and a synchronous `authorize(request)` check for deployed games. Origin filtering alone cannot authenticate a player.
+
+#### Browser client
+
+```js
+import {NetworkSession} from './build/xactora-engine.min.js';
+
+export function joinRoom(renderer, assets, input, url, registerScripts) {
+    return new NetworkSession({renderer, assets, input, registerScripts}).connect(url);
+}
+```
+
+Prepare renderer-owned resources in the assets Map before connecting, including the player mesh and material. Register client and shared classes synchronously from trusted modules. The session never imports code from a packet. Use a dedicated presentation world. Call `session.update(now)` with monotonic milliseconds before submitting the render frame. The network session supplies mirrors to the renderer. The application owns camera selection and drawing. A static export does not start a server or connect automatically. Use `session.close()` to retire the mirrors, release scripts and close the socket.
+
+For a deterministic transport, provide `send(bytes, length)`, forward the valid prefix synchronously to `receive(bytes, length)`, and use `session.step({moveX, moveZ, buttons, yaw, pitch})` at the negotiated cadence. Return false on backpressure. Buffers are borrowed until send returns. Use `session.localPlayerGuid` for the local mirror. Client prediction defaults to 128 pending inputs and a 0.02 m tolerance. Unacknowledged slots are replayed with the same fixed step after a correction. Visual offsets decay independently of simulation. Configure `prediction: {movement, tolerance, capacity}` as needed. Remote translations interpolate between the last two accepted snapshots. On topology changes the interpolation history is reset.
+
+The little-endian wire format uses a 16-byte common header, a 25-byte input body, and a 13-byte snapshot prefix before the full or delta payload. The payload preserves the endpoint's matrix and pose layout and appends three velocity floats per player in roster order. Control frames carry UTF-8 scene and topology descriptors only on admission or structural changes. Snapshots use binary data exclusively. Missing delta bases require a full snapshot. The host forces periodic keyframes and limits snapshot traffic per client to a token budget of 512 KiB/s by default, with capacity for one complete snapshot. Maximum snapshot size is 2 MiB. Handshake and topology messages are limited to 8 MiB each. WebSocket delivery creates platform-owned messages and a byte view at the browser boundary.
 
 ## 6. Engine-level integration and resources
 

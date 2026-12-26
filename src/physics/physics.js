@@ -148,7 +148,10 @@ export class Physics {
         this.indexGeneration=0;
         this.lastStepIndexGeneration=-1;
         this.streaming=new PhysicsStreaming(world);this.solver=new DynamicSolver();this.jointSolver=new JointSolver();this.angular=new SphereAngular();
-        this.triggerPairs=new Map();this.triggerEvents=[];this.stats={};
+        this.triggerPairs = new Map();
+        this.nextPairs = new Map();
+        this.triggerEvents = [];
+        this.stats = {};
         // Step-owned scratch; public queries and trigger events retain independent results.
         this.stepBodies=[];this.stepCharacters=[];this.stepJoints=[];this.characterAnchors=[];
         this.dynamicEntries=[];this.entryPool=[];
@@ -193,7 +196,7 @@ export class Physics {
         this.clearRayIndex();
         const dead=p=>p.actant.destroyed||p.trigger.destroyed;
         for(const [key,p] of this.triggerPairs)if(dead(p))this.triggerPairs.delete(key);
-        if(this.nextPairs&&this.nextPairs!==this.triggerPairs)for(const [key,p] of this.nextPairs)if(dead(p))this.nextPairs.delete(key);
+        for(const [key,p] of this.nextPairs)if(dead(p))this.nextPairs.delete(key);
         this.triggerEvents=this.triggerEvents.filter(p=>!dead(p));
         let invalid=this.dynamicQueryColliders.some(c=>c.actant.destroyed);
         if(!invalid)for(const c of this.staticCache.keys())if(c.actant.destroyed){invalid=true;break;}
@@ -474,7 +477,8 @@ export class Physics {
             jointsSkipped:0,
             angularBodies:0
         };
-        this.triggerEvents=[];this.nextPairs=new Map();
+        this.triggerEvents=[];
+        if (this.nextPairs.size) this.nextPairs.clear();
         const detailed=this.profileSteps&&this.profileSteps!=='coarse';
         const profile=this.profileSteps?{
             indexMs:0,
@@ -599,7 +603,11 @@ export class Physics {
                 this.stepCharactersWithInput(chars,stream,dt,readPlayerInput,cameraRelativeMove);
             }else this.solver.releaseScratch();
             for(const [key,pair] of this.triggerPairs)if(!this.nextPairs.has(key))this.triggerEvents.push({...pair,type:'exit'});
-            this.triggerPairs=this.nextPairs;
+            // Keep both sides of enter/stay/exit detection across ticks.
+            const previousPairs = this.triggerPairs;
+            this.triggerPairs = this.nextPairs;
+            this.nextPairs = previousPairs;
+            if (previousPairs.size) previousPairs.clear();
             this.stats.streaming=stream.report();
             this.stats.triggerEvents=this.triggerEvents.length;
             this.stats.stepMs=performance.now()-start-captureMs;

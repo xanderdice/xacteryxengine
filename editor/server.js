@@ -1,6 +1,10 @@
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
+import {World} from '../src/core/world.js';
+import {serializeScene} from '../src/core/scene.js';
+import {AuthorityServer} from '../src/net/authority-server.js';
+import {attachAuthorityWebSocket} from '../src/net/ws-server.js';
 import {realpath,stat,readFile} from 'node:fs/promises';
 import {resolve,sep,extname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -33,6 +37,70 @@ if(missing.length){
  throw Error('Xactora Engine requires a compiled runtime; run START.bat');
 }
 const projects=new EditorProjects(undefined,root);
+// A fixed, local-only certification room. It never loads project code, files,
+// private assets or arbitrary scene data from an HTTP request.
+let dualRoom = null, detachDual = null, dualStarting = false;
+const dualCounts = {server:0,shared:0};
+const dualAssets = {
+ server:'asset-00000000-0000-4000-8000-000000000101',
+ shared:'asset-00000000-0000-4000-8000-000000000102',
+ client:'asset-00000000-0000-4000-8000-000000000103'
+};
+function dualScene() {
+ const world=new World(),room=world.createActant('Certification room');
+ const wall=world.createActant('Static obstacle');
+ wall.transform.setPosition(1,.9,0);
+ wall.addComponent('collider',{type:'box',halfExtents:[.1,.9,3]});
+ room.addChild(wall);
+ // The production delta codec requires >=512 bytes of snapshot payload.
+ // Static actants make this a real delta-replication audit, not a tiny full-only room.
+ for(let i=0;i<12;i++)room.addChild(world.createActant('Static fixture '+i));
+ room.addComponent('script',{bindings:Object.entries(dualAssets).map(([authority,asset])=>({asset,enabled:true,authority}))});
+ return serializeScene(room,{format:'entities'});
+}
+function closeDual() {
+ detachDual?.();detachDual=null;
+ dualRoom?.close();dualRoom=null;
+}
+async function dualRequest(req,res,path) {
+ if(req.method!=='GET'&&req.headers.origin!==`http://127.0.0.1:${port}`)throw Error('Forbidden');
+ if(path==='/__lab/dual-authority/start') {
+  if(req.method!=='POST'||dualRoom||dualStarting)throw Error('Room unavailable');
+  dualStarting=true;
+  dualCounts.server=dualCounts.shared=0;
+  let room;
+  try {
+   room=await AuthorityServer.open(dualScene(),{fixedHz:60,snapshotHz:60,
+    registerScripts:scripts=>{
+     scripts.register(dualAssets.server,class {onUpdate(){dualCounts.server++;}});
+     scripts.register(dualAssets.shared,class {onUpdate(){dualCounts.shared++;}});
+    }
+   });
+  } finally {dualStarting=false;}
+  try {
+   detachDual=attachAuthorityWebSocket(server,room,{path:'/__lab/dual-authority/socket',origin:`http://127.0.0.1:${port}`});
+   dualRoom=room;
+   room.start(error=>{console.error('Dual-authority audit:',error);closeDual();});
+  } catch(error){room.close();throw error;}
+  res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
+  res.end(JSON.stringify({path:'/__lab/dual-authority/socket'}));return;
+ }
+ if(path==='/__lab/dual-authority/status') {
+  if(req.method!=='GET'||!dualRoom)throw Error('Room unavailable');
+  const players=dualRoom.players.map(peer=>({guid:peer.playerActantGuid,x:peer.position[0],ack:peer.lastProcessedSequenceId}));
+  res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
+  res.end(JSON.stringify({players,tick:dualRoom.serverTick,scriptTicks:{...dualCounts}}));return;
+ }
+ if(path==='/__lab/dual-authority/stop') {
+  if(req.method!=='POST')throw Error('Forbidden');
+  const gpuTrackedBytes=dualRoom?.engine?.renderer?.resources?.bytes??0;
+  closeDual();
+  res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
+  res.end(JSON.stringify({socketsClosed:true,workersClosed:true,gpuTrackedBytes}));return;
+ }
+ throw Error('Forbidden');
+}
+
 const server=createServer(async(req,res)=>{
  try{
   if(![`127.0.0.1:${port}`,`localhost:${port}`].includes(req.headers.host))throw Error('Forbidden');
@@ -40,6 +108,7 @@ const server=createServer(async(req,res)=>{
   // Play runs on localhost, a different browser origin from the editor.
   // Authored scripts cannot invoke the privileged project-write endpoint.
   if(path==='/__editor/project'&&req.headers.host!==`127.0.0.1:${port}`)throw Error('Forbidden');
+  if(path.startsWith('/__lab/dual-authority/')){await dualRequest(req,res,path);return;}
   if(path==='/favicon.ico'&&['GET','HEAD'].includes(req.method)){res.writeHead(204,{'Cache-Control':'public, max-age=86400'});res.end();return;}
   if(path==='/__editor/project'){await editorRequest(req,res,projects);return;}
   if(path.startsWith('/__play/')){await projects.servePlay(req,res,url);return;}
@@ -85,4 +154,4 @@ const server=createServer(async(req,res)=>{
 });
 server.listen(port,'127.0.0.1',()=>{const address=`http://127.0.0.1:${port}${editorPath}`;console.log(`Xactora Engine ${version}: ${address}`);if(process.argv.includes('--open')&&process.platform==='win32'){const browser=spawn('rundll32.exe',['url.dll,FileProtocolHandler',address],{detached:true,stdio:'ignore',windowsHide:true});browser.on('error',error=>console.error(error.message));browser.unref();}});
 
-for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{server.close(()=>process.exit(0));server.closeAllConnections();});
+for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{closeDual();server.close(()=>process.exit(0));server.closeAllConnections();});

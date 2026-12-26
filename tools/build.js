@@ -5,6 +5,7 @@ import {SourceTextModule} from 'node:vm';
 import {spawnSync} from 'node:child_process';
 import {gzipSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
+import {collectAuthorityAssets} from '../src/core/scene-authority.js';
 import {buildFingerprint} from './build-fingerprint.js';
 
 // A deliberately restricted compiler for Xactora's own immutable, acyclic
@@ -74,7 +75,7 @@ function emit(m,g,editor=false){
 }
 const cacheCode=`const __xeCache=new Map();\nfunction __xeGet(id){if(__xeCache.has(id))return __xeCache.get(id);const factory=Object.hasOwn(__xeFactories,id)&&__xeFactories[id];if(!factory)throw Error('Unknown Xactora module: '+id);const api=factory();__xeCache.set(id,api);return api;}\n`;
 async function build(){
- const sourceIds=files('src').filter(id=>id!=='src/xactoraengine.global.js');
+ const sourceIds=files('src').filter(id=>id!=='src/xactoraengine.global.js'&&id!=='src/net/ws-server.js');
  const editorIds=files('editor/public').filter(id=>!id.startsWith('editor/public/audits/')&&id!=='editor/public/play.js');
  const g=graph([...sourceIds,...editorIds]);
  const reachable=new Set();
@@ -108,4 +109,10 @@ async function build(){
   console.log(`Build complete: ${engineIds.length} engine modules, ${editorIds.length} editor modules. Source-safe compaction; no external dependencies.`);
  }finally{rmSync(stage,{recursive:true,force:true});}
 }
-await build();
+// Private deployment inventory goes to stdout, never into the public bundle.
+if (process.argv[2] === '--authority') {
+ const files = process.argv.slice(3);
+ if (!files.length) throw Error('Expected scene or prefab paths');
+ const split = collectAuthorityAssets(files.map(file => JSON.parse(readFileSync(file, 'utf8'))));
+ if (split.serverScriptAssets.length) console.log(JSON.stringify(split));
+} else await build();

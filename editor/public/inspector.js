@@ -1,5 +1,5 @@
 import {engineAPI} from './engine-api.js';
-const {sceneComponentSchemas,sceneComponentOptions,sceneComponentDefaultValue,createSceneComponent,normalizeSceneComponentDefaults,validateSceneComponent,cameraControllerDefaults,physicsComponentError,scriptBindings,validateScriptBindings}=engineAPI;
+const {sceneComponentSchemas,sceneComponentOptions,sceneComponentDefaultValue,createSceneComponent,normalizeSceneComponentDefaults,validateSceneComponent,cameraControllerDefaults,physicsComponentError,scriptAuthorities,scriptBindings,validateScriptBindings}=engineAPI;
 import {componentSection,labelControl,selectControl,inlineProperty,colorControl,axisControl,axisLabel} from './fields.js';
 import {t} from './i18n.js';
 
@@ -196,11 +196,15 @@ export function field(parent, label, value, onChange, options, {
     });
     return row;
 }
+const authorityLabels = {shared:'Compartida', client:'Cliente', server:'Servidor'};
 function scriptFields(parent,data,{commit,pick}){
     const bindings=scriptBindings(data),change=fn=>commit(next=>{const list=scriptBindings(next);fn(list);return validateScriptBindings(list);});
     for(const [i,binding] of bindings.entries()){
         const body=componentSection(parent,`Script ${i+1}`,true);
         button(body,binding.asset,()=>pick('script',binding.asset,id=>change(list=>{list[i].asset=id;})));
+        const authority = selectControl(body.ownerDocument, scriptAuthorities.map(key => [key, t(authorityLabels[key])]), binding.authority ?? 'shared');
+        authority.onchange = () => change(list => { list[i].authority = authority.value; });
+        labelControl(body, t('Autoridad'), authority);
         field(body,'Habilitado',binding.enabled,v=>change(list=>{list[i].enabled=v;}));
         for(const [key,value] of Object.entries(binding.attributes)){
             field(body,key,value,v=>change(list=>{list[i].attributes[key]=v;}));button(body,'− '+key,()=>change(list=>{delete list[i].attributes[key];}));
@@ -211,7 +215,7 @@ function scriptFields(parent,data,{commit,pick}){
         if(i)button(body,'↑ Script',()=>change(list=>{[list[i-1],list[i]]=[list[i],list[i-1]];}));
         button(body,'Quitar script',()=>change(list=>{list.splice(i,1);}));
     }
-    button(parent,'Añadir script',()=>pick('script','',id=>change(list=>{list.push({asset:id,enabled:true,attributes:{}});})));
+    button(parent,'Añadir script',()=>pick('script','',id=>change(list=>{list.push({asset:id,enabled:true,authority:'shared',attributes:{}});})));
 }
 function componentAction(parent,icon,label,type,run,disabled=false){
     const b=parent.ownerDocument.createElement('button');b.type='button';b.className='icon-button';b.dataset.icon=icon;b.title=t(label)+' · '+type;b.setAttribute('aria-label',b.title);b.disabled=disabled;

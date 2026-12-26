@@ -1,3 +1,25 @@
+## 0.10.140 — Dual-authority physical audit candidate
+
+- Mirror static colliders in the network client World and use the same native Physics sweep for server movement, prediction and replay (boxes and OBBs). Keep per-motor scratch storage and quantize the collision result to the snapshot precision.
+- Reuse protocol input/snapshot decoding storage and a bounded receive buffer, growing only when a topology change requires it. The browser's incoming ArrayBuffer still requires a borrowed Uint8Array view to copy; absolute zero allocations at this WebSocket boundary cannot be guaranteed by the standard API.
+- Add a separate `dualAuthority` check to Unified Update Lab without modifying its 21 existing checks. The audit uses two browser WebSockets, a fixed local Node room, server-only script registration, collision, jitter, binary deltas and topology retirement. It must be run on the operator's browser before claiming physical 22/22 certification.
+- Add native static-collider parity regression tests. Full Node suite requires the externally supplied GLB fixtures excluded from source ZIPs.
+
+## 0.10.139 — Static collision parity (partial network hardening)
+
+- Add a pure shared collision callback to authoritative player movement and client prediction, including deterministic rewind/replay.
+- Add a two-peer collision parity regression test.
+- The browser WebSocket receive boundary still creates one TypedArray view per message; the browser API does not permit rebinding an existing TypedArray to an incoming ArrayBuffer.
+- Physical dual-authority audit #22 has not been integrated; 0.10.138 remains the certified checkpoint.
+
+## 0.10.138 — Script authority and network sessions
+
+- Add shared, client and server script bindings, role validation and a bilingual Inspector selector. Existing bindings default to shared.
+- Sanitize client scenes and runtime prefabs, restrict private modules in Play and exports, and report the deployment split separately from public files.
+- Drive a headless multiplayer room through the simulation endpoint. Add binary inputs, full and delta snapshots, topology updates and a Node WebSocket adapter.
+- Predict the local player, reconcile acknowledged inputs and interpolate remote translations through the existing presentation layer. Reuse input, trigger-pair and snapshot storage.
+- Cover authority, project builds, transport, loss recovery, backpressure and two-client prediction in Node. Physical Unified Update Lab and browser multiplayer validation remain pending.
+
 ## 0.10.131 — Processing and content presets
 
 - Standardize all scalable scene groups and components on `processPreset` with `global` inheritance. Group AO and bloom under `rendering.ao` and `rendering.bloom` and share the post-effect application path.

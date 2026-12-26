@@ -4,7 +4,7 @@ import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, sep, extname, dirname, join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-const [root]=process.argv.slice(2),base=resolve(root),context=createContext(Object.create(null)),modules=new Map();
+const [root,mode]=process.argv.slice(2),base=resolve(root),context=createContext(Object.create(null)),modules=new Map();
 function insidePackage(file){
     const rel=relative(base,file);
     if(isAbsolute(rel)||rel==='..'||rel.startsWith('..'+sep))throw Error('Import outside game package: '+rel);
@@ -60,15 +60,38 @@ async function linker(specifier,ref,extra){
     if(extname(fileURLToPath(url))==='.json'&&extra?.attributes?.type!=='json')throw Error('JSON import requires type json: '+specifier);
     return moduleAt(url);
 }
+// Read-only discovery is restricted to paths verified by the project service.
+// Only the separate, disposable build stage may rewrite module specifiers.
+async function inventory(entries, scripts) {
+    const allowed = new Set(scripts), linked = new Set(entries);
+    for (const path of linked) {
+        if (!allowed.has(path)) throw Error('Unregistered or private client import: ' + path);
+        const file = resolve(base,path);
+        insidePackage(file);
+        for (const specifier of dependencies(await readFile(file,'utf8'))) {
+            if (specifier === 'xactora') continue;
+            if (!specifier.startsWith('./') && !specifier.startsWith('../')) throw Error('Expected relative import');
+            const url = new URL(specifier,pathToFileURL(file));
+            if (url.protocol !== 'file:' || url.search || url.hash) throw Error('Invalid client module URL');
+            const dependency = insidePackage(fileURLToPath(url)).split(sep).join('/');
+            if (/\.js$/i.test(dependency)) linked.add(dependency);
+        }
+    }
+    process.stdout.write(JSON.stringify([...linked]));
+}
+
 try{
     let input='';
     for await(const chunk of process.stdin){input+=chunk;if(input.length>8*1024*1024)throw Error('Script manifest exceeds limit');}
     const {entries,scripts}=JSON.parse(input);
     if(![entries,scripts].every(list=>Array.isArray(list)&&list.every(path=>typeof path==='string')))throw Error('Invalid script manifest');
-    for(const path of scripts)await adapt(path);
-    for(const path of entries){
-        const entry=await moduleAt(pathToFileURL(resolve(base,path)));
-        const probe=new SourceTextModule('import value from "entry"; export { value };',{context});
-        await probe.link((name,ref,extra)=>ref===probe?entry:linker(name,ref,extra));
+    if (mode === 'inventory') await inventory(entries, scripts);
+    else {
+        for(const path of scripts)await adapt(path);
+        for(const path of entries){
+            const entry=await moduleAt(pathToFileURL(resolve(base,path)));
+            const probe=new SourceTextModule('import value from "entry"; export { value };',{context});
+            await probe.link((name,ref,extra)=>ref===probe?entry:linker(name,ref,extra));
+        }
     }
 }catch(error){console.error(error.message);process.exitCode=1;}

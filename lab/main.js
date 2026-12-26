@@ -7,6 +7,7 @@ import {auditNativeAssets} from './native-assets-audit.js';
 import {auditPerformance,soakDurations} from './performance-audit.js';
 import {auditTemporalAA} from './temporal-aa-audit.js';
 import {auditBuild} from './build-audit.js';
+import {auditDualAuthority} from './dual-authority-audit.js';
 import {auditVideoLoop} from './video-loop-audit.js';
 import {auditEditorScale} from './editor-scale-audit.js';
 import {auditProjectBrowser} from './project-browser-audit.js';
@@ -164,7 +165,8 @@ const checks=[
  ['vfx',auditVFX],
  ['volumeEffects',auditVolumeEffects],
  ['gaussianSplats',()=>auditGaussianSplats(document.querySelector('#sogCapture').files[0])],
- ['product',()=>projectRequest('productAudit')]
+ ['product',()=>projectRequest('productAudit')],
+ ['dualAuthority',auditDualAuthority]
 ];
 button.onclick=async()=>{
  button.disabled=mode.disabled=document.querySelector('#sogCapture').disabled=document.querySelector('#glbCapture').disabled=true;
@@ -175,7 +177,7 @@ button.onclick=async()=>{
  output.textContent='Ejecutando pruebas nativas…';
  const report={
   version,soakMode,requestedSoakDurationsMs:soakDurations[soakMode],
-  scope:`${version}: packaged runtime, common rendering, authoritative editing, management panels, virtual list scale, preferences navigation and independent scroll, video loop, web example, native build, temporal AA, performance fixtures, native bundles, adaptive quality and selectable presentation/physics soaks, historical native asset oracles, authored particles, AVI, Effects workspace and native instancing, Gaussian ranged PLY/XGS, SOG v1/v2/v3, native stable radix and indirect rendering, optional cafe and operator GLB captures, expanded Node suite; not the historical 16-gate Unified Update Lab`,
+  scope:`${version}: packaged runtime, common rendering, authoritative editing, management panels, virtual list scale, preferences navigation and independent scroll, video loop, web example, native build, temporal AA, performance fixtures, native bundles, adaptive quality and selectable presentation/physics soaks, historical native asset oracles, authored particles, AVI, Effects workspace and native instancing, Gaussian ranged PLY/XGS, SOG v1/v2/v3, native stable radix and indirect rendering, optional cafe and operator GLB captures, expanded Node suite, browser dual-authority WebSocket certification; not the historical 16-gate Unified Update Lab`,
   checks:{}
  };
   for(const [name,run] of checks){

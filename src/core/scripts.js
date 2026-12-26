@@ -1,4 +1,11 @@
 import { assetIdValid } from '../assets/asset-input.js';
+const empty = Object.freeze([]);
+export const scriptAuthorities = Object.freeze(['shared', 'client', 'server']);
+
+function checkAuthority(authority) {
+    if (!scriptAuthorities.includes(authority)) throw Error('Invalid script authority');
+}
+
 // Legacy single-asset documents remain readable. New authored bindings carry
 // independent parameters and enable flags without serializing executable classes.
 export function scriptBindings(component){
@@ -9,12 +16,16 @@ export function scriptBindings(component){
 export function validateScriptBindings(value){
     if(!Array.isArray(value)||value.length>64)throw Error('Invalid script bindings');
     return value.map(binding=>{
-        if(!binding||Object.getPrototypeOf(binding)!==Object.prototype||Object.keys(binding).some(k=>!['asset','enabled','attributes'].includes(k))||!assetIdValid(binding.asset)||typeof binding.enabled!=='boolean')throw Error('Invalid script binding');
+        if(!binding||Object.getPrototypeOf(binding)!==Object.prototype||Object.keys(binding).some(k=>!['asset','enabled','attributes','authority'].includes(k))||!assetIdValid(binding.asset)||typeof binding.enabled!=='boolean')throw Error('Invalid script binding');
+        if (Object.hasOwn(binding, 'authority')) checkAuthority(binding.authority);
         const attrs=binding.attributes??{};
         if(!attrs||Object.getPrototypeOf(attrs)!==Object.prototype||Object.keys(attrs).length>64)throw Error('Invalid script attributes');
         const entries=Object.entries(attrs);
         for(const [key,v] of entries)if(!/^[A-Za-z_$][\w$]{0,63}$/.test(key)||['__proto__','constructor','prototype'].includes(key)||!(typeof v==='boolean'||typeof v==='string'&&v.length<=4096||typeof v==='number'&&Number.isFinite(v)))throw Error('Invalid script attribute: '+key);
-        return {asset:binding.asset,enabled:binding.enabled,attributes:Object.fromEntries(entries)};
+        // Preserve omission on legacy round trips. The effective default is shared.
+        const result = {asset: binding.asset, enabled: binding.enabled, attributes: Object.fromEntries(entries)};
+        if (Object.hasOwn(binding, 'authority')) result.authority = binding.authority;
+        return result;
     });
 }
 // Packaged modules are imported only in the selected simulation context.
@@ -38,12 +49,18 @@ export class Script {
     }
 }
 export class ScriptSystem {
-    constructor(engine) {
+    constructor(engine, {runtimeRole = engine.runtimeRole ?? 'standalone'} = {}) {
+        if (!['standalone', 'client', 'server'].includes(runtimeRole)) throw Error('Invalid script runtime role');
+        this.runtimeRole = runtimeRole;
         this.engine = engine;
         this.records = new Map();
         this.types = new Map();
         this.sources = new Map();
         this.disposed = false;
+    }
+    allows(authority = 'shared') {
+        checkAuthority(authority);
+        return this.runtimeRole === 'standalone' || authority === 'shared' || authority === this.runtimeRole;
     }
     register(asset, Type, file = null) {
         if (this.disposed || !assetIdValid(asset) || typeof Type !== 'function') throw Error('Invalid script registration');
@@ -57,29 +74,31 @@ export class ScriptSystem {
     prepare(root, {validateOnly=false}={}) {
         if (this.disposed || root.destroyed || root.world !== this.engine.world) throw Error('Invalid script root');
         const plan = [];
-        for (const c of this.engine.world.components.get('script') || []) {
+        for (const c of this.engine.world.components.get('script') || empty) {
             const bindings=scriptBindings(c);if(!bindings.length)continue;
             let e=c.actant;while(e && e!==root)e=e.parent;
             if (!e) continue;
             if (c.scripts?.length) throw Error('Script already prepared');
             for(const binding of bindings){
+                if (!this.allows(binding.authority)) continue;
                 const Type=this.types.get(binding.asset);
                 if(!Type)throw Error('Script no registrado: '+binding.asset);
                 plan.push([c.actant,Type,binding]);
             }
         }
         if (!validateOnly) for (const [actant,Type,binding] of plan) {
-            const entry=this.add(actant,Type,binding.attributes,binding.enabled);
+            const entry=this.add(actant,Type,binding.attributes,binding.enabled,binding.authority);
             entry.asset=binding.asset;entry.file=this.sources.get(binding.asset);
         }
         return plan.length;
     }
-    add(actant, Type, attributes = {}, enabled = true) {
+    add(actant, Type, attributes = {}, enabled = true, authority = 'shared') {
+        if (!this.allows(authority)) return null;
         if (this.disposed || actant.destroyed || actant.world !== this.engine.world)
             throw Error('Invalid script actant');
         if (typeof Type !== 'function') throw Error('Expected script class');
         const component = actant.getComponent('script') || actant.addComponent('script', { scripts: [] });
-        const entry = { type: Type, attributes, enabled };
+        const entry = { type: Type, attributes, enabled, authority };
         actant.updateComponent('script', { scripts: [...(component.scripts || []), entry] });
         return entry;
     }
@@ -93,7 +112,7 @@ export class ScriptSystem {
         return !r.actant.destroyed && r.actant.getComponent('script') === r.component && r.component.scripts?.includes(r.entry);
     }
     active(r) {
-        return this.attached(r) && r.actant.active && r.component.enabled && r.entry.enabled !== false;
+        return this.attached(r) && this.allows(r.entry.authority) && r.actant.active && r.component.enabled && r.entry.enabled !== false;
     }
     deactivate(r) {
         if (!r.active) return;
@@ -117,8 +136,9 @@ export class ScriptSystem {
     }
     sync() {
         this.releaseDetached();
-        for (const c of this.engine.world.components.get('script') || []) {
-            for (const entry of c.scripts || []) {
+        for (const c of this.engine.world.components.get('script') || empty) {
+            for (const entry of c.scripts || empty) {
+                if (!this.allows(entry.authority)) continue;
                 const existing = this.records.get(entry);
                 if (existing) {
                     if (existing.component !== c) throw Error('Script entries cannot be shared between entities');
@@ -180,7 +200,7 @@ export class ScriptSystem {
             try { this.destroy(r); } catch (err) { errors.push(err); }
         }
         // Stop discards all runtime entries, including those reparented outside the checkpoint.
-        if (detach) for (const c of this.engine.world.components.get('script') || []) {
+        if (detach) for (const c of this.engine.world.components.get('script') || empty) {
             if (c.scripts?.length) c.actant.updateComponent('script',{scripts:[]});
         }
         if (errors.length) throw new AggregateError(errors, 'Script disposal failed: '+errors.map(error=>error.message).join('\n'));

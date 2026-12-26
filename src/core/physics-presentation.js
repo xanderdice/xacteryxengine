@@ -1,6 +1,11 @@
 import {fromEuler,slerpQuat,composeQuatTRS,identity} from './math.js';
 // Optional TRS interpolation. Simulation transforms remain authoritative.
 export class PhysicsPresentation {
+    // Worker TRS and network world matrices share the same bounded linear
+    // translation sample. Never interpolate orientation by blending columns.
+    static samplePosition(out, before, after, alpha, offset = 0) {
+        for (let i = offset; i < offset + 3; i++) out[i] = before[i] + (after[i] - before[i]) * alpha;
+    }
     constructor(world) {
         this.world=world;
         this.cache=new WeakMap();
@@ -127,8 +132,8 @@ export class PhysicsPresentation {
                 // controller for the remaining records.
                 if(!(rb?.enabled&&rb.type==='dynamic')&&!a.getComponent('character')?.enabled)continue;
             }
+            PhysicsPresentation.samplePosition(r.trs, r.before, r.after, alpha);
             for(let i=0;i<3;i++){
-                r.trs[i]=r.before[i]+(r.after[i]-r.before[i])*alpha;
                 r.trs[i+7]=r.before[i+6]+(r.after[i+6]-r.before[i+6])*alpha;
             }
             // Consecutive bodies with identical linear TRS endpoints share

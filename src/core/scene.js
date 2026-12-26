@@ -6,6 +6,7 @@ import {getGLBSourceIdentity} from '../assets/glb-identity.js';
 import {scriptBindings,validateScriptBindings} from './scripts.js';
 import { assetIdValid } from '../assets/asset-input.js';
 import { validGuid, validateTags, workerIdentityLimit, lightTypes } from './world.js';
+import {PhysicsPresentation} from './physics-presentation.js';
 import { SimulationInput } from './input.js';
 import { validFollowOffset, cameraModes, cameraControllerDefaults, defaultFollowOffset } from './camera.js';
 import { physicsComponentError } from '../physics/physics.js';
@@ -642,7 +643,7 @@ export function validateRuntimePrefab(engine,document,assets){
         for(const [type,data] of node.components){
             if(type!=='script')continue;
             for(const binding of scriptBindings(data)){
-                if(!engine.scripts.types.has(binding.asset))fail('Script no registrado: '+binding.asset);
+                if(engine.scripts.allows(binding.authority) && !engine.scripts.types.has(binding.asset))fail('Script no registrado: '+binding.asset);
             }
         }
     }
@@ -722,7 +723,7 @@ function validateCombinedPayload(snapshot,values,matrixFloats,visualOffset,combi
 // Native source groups retain their internal layout; rigid authored mirrors use global matrices.
 // Revisions may add or retire complete resident native groups as well as rigid targets. The generated
 // simulation options must accompany the document.
-export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),remoteInput=false,interpolatePhysics=false,morph=false,interpolatePoses=false,remoteAudio=false,prefabs=[],deferredPrefabs=[]}={}){
+export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),remoteInput=false,interpolatePhysics=false,morph=false,interpolatePoses=false,remoteAudio=false,prefabs=[],deferredPrefabs=[],network=null}={}){
     scene=migrateEffectComponents(scene);
     if(!renderer?.world||renderer.disposed)fail('presentation renderer unavailable');
     const {world}=renderer,root=world.root;
@@ -808,6 +809,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         }};
     }
     // Validate supported definitions before committing any visual clone.
+    if (network?.playerRender) addRenderAssets(network.playerRender);
     let initialLightOrder=0;
     for(const [i,n] of plan.entries()){
         const guid=documentOrder[i];
@@ -850,6 +852,21 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     // valid when the caller returns its transfer buffer to the Worker.
     let previous=null,current=null,scratch=null,sampleSerial=0,topologyRevision=0,liveGuids=null,issuedGuids=null;
     const publicationChanges=[];
+    const noCamera = {camera:null, projection:null, view:null};
+    const poseGroups = new Map();
+    let localOffset = -1, havePair = false;
+    function resetNetworkHistory() {
+        if (!network) return;
+        const entry = indices.find(row => row[0].guid === network.localPlayerGuid);
+        localOffset = entry ? entry[1] : -1;
+        previous = new Float32Array(snapshotFloats);
+        current = new Float32Array(snapshotFloats);
+        scratch = new Float32Array(snapshotFloats);
+        havePair = false;
+        for (const rows of [poseIndices, morphIndices]) for (const row of rows) {
+            row.networkView = scratch.subarray(row[2], row[2] + row[3]);
+        }
+    }
     function originChanged(state){
         const {origin,originRevision:revision}=state;
         if(revision===undefined&&origin===undefined&&!originRevision)return false;
@@ -938,12 +955,12 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     }
     try{
         for(let i=0;i<plan.length;i++){
-            const guid=documentOrder[i],n=plan[i],visual=n.components.filter(([type])=>workerVisualTypes.has(type)||remoteAudio&&workerAudioTypes.includes(type));
+            const guid=documentOrder[i],n=plan[i],visual=n.components.filter(([type])=>workerVisualTypes.has(type)||remoteAudio&&workerAudioTypes.includes(type)||network&&(type==='script'||type==='collider'));
             if(n.native){
                 cloneNative(guid,n.native.reference.asset,n.name,expected,expectedMorphs,mirrors,skeletons,morphStates,owners);
                 continue;
             }
-            if(!visual.length)continue;
+            if(!visual.length&&!network)continue;
             const a=world.createActant(n.name,true,{guid});owners.push(a);mirrors.set(guid,a);a.setEnabled(false);
             for(const [type,data] of visual)a.addComponent(type,data);
             const types=workerAudioTypes.filter(type=>a.getComponent(type));
@@ -1025,6 +1042,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         // the Worker owns its copies. Do not retain a second asset recipe.
         simulationOptions=null;expected.clear();expectedMorphs.clear();morphStates.clear();
         for(const [guid,native] of initialNative)nativeTargets.set(guid,native);
+        resetNetworkHistory();
         liveGuids=new Set(targets.map(t=>t.guid));issuedGuids=new Set(liveGuids);
     }
     function preflightTopology(targets){
@@ -1102,8 +1120,8 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
             }
             if(camera){nextCameraStates.add(t.guid);plannedCameras.set(t.guid,i*17);}
             const renderChanged=signature!==renderStates.get(t.guid),lightChanged=lightKey!==lightStates.get(t.guid),effectsChanged=effectKey!==effectStates.get(t.guid),cameraChanged=camera!==cameraStates.has(t.guid);
-            if(!renderChanged&&!lightChanged&&!effectsChanged&&!cameraChanged)continue;
-            if(!a&&(render||light||effects||camera)&&world.guids.has(t.guid))fail('worker visual GUID already in use');
+            if(!renderChanged&&!lightChanged&&!effectsChanged&&!cameraChanged&&(a||!network))continue;
+            if(!a&&(render||light||effects||camera||network)&&world.guids.has(t.guid))fail('worker visual GUID already in use');
             changes.push({t,a,render,light,effects,camera,renderChanged,lightChanged,effectsChanged,cameraChanged});
         }
         if(lightOrder.length!==nextLightStates.size)fail('invalid worker light order');
@@ -1185,6 +1203,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         nativeRootAssets.clear();for(const [guid,asset] of nextRootAssets)nativeRootAssets.set(guid,asset);
         matrixFloats=targets.length*17;snapshotFloats=nextFloats;visualMatrixOffset=nextVisualOffset;
         previous=current=scratch=null;
+        resetNetworkHistory();
         liveGuids=next;topologyRevision=state.topologyRevision;
         // No image is needed to retire obsolete instance memberships. New owners
         // stay disabled until a matching snapshot publishes their matrices.
@@ -1269,6 +1288,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
             if(changes&&(matrixChanged||a.enabled!==(active===1)))changes.push(matrixChanged?i+1:-(i+1));
         }
         if(view!==null&&(!activeCamera||!plannedCameras&&!camera?.getComponent('camera')))fail('invalid presentation camera');
+        if (view === null) return noCamera;
         return {camera,projection:validateCameraData(view),view};
     }
     // A combined visual payload has the same owner, flags and projection as
@@ -1283,15 +1303,25 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     }
     function validatePublication(snapshot,values,sample,finiteChecked=false){
         const view=validateMatrices(snapshot,values,indices,null,publicationChanges,finiteChecked),frame=snapshot.timing.fixedFrame;
-        for(const [a,o,offset,count] of poseIndices)if(values[o]===1)renderer.skinning.validateExternalPose(a,values.subarray(offset,offset+count),frame,sample);
-        for(const [state,o,offset,count] of morphIndices)if(values[o]===1)state.validateExternalWeights(values.subarray(offset,offset+count),frame,sample);
+        for (const row of poseIndices) if (values[row[1]] === 1) {
+            renderer.skinning.validateExternalPose(row[0], row.networkView ?? values.subarray(row[2], row[2]+row[3]), frame, sample);
+        }
+        for (const row of morphIndices) if (values[row[1]] === 1) {
+            row[0].validateExternalWeights(row.networkView ?? values.subarray(row[2], row[2]+row[3]), frame, sample);
+        }
         return view;
     }
     function publish(snapshot,values,sample=0,validated=null){
         const {camera,projection,view}=validated??validatePublication(snapshot,values,sample),frame=snapshot.timing.fixedFrame;
-        for(const [state,o,offset,count] of morphIndices)if(values[o]===1)state.publishExternalWeights(values.subarray(offset,offset+count),frame,sample);
-        const poseGroups=poseIndices.length>1?new Map():null;
-        for(const [a,o,offset,count] of poseIndices)if(values[o]===1)renderer.skinning.publishExternalPose(a,values.subarray(offset,offset+count),frame,sample,poseGroups);
+        for (const row of morphIndices) if (values[row[1]] === 1) {
+            row[0].publishExternalWeights(row.networkView ?? values.subarray(row[2], row[2]+row[3]), frame, sample);
+        }
+        const groups = poseIndices.length > 1 ? poseGroups : null;
+        groups?.clear();
+        for (const row of poseIndices) if (values[row[1]] === 1) {
+            renderer.skinning.publishExternalPose(row[0], row.networkView ?? values.subarray(row[2], row[2]+row[3]), frame, sample, groups);
+        }
+        groups?.clear();
         for(const change of publicationChanges){
             const [a,o]=indices[Math.abs(change)-1],active=values[o]===1;
             if(a.enabled!==active)a.setEnabled(active);
@@ -1351,6 +1381,32 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         if(combinedInterpolation){current.visual=visual;current.alpha=snapshot.alpha;current.visualCamera=visual?structuredClone(snapshot.visualCamera):null;}
         return exact?sampleInternal(alpha,{snapshot,values,validated:exact}):camera;
     }
+    // Only the network consumer owns this history. Sample into scratch so
+    // neither visual smoothing nor prediction can mutate the delta base.
+    function sampleNetwork(snapshot, alpha) {
+        if (closed || !indices || localOffset < 0 || !(alpha >= 0 && alpha <= 1) ||
+            snapshot.topologyRevision !== topologyRevision || snapshot.values.length !== snapshotFloats ||
+            snapshot.timing.fixedFrame < lastFrame) fail('invalid network presentation');
+        if (snapshot.timing.fixedFrame !== lastFrame) {
+            const next = previous;
+            previous = current;
+            current = next;
+            current.set(snapshot.values);
+            havePair = previous[localOffset] === 1;
+        }
+        scratch.set(current);
+        if (havePair && alpha < 1) {
+            for (let o = 0; o < matrixFloats; o += 17) {
+                if (o !== localOffset && previous[o] === 1 && current[o] === 1) {
+                    PhysicsPresentation.samplePosition(scratch, previous, current, alpha, o+13);
+                }
+            }
+        }
+        for (let i = 0; i < 3; i++) {
+            scratch[localOffset + 13 + i] = network.prediction.position[i] + network.prediction.visualErrorOffset[i];
+        }
+        return publish(snapshot, scratch, ++sampleSerial);
+    }
     function apply(snapshot){return accept(snapshot);}
     function applyAndSample(snapshot,alpha){
         if(!Number.isFinite(alpha)||alpha<0||alpha>1)fail('invalid interpolation fraction');
@@ -1407,7 +1463,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         reconcileTopology,
         ...(deferredPrefabs.length?{stagePrefab}:{}),
         ...(remoteAudio?{applyAudio,audioMatrices}:{}),
-        ...(interpolatePoses?{sample,applyAndSample}:{}),
+        ...(network ? {applyAndSample:sampleNetwork} : interpolatePoses ? {sample,applyAndSample} : {}),
         dispose,
         get mirrorCount(){
             return mirrors.size;
