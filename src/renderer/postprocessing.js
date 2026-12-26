@@ -61,8 +61,30 @@ export class PostProcessing {
   let error=null;d.pushErrorScope?.('validation');
   try{
    const [ao,bright,blur,visibility,compose]=await Promise.all([[aoWGSL,'SSAO'],[brightWGSL,'HDR bloom extract'],[blurWGSL,'HDR blur'],[visibilityWGSL,'Lens flare visibility'],[composeWGSL,'HDR composition']].map(([code,label])=>module(code,label)));
-   [this.aoPipeline,this.brightPipeline,this.horizontalPipeline,this.verticalPipeline,this.streakSeedPipeline,this.streakPipeline,this.visibilityPipeline,this.composePipeline]=await Promise.all([pipeline(ao,'fs','rg16float'),pipeline(bright),pipeline(blur,'horizontal'),pipeline(blur,'vertical'),pipeline(blur,'streakSeed'),pipeline(blur,'streak'),pipeline(visibility),pipeline(compose,'fs',this.r.format)]);
-   this.bloomDownPipeline=await pipeline(blur,'downsample');this.bloomUpPipeline=await pipeline(blur,'upsample');
+   [
+    this.aoPipeline,
+    this.brightPipeline,
+    this.horizontalPipeline,
+    this.verticalPipeline,
+    this.streakSeedPipeline,
+    this.streakPipeline,
+    this.visibilityPipeline,
+    this.composePipeline,
+    this.bloomDownPipeline,
+    this.bloomUpPipeline
+   ] = await Promise.all([
+    pipeline(ao,'fs','rg16float'),
+    pipeline(bright),
+    pipeline(blur,'horizontal'),
+    pipeline(blur,'vertical'),
+    pipeline(blur,'streakSeed'),
+    pipeline(blur,'streak'),
+    pipeline(visibility),
+    pipeline(compose,'fs',this.r.format),
+    pipeline(blur,'downsample'),
+    pipeline(blur,'upsample')
+   ]);
+   
    const adaptation=await module(adaptWGSL,'GPU eye adaptation');this.adaptPipeline=await d.createComputePipelineAsync({layout:'auto',compute:{module:adaptation,entryPoint:'adapt'}});
   }catch(e){error=e;}
   finally{const validation=await d.popErrorScope?.();if(validation&&!error)error=validation;}
@@ -202,7 +224,17 @@ export class PostProcessing {
    if(bloom){
     g.bloomDown=[];g.bloomUp=[];
     for(let i=1;i<this.bloomLevels;i++)g.bloomDown.push(d.createBindGroup({layout:this.bloomDownPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:view(i===1?'bright':'bloom'+(i-1))},{binding:1,resource:s}]}));
-    for(let i=this.bloomLevels-2;i>=0;i--)g.bloomUp[i]=d.createBindGroup({layout:this.bloomUpPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:view(i===0?'bright':'bloom'+i)},{binding:1,resource:s},{binding:4,resource:view(i===this.bloomLevels-2?'bloom'+(i+1):'bloomUp'+(i+1))}]});
+    for (let i=this.bloomLevels-2; i>=0; i--) {
+     g.bloomUp[i]=d.createBindGroup({
+      layout:this.bloomUpPipeline.getBindGroupLayout(0),
+      entries:[
+       {binding:0,resource:view(i===0?'bright':'bloom'+i)},
+       {binding:1,resource:s},
+       {binding:2,resource:uniform},
+       {binding:4,resource:view(i===this.bloomLevels-2?'bloom'+(i+1):'bloomUp'+(i+1))}
+      ]
+     });
+    }
    }
    if(streak){g.streakSeed=makeGroup(d,this.streakSeedPipeline,0,[hdrView,s,uniform,buf(this.eye)]);g.streak=makeGroup(d,this.streakPipeline,0,[view('streakScratch'),s,uniform]);}
    if(source)g.visibility=makeGroup(d,this.visibilityPipeline,0,[r.depthView,uniform]);

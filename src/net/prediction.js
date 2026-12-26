@@ -36,6 +36,7 @@ export class PredictionBuffer {
         this.speed = speed;
         this.tolerance = tolerance;
         this.head = this.count = this.sequenceId = this.corrections = 0;
+        this.lastReconciliationError = NaN;
     }
     get full() { return this.count === this.slots.length; }
     simulate(entry) {
@@ -77,6 +78,7 @@ export class PredictionBuffer {
             distance2 += error * error;
             if (Math.abs(v - match.predictedVel[i]) > 1e-5) velocityChanged = true;
         }
+        this.lastReconciliationError = Math.sqrt(distance2);
         this.head = (this.head + advance) % this.slots.length;
         this.count -= advance;
         this.confirmed.sequenceId = ack;

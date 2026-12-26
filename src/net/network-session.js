@@ -57,6 +57,11 @@ export class NetworkSession {
         this.held = idle;
         this.fixed = this.fixed.bind(this);
         this.serverTick = this.frame = 0;
+        // Fixed-size sequence/timestamp ring; no allocations in the input hot path.
+        this.sentAt = new Float64Array(128);
+        this.sentSequence = new Uint32Array(128);
+        this.rttMs = NaN;
+        this.lastReconciliationError = NaN;
         this.closed = false;
         this.ready = false;
     }
@@ -163,6 +168,13 @@ export class NetworkSession {
         this.serverTick = packet.serverTick;
         this.requestFull = false;
         this.prediction.reconcile(packet.ackSequenceId, packet.values, packet.values, this.positionOffset, this.velocityOffset);
+        this.lastReconciliationError = this.prediction.lastReconciliationError;
+        const ack = packet.ackSequenceId, slot = ack & 127;
+        if (ack && this.sentSequence[slot] === ack && this.sentAt[slot] > 0) {
+            const sample = performance.now() - this.sentAt[slot];
+            if (sample >= 0 && Number.isFinite(sample)) this.rttMs = Number.isFinite(this.rttMs) ? this.rttMs * .875 + sample * .125 : sample;
+            this.sentAt[slot] = 0;
+        }
         this.frame += elapsed;
         this.publication.timing.fixedFrame = this.frame;
         this.sampleAge = 0;
@@ -193,7 +205,12 @@ export class NetworkSession {
         command.yaw = input.yaw ?? 0;
         command.pitch = input.pitch ?? 0;
         const bytes = this.packet.write(command, this.requestFull ? 0 : this.snapshot.sequenceId, this.serverTick);
-        if (this.send(bytes, bytes.length) !== false) this.prediction.predict(command, dt);
+        if (this.send(bytes, bytes.length) !== false) {
+            const slot = command.sequenceId & 127;
+            this.sentSequence[slot] = command.sequenceId;
+            this.sentAt[slot] = performance.now();
+            this.prediction.predict(command, dt);
+        }
     }
     sample(dt) {
         if (!this.ready) return;
@@ -208,7 +225,7 @@ export class NetworkSession {
             return;
         }
         this.sampleAge += dt;
-        this.projection.applyAndSample(this.publication, Math.min(1, this.sampleAge * this.snapshotHz));
+        this.camera = this.projection.applyAndSample(this.publication, Math.min(1, this.sampleAge * this.snapshotHz))?.camera??null;
     }
     // Use update for a real monotonic timeline or step for deterministic hosts.
     update(now, input = idle) {

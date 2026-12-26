@@ -101,7 +101,7 @@ test('Play script registration uses the shared compiled runtime and executes aut
 test('Play disposes listeners, Worker-owned game and canvas on startup failure and tab close',async()=>{
     const {runInNewContext}=await import('node:vm');
     const source=(await readFile(new URL('../editor/public/play.js',import.meta.url),'utf8'))
-        .replace(/^import \{openProjectGame\} from .*;\s*/m,'');
+        .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xactora-engine\.min\.js['"];\s*/gm,'');
     async function scenario(failAt,closeEarly=false){
         const windowListeners=new Map(),canvasListeners=new Map();
         const window={innerWidth:640,innerHeight:360,addEventListener(name,fn){windowListeners.set(name,fn);},removeEventListener(name,fn){if(windowListeners.get(name)===fn)windowListeners.delete(name);}};
@@ -110,7 +110,7 @@ test('Play disposes listeners, Worker-owned game and canvas on startup failure a
         const overlay={hidden:true,textContent:''};
         const game={engine:{renderer:{resize(){}}},async play(){if(failAt==='play')throw Error('play failed');},async waitForPresentation(){if(failAt==='presentation')throw Error('presentation failed');},async dispose(){disposed++;}};
         const document={pointerLockElement:null,getElementById(id){return id==='game'?canvas:overlay;}};
-        const context={window,document,navigator:{gpu:true},location:{search:'?project=12345678-1234-1234-1234-123456789abc&scene=Main.json'},URLSearchParams,console:{error(){}},openProjectGame:async()=>{opened=true;return game;}};
+        const context={window,document,cancelAnimationFrame(){},clearInterval(){},navigator:{gpu:true},location:{search:'?project=12345678-1234-1234-1234-123456789abc&scene=Main.json'},URLSearchParams,console:{error(){}},openProjectGame:async()=>{opened=true;return game;}};
         runInNewContext(source,context);
         for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
         assert.ok(opened);

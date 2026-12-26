@@ -1693,3 +1693,6 @@ export async function editorRequest(req,res,projects){
     }catch(error){if(!res.destroyed&&!res.headersSent){const exists=error.code==='PROJECT_EXISTS';send(exists?409:400,{error:error.message,...(exists?{code:error.code,projectPath:error.projectPath}:{})});}}
     finally{if(binary&&!req.complete&&!req.destroyed)req.resume();}
 }
+
+// Split publication is intentionally separate from the legacy standalone exporter.
+export {exportSplitBuild} from './split-build.js';

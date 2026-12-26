@@ -46,6 +46,8 @@ export function packVolume(data,renderer,settings,f=new Float32Array(data),u=new
 }
 export const volumeWGSL=postCommon+CAMERA_TYPE+SHADOW_DATA_TYPE+LIGHT_TYPE+/* wgsl */`
 struct Volume { right:vec4f, up:vec4f, back:vec4f, config:vec4f, indices:vec4u, counts:vec4u }
+const AMBIENT_SCATTER_WEIGHT:f32=0.15;
+const MIN_LIGHT_ATTENUATION:f32=0.25;
 @group(0) @binding(0) var depth:texture_depth_2d;
 @group(0) @binding(1) var<uniform> post:Post;
 @group(0) @binding(2) var<uniform> volume:Volume;
@@ -74,13 +76,13 @@ fn phase(c:f32,g:f32)->f32 {return (1.0-g*g)/(12.5663706*pow(max(1.0+g*g-2.0*g*c
  let end=min(volume.config.x,z/max(dot(ray,-volume.back.xyz),.001));let count=u32(volume.config.y);let ds=end/f32(count);
  let transmit=exp(-volume.right.w*ds);var t=1.0;var sum=vec3f(0);let sunPhase=phase(dot(ray,-camera.sun.xyz),volume.back.w);
  for(var i=0u;i<count;i++){
-  let p=camera.eye.xyz+ray*((f32(i)+.5)*ds);var light=select(vec3f(0),camera.ambient.rgb*.15,volume.counts.y>0u);
+  let p=camera.eye.xyz+ray*((f32(i)+.5)*ds);var light=select(vec3f(0),camera.ambient.rgb*AMBIENT_SCATTER_WEIGHT,volume.counts.y>0u);
   if(volume.config.z>0.0&&camera.sun.w>0.0&&!(volume.config.w>0.0&&rawDepth>=1.0)){light+=camera.sunColor.rgb*camera.sun.w*volume.config.z*sunPhase*sunVisibility(p);}
   for(var j=0u;j<volume.counts.x;j++){
    let l=lights[volume.indices[j]];let delta=l.position.xyz-p;let d=length(delta);if(d>=l.position.w||d<.001){continue;}let toLight=delta/d;
    let falloff=max(1.0-d*d/(l.position.w*l.position.w),0.0);var cone=1.0;if(l.params.x>.5){cone=smoothstep(l.direction.w,l.params.y,dot(-toLight,l.direction.xyz));}
    if(cone<=0.0){continue;}var slot=u32(l.params.z);if(slot>0u&&l.params.x<.5){slot+=face(-delta);}
-   light+=l.color.rgb*l.color.w*l.params.w*falloff*falloff/max(d*d,.25)*cone*phase(dot(ray,toLight),volume.back.w)*visibility(slot,p);
+   light+=l.color.rgb*l.color.w*l.params.w*falloff*falloff/max(d*d,MIN_LIGHT_ATTENUATION)*cone*phase(dot(ray,toLight),volume.back.w)*visibility(slot,p);
   }
   sum+=light*t*(1.0-transmit);t*=transmit;if(t<.005){break;}
  }

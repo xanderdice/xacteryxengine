@@ -93,7 +93,7 @@ function notice(message,state='loading'){$('viewportNoticeText').textContent=mes
 function controls(){
     for(const el of document.querySelectorAll('[data-scene]'))el.disabled=!game;
     for(const el of document.querySelectorAll('[data-project]'))el.disabled=!project.current;
-    $('gamePlay').disabled=!game||!project.current;$('gameStop').disabled=!playTab;
+    $('gamePlay').disabled=!game||!project.current;$('gamePlayDual').disabled=!game||!project.current||!!dualSession;$('gameStop').disabled=!playTab&&!dualSession;
     $('undo').disabled=!game||!undo.length;$('redo').disabled=!game||!redo.length;
     for(const id of ['duplicate','remove'])$(id).disabled=!game||!selected||selection.has(authored?.root)||selected===authored?.root;
     $('frame').disabled=!game||!selected||previewCamera;
@@ -1403,8 +1403,73 @@ function showReferencePicker(items,id,apply,valid){
     }});
     filter.oninput=()=>{list.scrollTop=0;draw();};close.onclick=()=>dialog.close();dialog.onclose=()=>{rows.dispose();dialog.remove();};dialog.showModal();draw();filter.focus();
 }
-let playTab=null,playSessionId=null;
+let playTab=null,playSessionId=null,dualSession=null,dualSecondTab=null,dualPoll=null,dualMetrics=null;
+let dualRtt=NaN,dualReconciliation=NaN;
+if(typeof BroadcastChannel==='function'){
+    dualMetrics=new BroadcastChannel('xactora-dual-metrics');
+    dualMetrics.onmessage=event=>{
+        const data=event.data;
+        if(!dualSession||data?.sessionId!==dualSession.sessionId)return;
+        if(Number.isFinite(data.rttMs))dualRtt=data.rttMs;
+        if(Number.isFinite(data.reconciliationError))dualReconciliation=data.reconciliationError;
+    };
+}
+const dualHud=$('dualTelemetry');
+async function dualRequest(path,body){
+    const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await response.json();if(!response.ok||!data.ok)throw Error(data.error??'Dual-Authority request failed');return data;
+}
+async function dualStatus(){
+    if(!dualSession)return;
+    try{
+        const response=await fetch('/api/dual-authority/status',{cache:'no-store'});
+        if(!response.ok)throw Error('Dual status unavailable');
+        const state=await response.json();
+        if(!state.active||state.sessionId!==dualSession.sessionId){await stopDual();return;}
+        const value=`${t('Dual-Authority · Cliente')} · ${t('Tick servidor')}: ${state.tick} · ${t('Clientes conectados')}: ${state.clients} · ${t('RTT (ms)')}: ${Number.isFinite(dualRtt)?dualRtt.toFixed(1):'—'} · ${t('Error reconciliación (m)')}: ${Number.isFinite(dualReconciliation)?dualReconciliation.toFixed(4):'—'} · ${t('Scripts Server protegidos')}: ${state.serverScripts}`;
+        if(dualHud.textContent!==value)dualHud.textContent=value;
+    }catch(e){error(e);}
+}
+async function stopDual(){
+    if(!dualSession)return;
+    const current=dualSession;dualSession=null;dualRtt=NaN;dualReconciliation=NaN;
+    clearInterval(dualPoll);dualPoll=null;
+    dualSecondTab?.close();dualSecondTab=null;
+    playTab?.close();playTab=null;
+    $('gameSecondClient').hidden=true;dualHud.hidden=true;
+    controls();
+    await dualRequest('/api/dual-authority/stop',{sessionId:current.sessionId});
+}
+function dualPlayURL(client=1){
+    const url=new URL('./play.html',location.href);
+    url.search=new URLSearchParams({dual:'1',session:dualSession.sessionId,client:String(client)}).toString();
+    return url.href;
+}
+async function playDual(){
+    if(!project.current||!game||busy||dualSession)return;
+    const tab=window.open('about:blank','xactora-dual-primary');
+    if(!tab)throw Error(t('El navegador bloqueó la pestaña'));
+    busy=true;controls();
+    try{
+        if(scriptEditor.dirty)await scriptEditor.save();
+        await persist();await project.writes;
+        const data=await dualRequest('/api/dual-authority/start',{project:project.current.path,scene:JSON.parse(snapshotJSON(authored))});
+        dualSession=data;playTab=tab;
+        tab.location.replace(dualPlayURL());
+        $('gameSecondClient').hidden=false;dualHud.hidden=false;
+        await dualStatus();dualPoll=setInterval(()=>void dualStatus(),250);
+        status(t('Sesión Dual-Authority iniciada'));
+    }catch(e){tab.close();throw e;}finally{busy=false;controls();}
+}
+function secondDualClient(){
+    if(!dualSession)return;
+    const tab=window.open(dualPlayURL(2),'xactora-dual-secondary');
+    if(!tab)throw Error(t('El navegador bloqueó la pestaña'));
+    dualSecondTab=tab;tab.focus();
+}
+
 async function stopPlay(){
+    if(dualSession){await stopDual();return;}
     const tab=playTab;
     playTab=null;
     tab?.close();
@@ -1495,7 +1560,29 @@ $('demo').onclick=()=>run(async()=>{
 });
 $('save').onclick=()=>run(async()=>{await persist();});$('downloadScene').onclick=()=>download(snapshotJSON(authored),project.current?.scene??'Main.json');
 $('gamePlay').onclick=()=>{void play().catch(error);};
+$('gamePlayDual').onclick=()=>{void playDual().catch(error);};
+$('gameSecondClient').onclick=()=>{try{secondDualClient();}catch(e){error(e);}};
+window.addEventListener('pagehide',()=>{dualMetrics?.close();if(dualSession)void stopDual().catch(console.error);});
 $('exportGame').onclick=()=>run(createProjectBuild);
+$('exportSplit').onclick=()=>run(openSplitExport);
+$('splitExportClose').onclick=()=>$('splitExportDialog').close();
+async function openSplitExport(){
+    if(!project.current)throw Error(t('Abrí un proyecto antes de crear el build'));
+    await persist();await project.writes;
+    const dialog=$('splitExportDialog'),report=$('splitExportReport');
+    report.textContent=t('La escena se validará antes de exportar. Los scripts Server son privados.')+'\n'+t('Destino')+': dist/client · dist/server';
+    $('splitExportConfirm').disabled=false;
+    $('splitExportConfirm').onclick=async()=>{
+        $('splitExportConfirm').disabled=true;
+        try{
+            const result=await dualRequest('/api/export/split',{project:project.current.path,scene:JSON.parse(snapshotJSON(authored))});
+            report.textContent=`Client: ${result.clientDir} (${result.clientFiles.length} ${t('archivos')})\nServer: ${result.serverDir} (${result.serverFiles.length} ${t('archivos')})\n${t('Client')}: ${result.scripts.client} · ${t('Shared')}: ${result.scripts.shared} · ${t('Server privado')}: ${result.scripts.server}\n${t('Scripts Server en Client')}: 0\n${t('Iniciar servidor')}: node dist/server/server.js`;
+        }catch(e){report.textContent=t('Error de exportación')+': '+e.message;error(e);}
+        finally{$('splitExportConfirm').disabled=false;}
+    };
+    dialog.showModal();
+}
+
 async function createProjectBuild(){
     if(!project.current)throw Error('Abrí un proyecto antes de crear el build');
     if(scriptEditor.dirty){

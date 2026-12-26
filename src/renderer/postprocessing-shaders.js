@@ -167,7 +167,9 @@ fn blur(uv:vec2f,axis:vec2f)->vec3f {
  return vec4f(c*.125,1);
 }
 @fragment fn upsample(v:Out)->@location(0) vec4f {
- let step=1.0/vec2f(textureDimensions(coarse));
+ // Apply the authored bloom radius during mip reconstruction, not at composition.
+ let radius=clamp(post.optics.x,0.5,2.5);
+ let step=radius/vec2f(textureDimensions(coarse));
  var c=textureSampleLevel(coarse,smp,v.uv,0).rgb*4.0;
  c+=textureSampleLevel(coarse,smp,v.uv+step,0).rgb;
  c+=textureSampleLevel(coarse,smp,v.uv-step,0).rgb;
@@ -253,6 +255,12 @@ ${toneWGSL}
 @fragment fn fs(v:Out)->@location(0) vec4f {var source:vec3f;if((post.flags&${POST_EXACT_TEXEL}u)!=0u){source=textureLoad(hdr,vec2i(v.pos.xy),0).rgb;}else{source=textureSampleLevel(hdr,smp,v.uv,0).rgb;}let c=toneLinear(source,post.exposure);if(post.gamma!=0u){return vec4f(srgb(c),1);}return vec4f(c,1);}
 `;
 export const composeWGSL=postCommon+exposureWGSL+/* wgsl */`
+const BLOOM_ENERGY_GAIN:f32=2.5;
+const HALATION_DEPTH_EPSILON:f32=0.0003;
+const HALATION_DEPTH_FADE_END:f32=0.015;
+const HALATION_SILHOUETTE_NORMALIZATION:f32=3.0;
+const HALATION_WRAP_GAIN:f32=0.55;
+const HALATION_HALO_GAIN:f32=0.75;
 @group(0) @binding(0) var hdr:texture_2d<f32>;
 @group(0) @binding(1) var smp:sampler;
 @group(0) @binding(2) var<uniform> post:Post;
@@ -307,17 +315,8 @@ fn ghost(uv:vec2f,center:vec2f,radius:f32)->f32 {
  }
  if((post.flags&${VOLUME_FLAG}u)!=0u){c+=depthAwareRadiance(volumeMap,v.uv,true);}
  if((post.flags&2u)!=0u){
-  let radius=clamp(post.optics.x,0.5,2.5);
-  // Apply radius at composition: upsample cannot read post without changing its auto bind layout.
-  let bloomStep=(radius-1.0)*2.0/vec2f(textureDimensions(depth));
-  var b=textureSampleLevel(bloomMap,smp,v.uv,0).rgb;
-  if(abs(radius-1.0)>0.001){
-   b=(b*4.0+textureSampleLevel(bloomMap,smp,clamp(v.uv+bloomStep,vec2f(0),vec2f(1)),0).rgb
-     +textureSampleLevel(bloomMap,smp,clamp(v.uv-bloomStep,vec2f(0),vec2f(1)),0).rgb
-     +textureSampleLevel(bloomMap,smp,clamp(v.uv+bloomStep*vec2f(-1,1),vec2f(0),vec2f(1)),0).rgb
-     +textureSampleLevel(bloomMap,smp,clamp(v.uv+bloomStep*vec2f(1,-1),vec2f(0),vec2f(1)),0).rgb)*0.125;
-  }
-  let bloomEnergy=select(post.effects.w,post.effects.w/(1.0+post.effects.w*0.35),post.lens.w>0.5)*2.5;
+  let b=textureSampleLevel(bloomMap,smp,v.uv,0).rgb;
+  let bloomEnergy=select(post.effects.w,post.effects.w/(1.0+post.effects.w*0.35),post.lens.w>0.5)*BLOOM_ENERGY_GAIN;
   c+=b*bloomEnergy;
   if(post.halation.x>0.0||post.halation.y>0.0){
    let dims=textureDimensions(depth);
@@ -334,10 +333,10 @@ fn ghost(uv:vec2f,center:vec2f,radius:f32)->f32 {
      let ring=select(2.0,5.0,i>=4u);
      let uv=clamp(v.uv+offsets[i]*pixelStep*ring,vec2f(0),vec2f(1));
      let otherDepth=textureLoad(depth,pixel(uv,dims),0);
-     let farther=otherDepth>centerDepth+0.0003;
+     let farther=otherDepth>centerDepth+HALATION_DEPTH_EPSILON;
      if(farther){
       let separation=otherDepth-centerDepth;
-      let mask=select(smoothstep(0.0003,0.015,separation),1.0,otherDepth>=0.999);
+      let mask=select(smoothstep(HALATION_DEPTH_EPSILON,HALATION_DEPTH_FADE_END,separation),1.0,otherDepth>=0.999);
       let bgRadiance=clamp(textureSampleLevel(hdr,smp,uv,0).rgb,vec3f(0.0),vec3f(32.0))+textureSampleLevel(bloomMap,smp,uv,0).rgb;
       let excess=max(bgRadiance-vec3f(centerLum),vec3f(0.0));
       wrapRadiance+=bgRadiance*mask;
@@ -349,9 +348,9 @@ fn ghost(uv:vec2f,center:vec2f,radius:f32)->f32 {
     let samplesHit=max(silhouetteMask,1.0);
     wrapRadiance/=samplesHit;
     haloRadiance/=samplesHit;
-    let silhouette=clamp(silhouetteMask/3.0,0.0,1.0);
-    c+=wrapRadiance*silhouette*post.halation.y*0.55;
-    c+=haloRadiance*edgeMask*post.halation.x*0.75*post.halationTint.rgb;
+    let silhouette=clamp(silhouetteMask/HALATION_SILHOUETTE_NORMALIZATION,0.0,1.0);
+    c+=wrapRadiance*silhouette*post.halation.y*HALATION_WRAP_GAIN;
+    c+=haloRadiance*edgeMask*post.halation.x*HALATION_HALO_GAIN*post.halationTint.rgb;
    }
   }
  }

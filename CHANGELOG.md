@@ -1,3 +1,39 @@
+## 0.10.147 — Maintenance and authority packaging consistency
+
+- Avoid allocating network interpolation history without a local player target; reset topology history once.
+- Use native file URLs for project authority scripts on Windows and other platforms.
+- Share client-only authority classification and secure asset resolution between project sessions and split exports.
+- Load the exported client script manifest once during bootstrap.
+- Preserve existing network, scene and laboratory contracts without new features.
+
+## 0.10.146 — Technical debt consolidation
+
+- Reconstruct bloom radius during mip upsampling instead of applying a second blur in HDR composition.
+- Initialize bloom pipelines with the other postprocessing pipelines concurrently.
+- Share snapshot-delta validation and unpacking internals while preserving both public APIs.
+- Name optical shader constants and clarify bloom bind-group construction.
+- Preserve Dual-Authority, export contracts, and the existing physical laboratory gates.
+
+## 0.10.145 — Step C compatibility closure
+
+- Keep the compiled public `openProjectGame` import required by the existing native-build contract while lazily loading Dual-Authority runtime exports.
+- Inline lightweight Play Dual controls and HUD formatting to remove relative Play module imports; exported Client/Server behavior remains unchanged.
+- Use Windows-native file paths for laboratory assertions and the compiled engine entry in the split-boot audit.
+- No network protocol changes, dependency additions, or changes to the 22 physical checks.
+
+## 0.10.144 — Step C (end-to-end Dual-Authority)
+
+- Play Dual: independent keyboard movement input for each browser client and shared telemetry HUD.
+- Split export: WebGPU client bootstrap, public script loading, input and live telemetry, isolated HTTP static root and cross-origin isolation headers.
+- Expanded physical dual-authority audit and Node integration checks.
+
+## 0.10.143 — Editor Dual-Authority UI (Step B)
+
+- Editor toolbar: Play Dual, second client and deterministic stop, with a 250 ms status HUD.
+- Play client uses NetworkSession and the packaged engine; public client/shared script assets are fetched through an allowlisted endpoint, never server scripts.
+- Split export dialog uses the Step A endpoint and reports paths, files and script authority counts.
+- English and Spanish labels; no new dependencies; AGENTS.md unchanged.
+
 ## 0.10.140 — Dual-authority physical audit candidate
 
 - Mirror static colliders in the network client World and use the same native Physics sweep for server movement, prediction and replay (boxes and OBBs). Keep per-motor scratch storage and quantize the collision result to the snapshot precision.
@@ -1465,3 +1501,9 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 
 
 Historial íntegro anterior: archivo separado (`HISTORY.md`, archivo histórico de la rama 0.9).
+
+## 0.10.141 — Dual-Authority backend (Step A)
+
+- Project-scoped same-origin binary WebSocket authority sessions with start, stop, status and HTTP private-script protection.
+- Split client/server source publication with native Node headless server and post-build private-script assertions.
+- Editor UI integration is reserved for Step B; this release does not claim an editor toolbar workflow.

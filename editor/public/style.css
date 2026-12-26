@@ -994,3 +994,9 @@ button:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid v
 @media(max-width:700px){.effects-layer{grid-template-columns:minmax(100px,24%) minmax(0,1fr);grid-template-rows:minmax(150px,55%) minmax(0,1fr)}.effects-inspector{grid-column:1/-1;border-top:1px solid var(--line)}}
 
 .effects-library .component-body{display:flex;flex-direction:column;gap:.2rem}.effects-library button{text-align:left}.effects-library button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+
+/* Dual-Authority UI is event-driven; no animation or per-frame layout work. */
+#dualTelemetry{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:11px;opacity:.85;margin-inline:1rem}
+#gameSecondClient[hidden],#dualTelemetry[hidden]{display:none}
+#splitExportDialog{max-width:min(90vw,650px);background:var(--panel-bg,#20252b);color:inherit;border:1px solid #6b7786;border-radius:8px;padding:1.25rem}
+#splitExportReport{white-space:pre-wrap;overflow:auto;max-height:55vh;font:12px/1.6 monospace}

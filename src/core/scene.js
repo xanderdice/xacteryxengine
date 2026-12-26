@@ -856,9 +856,14 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     const poseGroups = new Map();
     let localOffset = -1, havePair = false;
     function resetNetworkHistory() {
-        if (!network) return;
+        if (!network || !indices) return;
         const entry = indices.find(row => row[0].guid === network.localPlayerGuid);
         localOffset = entry ? entry[1] : -1;
+        if (localOffset < 0) {
+            previous = current = scratch = null;
+            havePair = false;
+            return;
+        }
         previous = new Float32Array(snapshotFloats);
         current = new Float32Array(snapshotFloats);
         scratch = new Float32Array(snapshotFloats);
@@ -1202,7 +1207,6 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         nativeTargets.clear();for(const [guid,native] of nextNative)nativeTargets.set(guid,native);
         nativeRootAssets.clear();for(const [guid,asset] of nextRootAssets)nativeRootAssets.set(guid,asset);
         matrixFloats=targets.length*17;snapshotFloats=nextFloats;visualMatrixOffset=nextVisualOffset;
-        previous=current=scratch=null;
         resetNetworkHistory();
         liveGuids=next;topologyRevision=state.topologyRevision;
         // No image is needed to retire obsolete instance memberships. New owners

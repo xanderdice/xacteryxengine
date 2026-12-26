@@ -40,8 +40,12 @@ function transfer(mask, words, length, packed, unpacked, encode) {
     return offset;
 }
 
+function canEncode(previousLength, currentLength, byteLength) {
+    return previousLength === currentLength && deltaEligible(byteLength);
+}
+
 export function encodeSnapshotDeltaInto(previous, current, output) {
-    if (previous.length !== current.length || !deltaEligible(current.byteLength)) return 0;
+    if (!canEncode(previous.length, current.length, current.byteLength)) return 0;
     if (output.length < current.length) throw Error('Insufficient delta capacity');
     const words = maskWords(blockCount(current.length));
     if (!markChanges(previous, current, output, words)) return 0;
@@ -49,7 +53,7 @@ export function encodeSnapshotDeltaInto(previous, current, output) {
 }
 
 export function encodeSnapshotDelta(previous, current) {
-    if (previous.byteLength !== current.byteLength || !deltaEligible(current.byteLength)) return null;
+    if (!canEncode(previous.byteLength, current.byteLength, current.byteLength)) return null;
     const a = new Uint32Array(previous), b = new Uint32Array(current);
     const mask = new Uint32Array(maskWords(blockCount(b.length)));
     const size = markChanges(a, b, mask, mask.length);
@@ -60,20 +64,30 @@ export function encodeSnapshotDelta(previous, current) {
     return output.buffer;
 }
 
-export function applySnapshotDeltaWords(values, delta, length) {
+function applyDelta(values, delta, length) {
     if (!deltaEligible(values.byteLength) || !Number.isInteger(length) || length > delta.length || length >= values.length) {
         throw Error('Invalid snapshot delta size');
     }
-    const blocks = blockCount(values.length), words = maskWords(blocks);
-    if (length < words || (blocks % 32 && delta[words-1] >>> (blocks % 32))) throw Error('Invalid snapshot delta bitmap');
-    if (transfer(delta, words, values.length) !== length) throw Error('Invalid snapshot delta payload');
+    const blocks = blockCount(values.length);
+    const words = maskWords(blocks);
+    if (length < words || (blocks % 32 && delta[words - 1] >>> (blocks % 32))) {
+        throw Error('Invalid snapshot delta bitmap');
+    }
+    // Validate the entire payload before modifying the acknowledged snapshot.
+    if (transfer(delta, words, values.length) !== length) {
+        throw Error('Invalid snapshot delta payload');
+    }
     transfer(delta, words, values.length, delta, values, false);
+}
+
+export function applySnapshotDeltaWords(values, delta, length) {
+    applyDelta(values, delta, length);
 }
 
 export function applySnapshotDelta(base, payload) {
     if (!(base instanceof ArrayBuffer) || !(payload instanceof ArrayBuffer) || payload.byteLength % 4 !== 0) {
         throw Error('Invalid snapshot delta size');
     }
-    applySnapshotDeltaWords(new Uint32Array(base), new Uint32Array(payload), payload.byteLength / 4);
+    applyDelta(new Uint32Array(base), new Uint32Array(payload), payload.byteLength / 4);
     return base;
 }

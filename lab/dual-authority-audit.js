@@ -1,3 +1,4 @@
+import {renderDualTelemetry} from '../editor/public/dual-telemetry.js';
 import {NetworkSession} from '../build/xactora-engine.min.js';
 
 const SERVER_ASSET = 'asset-00000000-0000-4000-8000-000000000101';
@@ -75,12 +76,26 @@ export async function auditDualAuthority() {
         row.reconciled=row.reconciliationError<.05;
         row.replicated=row.replicationError<.05&&b.deltas>0;
         row.deltaPackets={clientA:a.deltas,clientB:b.deltas};
+        row.rttMs=a.session.rttMs;
+        row.rttMeasured=Number.isFinite(row.rttMs)&&row.rttMs>=0;
+        // Use the same DOM HUD presenter as Play; verify rendered numerical fields.
+        const hud=document.createElement('output');
+        document.body.append(hud);
+        try {
+            renderDualTelemetry(hud,a.session,1,2);
+            row.hudTelemetryVisible=row.rttMeasured&&Number.isFinite(a.session.lastReconciliationError)&&
+                hud.textContent.includes(`Tick ${a.session.serverTick}`)&&
+                hud.textContent.includes(`RTT ${a.session.rttMs.toFixed(1)} ms`)&&
+                hud.textContent.includes(`Reconciliación ${a.session.lastReconciliationError.toFixed(4)} m`);
+        } finally {hud.remove();}
+        const split=await endpoint('/__lab/dual-authority/split-verify','POST');
+        Object.assign(row,split);
         const removed=b.session.localPlayerGuid;
         b.session.close();
         await wait(150);
         row.topologyRetired=!a.session.renderer.world.guids.has(removed)&&a.session.layout.players.length===1;
         row.errors=errors;
-        row.passed=row.connected===2&&row.privateScene&&row.privateHttp&&row.clientScript&&row.sharedScript&&row.serverScriptAbsent&&row.serverScriptExecuted&&row.clientScriptExecuted&&row.wallBlocked&&row.reconciled&&row.replicated&&row.topologyRetired&&!errors.length;
+        row.passed=row.connected===2&&row.privateScene&&row.privateHttp&&row.clientScript&&row.sharedScript&&row.serverScriptAbsent&&row.serverScriptExecuted&&row.clientScriptExecuted&&row.wallBlocked&&row.reconciled&&row.replicated&&row.topologyRetired&&row.rttMeasured&&row.hudTelemetryVisible&&row.splitBuildBootVerified&&!errors.length;
     }catch(error){row.error=String(error.message??error);row.passed=false;}
     finally {
         for(const {session} of clients)session.close();
