@@ -6,7 +6,7 @@ Build 3D browser games and interactive websites with **JavaScript, WebGPU and WG
 
 [Quick start](#quick-start) · [First scene in JavaScript](#first-scene-in-javascript) · [Editor guide](docs/EDITOR.md) · [API](docs/API.md) · [Performance test](#webgpu-occlusion-test) · [Changelog](CHANGELOG.md)
 
-**0.10.140 · Pre-1.0** · No npm packages to install for the core build.
+**0.10.152 · Pre-1.0** · No npm packages to install for the core build.
 
 **Optional network play.** Script bindings support shared, client and server authority. The [network guide](src/manual.md#network-authority) covers client exports, the headless Node host, binary WebSocket sessions and prediction.
 
@@ -163,6 +163,11 @@ The Unified Update Lab still requires only one manually selected operator GLB.
 Without the companion assets, the corresponding regression checks report missing
 fixtures; they are not silently skipped.
 
-### Dual-Authority backend (0.10.147, Step A)
+### Dual-Authority backend (0.10.148, Step A)
 
 The editor provides project-scoped `POST /api/dual-authority/start`, `POST /api/dual-authority/stop`, and `GET /api/dual-authority/status`, plus `POST /api/export/split`. Start and export require an opened project and same-origin POST requests. The split export creates `dist/client` and `dist/server`; launch the server with `node dist/server/server.js` (optional `PORT` and `ALLOWED_ORIGINS`). The server never serves its private directory. Editor toolbar controls are planned for Step B.
+
+
+### Script attributes runtime (0.10.151, implementation in progress)
+
+The core supports `static attributes` on registered script classes, typed validation, `actant.getScript()` and `actant.getScripts()`, and a Worker `setScriptAttribute` command. Editor schema extraction and Play Inspector integration remain pending. This is not a certified release.

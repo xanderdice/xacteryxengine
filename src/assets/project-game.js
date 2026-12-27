@@ -255,6 +255,7 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
         return {engine,manifest,load,dispose,play,pause,step,presentation,waitForPresentation,get running(){return isRunning();},
             get inspectorTargets(){return worker&&!worker.closed&&!pending&&!disposed?worker.client.targets.map(({guid,name})=>({guid,name})):[];},
             inspectActant(guid){if(!worker||pending||disposed)throw Error('Worker inspector unavailable');return worker.inspectActant(guid);},
+            setScriptAttribute(guid,asset,key,value){return requireWorker().setScriptAttribute(guid,asset,key,value);},
             editActant(guid,patch){if(!worker||pending||disposed)throw Error('Worker inspector unavailable');return worker.editActant(guid,patch);},
             editActants(entries){return requireWorker().editActants(entries);},
             playAudio:async actant=>{

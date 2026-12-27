@@ -1,6 +1,11 @@
 // UI labels only; actant names, paths, code and authored data are never translated.
 const en={
+    'DrawCalls (Malla / Totales)':'DrawCalls (Mesh / Total)',
+    'Triángulos (Cámara)':'Triangles (Camera)',
     'Play Dual':'Play Dual',
+    'Estado de ejecución (solo lectura)':'Runtime State (Read-Only)',
+    'Sin variables internas':'No runtime state',
+    'Valores en vivo (no se guardan al detener)':'Live values (not saved on stop)',
     '+ 2º Cliente':'+ 2nd Client',
     'Abrir segundo cliente':'Open second client',
     'Play Dual · servidor autoritativo':'Play Dual · authoritative server',

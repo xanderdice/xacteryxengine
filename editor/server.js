@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {openProjectDualSession,privateScriptRequest} from './dual-project.js';
+import {openProjectDualSession,privateScriptRequest,inspectDualScript,editDualScript} from './dual-project.js';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
@@ -63,11 +63,27 @@ async function projectDualRequest(req,res,path){
   if(!session||url.searchParams.get('session')!==session.sessionId){replyJSON(res,{ok:false,error:'Session not found'},404);return;}
   replyJSON(res,{ok:true,sessionId:session.sessionId,wsPath:session.wsPath,clientScene:session.clientScene,clientScriptAssets:session.summary.clientScriptAssets,authoritySummary:{client:session.summary.client,shared:session.summary.shared,server:session.summary.server}});return;
  }
+ if(req.method==='GET'&&path==='/api/dual-authority/inspect'){
+  const session=activeDualSession,url=new URL(req.url,'http://localhost');
+  if(!session||url.searchParams.get('session')!==session.sessionId){replyJSON(res,{ok:false,error:'Session not found'},404);return;}
+  try{const inspection=await inspectDualScript(session,url.searchParams.get('guid'));replyJSON(res,{ok:true,inspection});}
+  catch(error){replyJSON(res,{ok:false,error:error.message},400);}
+  return;
+ }
  if(req.method==='GET'&&path==='/api/dual-authority/status'){
   const session=activeDualSession;
   replyJSON(res,{active:!!session,sessionId:session?.sessionId??null,tick:session?.room.serverTick??0,clients:session?.room.players.length??0,serverScripts:session?.summary.server??0});return;
  }
  if(req.method!=='POST'||req.headers.origin!==`http://127.0.0.1:${port}`){replyJSON(res,{ok:false,error:'Forbidden'},403);return;}
+ if(path==='/api/dual-authority/script-attribute'){
+  try{
+   const data=await bodyJSON(req,8192);
+   if(!activeDualSession||data.sessionId!==activeDualSession.sessionId)throw Error('Session not found');
+   const inspection=await editDualScript(activeDualSession,data);
+   replyJSON(res,{ok:true,inspection});
+  }catch(error){replyJSON(res,{ok:false,error:error.message},400);}
+  return;
+ }
  if(path==='/api/dual-authority/stop'){stopProjectDual();replyJSON(res,{ok:true});return;}
  if(path==='/api/dual-authority/start'){
   if(activeDualSession||dualOpening){replyJSON(res,{ok:false,error:'Session already active'},409);return;}

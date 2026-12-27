@@ -28,7 +28,7 @@ async function fixture(t){
  for(const authority of ['server','shared','client']){
   const asset=await service.run('assetCreate',{project:created.path,name:authority,kind:'script'});
   scripts[authority]=asset.id;
-  await writeFile(join(project.assets,authority+'.js'),`export default class ${authority} { onUpdate() {} }\n`);
+  await writeFile(join(project.assets,authority+'.js'),authority==='server' ? `export default class server {\n    static attributes={speed:{type:'number',default:3,min:0,max:10}};\n    constructor({attributes}){this.attributes=attributes;}\n    onInitialize(){this.ticks=0;}\n    onUpdate(){this.ticks++;}\n    onAttributeChanged(key,value){this.changed=key+':'+value;}\n  }\n` : `export default class ${authority} { constructor({attributes}){this.attributes=attributes;} onUpdate() {} }\n`);
  }
  scene.entities[scene.root].components.script={enabled:true,bindings:Object.entries(scripts).map(([authority,asset])=>({authority,asset,enabled:true}))};
  await service.run('sceneSave',{project:created.path,name:'Main.json',document:scene});
@@ -102,7 +102,7 @@ test('split export keeps server-only modules private and boots real Node WebSock
 });
 
 test('editor HTTP start/status/stop, private script 403 and two WebSocket upgrades',async t=>{
- const {p,scene}=await fixture(t);
+ const {p,scene,scripts}=await fixture(t);
  const port=30000+Math.floor(Math.random()*20000);
  const child=spawn(process.execPath,['editor/server.js'],{cwd:new URL('../',import.meta.url),env:{...process.env,PORT:String(port)},stdio:['ignore','pipe','pipe']});
  let stderr='';child.stderr.on('data',b=>stderr+=b);
@@ -123,6 +123,13 @@ test('editor HTTP start/status/stop, private script 403 and two WebSocket upgrad
  const started=await post('/api/dual-authority/start',{project:p.root,scene});
  assert.equal(started.status,200,JSON.stringify(started.data));
  assert.equal(started.data.authoritySummary.server,1);
+ await delay(120);
+ const live=await (await fetch(origin+`/api/dual-authority/inspect?session=${started.data.sessionId}&guid=${scene.root}`)).json();
+ assert.equal(live.ok,true);
+ assert.equal(live.inspection.actant.scripts[0].attributes.speed,3);
+ const changed=await post('/api/dual-authority/script-attribute',{sessionId:started.data.sessionId,guid:scene.root,asset:scripts.server,key:'speed',value:6});
+ assert.equal(changed.status,200,JSON.stringify(changed.data));
+ assert.equal(changed.data.inspection.actant.scripts[0].attributes.speed,6);
  const forbidden=await fetch(origin+'/__play/abc/assets/server.js');
  assert.equal(forbidden.status,403);
  const a=await socket(port,started.data.wsPath,origin);

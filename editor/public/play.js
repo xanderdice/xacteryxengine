@@ -40,6 +40,25 @@ function renderDualTelemetry(element, session, protectedScripts, clients = 0) {
 const canvas=document.getElementById('game');
 const overlay=document.getElementById('error');
 const params=new URLSearchParams(location.search);
+const editorOrigin = `${location.protocol}//127.0.0.1:${location.port}`;
+async function onEditorMessage(event){
+    if(disposed)return;
+    const request=event.data;
+    if(event.origin!==editorOrigin||event.source!==window.opener||!request||
+       request.channel!=='xactora-play-inspection'||params.has('dual')||
+       request.session!==params.get('project'))return;
+    try{
+        if(!game)throw Error('Play not ready');
+        const inspection=request.type==='inspect' ? await game.inspectActant(request.guid) :
+            request.type==='edit' ? await game.setScriptAttribute(request.guid,request.asset,request.key,request.value) : null;
+        if(disposed)return;
+        window.opener?.postMessage({channel:'xactora-play-inspection',id:request.id,session:request.session,inspection},editorOrigin);
+    }catch(error){
+        if(disposed)return;
+        window.opener?.postMessage({channel:'xactora-play-inspection',id:request.id,session:request.session,error:error.message},editorOrigin);
+    }
+}
+window.addEventListener('message',onEditorMessage);
 let game=null;
 let disposed=false;
 let disposePromise=null;
@@ -63,6 +82,7 @@ function close(){
 async function dispose(){
     if(disposePromise)return disposePromise;
     disposed=true;
+    window.removeEventListener('message',onEditorMessage);
     window.removeEventListener('resize',resize);
     canvas.removeEventListener('click',click);
     window.removeEventListener('pagehide',close);

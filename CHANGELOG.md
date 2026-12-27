@@ -1,3 +1,35 @@
+## 0.10.152 — Play inspection listener lifecycle fix
+
+- Remove the Play inspection message listener during disposal on both startup failure and normal tab closure.
+- Ignore incoming and in-flight inspection messages after disposal; add regression coverage.
+- Engine source and network protocol remain unchanged.
+
+## 0.10.151 — Live script inspector (Play / Play Dual)
+
+- Bounded live script inspection and transient attribute editing for standalone Play and authoritative Dual sessions.
+- Spanish and English runtime-state labels; live state updates preserve focused inputs.
+- Session-scoped editor commands; no binary network protocol changes.
+
+## 0.10.150 — Editor declarative attributes (incomplete)
+
+- Added safe static attribute metadata reader and typed edit-mode controls, including Actant references.
+- Added lexical extraction regression test.
+- Play and Play Dual live inspector integration remains pending; this version is not certified.
+
+## 0.10.149 — Incomplete implementation (not certified)
+
+- Added declarative script attribute schema validation and default merging.
+- Added per-Actant runtime script lookups and Worker inspection/edit command.
+- Added focused core tests.
+- Pending: safe editor source extraction, edit/play/dual-play Inspector wiring, full Worker integration tests and complete npm test run.
+
+## 0.10.148 — Editor script authoring and viewport statistics
+
+- Normalize `.js` suffixes on new scripts and derive valid PascalCase class names.
+- Show script filename and exported class in the Inspector, with lazy project-scoped metadata.
+- Reduce viewport statistics to FPS, mesh/total draw calls, camera triangles, accounted VRAM and used/total heap.
+- Keep the native engine, network protocol and laboratory checks unchanged.
+
 ## 0.10.147 — Maintenance and authority packaging consistency
 
 - Avoid allocating network interpolation history without a local player target; reset topology history once.

@@ -273,6 +273,11 @@ export class WorkerSceneSession {
         if(!this.running)return this.exclusive(()=>this.client.inspectActant(guid));
         return new Promise((resolve,reject)=>{this.inspection={guid,resolve,reject};});
     }
+    setScriptAttribute(guid,asset,key,value){
+        if(this.closed||this.closing||this.busy||this.inspection)return Promise.reject(Error('Worker script edit unavailable'));
+        if(!this.running)return this.exclusive(()=>this.client.setScriptAttribute(guid,asset,key,value));
+        return new Promise((resolve,reject)=>{this.inspection={guid,asset,key,value,edit:true,resolve,reject};});
+    }
     async editActant(guid,patch){
         const result=await this.editActants([{guid,patch}]);return {fixedFrame:result.fixedFrame,actant:result.actants[0]};
     }
@@ -286,7 +291,7 @@ export class WorkerSceneSession {
     async flushInspection(){
         const request=this.inspection;
         if(!request||!this.running||this.closed||this.closing)return;
-        try{request.resolve(await this.client.inspectActant(request.guid));}
+        try{request.resolve(request.edit?await this.client.setScriptAttribute(request.guid,request.asset,request.key,request.value):await this.client.inspectActant(request.guid));}
         catch(error){request.reject(error);}
         finally{if(this.inspection===request)this.inspection=null;}
     }

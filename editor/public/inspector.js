@@ -1,3 +1,4 @@
+import {scriptInspectorLabel} from './script-names.js';
 import {engineAPI} from './engine-api.js';
 const {sceneComponentSchemas,sceneComponentOptions,sceneComponentDefaultValue,createSceneComponent,normalizeSceneComponentDefaults,validateSceneComponent,cameraControllerDefaults,physicsComponentError,scriptAuthorities,scriptBindings,validateScriptBindings}=engineAPI;
 import {componentSection,labelControl,selectControl,inlineProperty,colorControl,axisControl,axisLabel} from './fields.js';
@@ -197,16 +198,38 @@ export function field(parent, label, value, onChange, options, {
     return row;
 }
 const authorityLabels = {shared:'Compartida', client:'Cliente', server:'Servidor'};
-function scriptFields(parent,data,{commit,pick}){
+function scriptFields(parent,data,{commit,pick,scriptLabel,scriptSchema,sceneActants=[]}){
     const bindings=scriptBindings(data),change=fn=>commit(next=>{const list=scriptBindings(next);fn(list);return validateScriptBindings(list);});
     for(const [i,binding] of bindings.entries()){
-        const body=componentSection(parent,`Script ${i+1}`,true);
+        const body=componentSection(parent,scriptLabel?.(binding.asset) ?? scriptInspectorLabel(binding.asset),true);
         button(body,binding.asset,()=>pick('script',binding.asset,id=>change(list=>{list[i].asset=id;})));
         const authority = selectControl(body.ownerDocument, scriptAuthorities.map(key => [key, t(authorityLabels[key])]), binding.authority ?? 'shared');
         authority.onchange = () => change(list => { list[i].authority = authority.value; });
         labelControl(body, t('Autoridad'), authority);
         field(body,'Habilitado',binding.enabled,v=>change(list=>{list[i].enabled=v;}));
-        for(const [key,value] of Object.entries(binding.attributes)){
+        const declared = scriptSchema?.(binding.asset) ?? {};
+        for (const [key, descriptor] of Object.entries(declared)) {
+            const value = binding.attributes[key] ?? descriptor.default;
+            let control;
+            if (descriptor.type === 'actant') {
+                control = selectControl(body.ownerDocument, [['', t('(Ninguno)')], ...sceneActants.map(actor => [actor.guid, `${actor.name} (${actor.guid.slice(0,8)})`])], value);
+            } else {
+                control = body.ownerDocument.createElement('input');
+                control.type = descriptor.type === 'boolean' ? 'checkbox' : descriptor.type === 'number' ? 'number' : 'text';
+                if (control.type === 'checkbox') control.checked = value;
+                else control.value = value;
+                if (descriptor.type === 'number') {
+                    for (const bound of ['min','max','step']) if (descriptor[bound] !== undefined) control[bound] = descriptor[bound];
+                }
+            }
+            control.onchange = () => {
+                const next = descriptor.type === 'boolean' ? control.checked : descriptor.type === 'number' ? control.valueAsNumber : control.value;
+                if (descriptor.type === 'number' && (!Number.isFinite(next) || descriptor.min !== undefined && next < descriptor.min || descriptor.max !== undefined && next > descriptor.max)) return;
+                change(list => { list[i].attributes[key] = next; });
+            };
+            labelControl(body, key, control);
+        }
+        for(const [key,value] of Object.entries(binding.attributes).filter(([key]) => !Object.hasOwn(declared,key))){
             field(body,key,value,v=>change(list=>{list[i].attributes[key]=v;}));button(body,'− '+key,()=>change(list=>{delete list[i].attributes[key];}));
         }
         const name=body.ownerDocument.createElement('input');name.placeholder='Nombre del atributo';name.maxLength=64;body.append(name);
@@ -235,7 +258,7 @@ export function renderComponentAdd(parent,nodes,{add,paste,clipboardType}){
         const b=componentAction(body,'paste','Pegar componente',clipboardType,()=>paste(clipboardType));b.dataset.pasteComponent=clipboardType;
     }
 }
-export function renderComponents(parent,nodes,{edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic}){
+export function renderComponents(parent,nodes,{edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,scriptLabel,scriptSchema,sceneActants}){
     const common=Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>Object.hasOwn(n.components,type)));
     for(const type of common){
         const components=nodes.map(n=>n.components[type]),body=componentSection(parent,type,true);
@@ -303,6 +326,6 @@ export function renderComponents(parent,nodes,{edit,pick,remove,copy,paste,clipb
         if(type==='particleSystem'||type==='volumeEffect'){const note=body.ownerDocument.createElement('p');note.className='readonly';note.textContent=t('effectPreset define los valores heredados. processPreset controla el procesamiento. Fijá un campo para personalizarlo.');body.append(note);}
         if(type==='light'&&components.some(c=>c.type==='directional')){const note=body.ownerDocument.createElement('p');note.className='readonly';note.textContent=t('Luz directional: el motor usa la primera luz direccional activa como sol principal. Ilumina directamente los objetos y puede generar sombras según castShadows y la configuración de escena. direction indica hacia dónde viaja la luz y prevalece sobre la orientación del Actante cuando está definido. Si atmosphere.sunSource = directional, también controla el cielo y el IBL procedural vinculados.');body.append(note);}
         if(type==='script'&&nodes.length>1){const note=body.ownerDocument.createElement('p');note.textContent='Seleccioná un solo Actante para editar sus bindings.';body.append(note);}
-        if(type==='script'&&project&&nodes.length===1)scriptFields(body,components[0],{pick,commit:fn=>edit(type,'bindings',fn)});
+        if(type==='script'&&project&&nodes.length===1)scriptFields(body,components[0],{pick,scriptLabel,scriptSchema,sceneActants,commit:fn=>edit(type,'bindings',fn)});
     }
 }

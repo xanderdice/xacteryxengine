@@ -28,6 +28,59 @@ export function validateScriptBindings(value){
         return result;
     });
 }
+const attributeTypes = new Set(['number', 'boolean', 'string', 'actant']);
+const attributeName = /^[A-Za-z_$][\w$]{0,63}$/;
+
+export function parseScriptAttributesSchema(Type) {
+    if (typeof Type !== 'function') throw Error('Expected registered script class');
+    const source = Type.attributes ?? {};
+    if (!source || Object.getPrototypeOf(source) !== Object.prototype || Object.keys(source).length > 64)
+        throw Error('Invalid declarative script attributes');
+    const schema = Object.create(null);
+    for (const [name, descriptor] of Object.entries(source)) {
+        if (!attributeName.test(name) || ['constructor', 'prototype', '__proto__'].includes(name) ||
+            !descriptor || Object.getPrototypeOf(descriptor) !== Object.prototype ||
+            !attributeTypes.has(descriptor.type)) throw Error('Invalid script attribute schema: ' + name);
+        const allowed = descriptor.type === 'number' ? ['type', 'default', 'min', 'max', 'step'] : ['type', 'default'];
+        if (Object.keys(descriptor).some(key => !allowed.includes(key))) throw Error('Invalid attribute descriptor: ' + name);
+        const fallback = descriptor.type === 'number' ? 0 : descriptor.type === 'boolean' ? false : '';
+        const item = { ...descriptor, default: descriptor.default ?? fallback };
+        if (item.type === 'number') {
+            if (['min', 'max', 'step'].some(key => item[key] !== undefined && (!Number.isFinite(item[key]) || key === 'step' && item[key] <= 0)) ||
+                item.min !== undefined && item.max !== undefined && item.min > item.max) throw Error('Invalid numeric attribute bounds: ' + name);
+        }
+        validateScriptAttributeValue(item, item.default, name);
+        schema[name] = Object.freeze(item);
+    }
+    return Object.freeze(schema);
+}
+
+export function validateScriptAttributeValue(descriptor, value, name = 'attribute') {
+    if (descriptor.type === 'number') {
+        if (typeof value !== 'number' || !Number.isFinite(value) ||
+            descriptor.min !== undefined && value < descriptor.min ||
+            descriptor.max !== undefined && value > descriptor.max) throw Error('Invalid number: ' + name);
+    } else if (descriptor.type === 'boolean') {
+        if (typeof value !== 'boolean') throw Error('Invalid boolean: ' + name);
+    } else if (typeof value !== 'string' || value.length > (descriptor.type === 'actant' ? 128 : 4096)) {
+        throw Error('Invalid string: ' + name);
+    }
+    return value;
+}
+
+function resolvedAttributes(schema, overrides) {
+    if (!overrides || Object.getPrototypeOf(overrides) !== Object.prototype) throw Error('Invalid script overrides');
+    const result = {};
+    for (const [key, descriptor] of Object.entries(schema))
+        result[key] = validateScriptAttributeValue(descriptor, Object.hasOwn(overrides, key) ? overrides[key] : descriptor.default, key);
+    for (const key of Object.keys(overrides)) if (!Object.hasOwn(schema, key)) {
+        // Legacy authored attributes remain supported for scripts without a schema.
+        if (Object.keys(schema).length) throw Error('Undeclared script attribute: ' + key);
+        result[key] = overrides[key];
+    }
+    return result;
+}
+
 // Packaged modules are imported only in the selected simulation context.
 export async function registerModuleScripts(registry, entries){
     for(const [id,url] of entries){
@@ -57,6 +110,8 @@ export class ScriptSystem {
         this.types = new Map();
         this.sources = new Map();
         this.disposed = false;
+        this.byActant = new Map();
+        engine.world.scriptSystem = this;
     }
     allows(authority = 'shared') {
         checkAuthority(authority);
@@ -65,6 +120,7 @@ export class ScriptSystem {
     register(asset, Type, file = null) {
         if (this.disposed || !assetIdValid(asset) || typeof Type !== 'function') throw Error('Invalid script registration');
         if (this.types.has(asset)) throw Error('Script asset already registered');
+        parseScriptAttributesSchema(Type);
         this.types.set(asset, Type);
         if(file!==null)this.sources.set(asset,file);
     }
@@ -122,6 +178,12 @@ export class ScriptSystem {
     }
     destroy(r) {
         this.records.delete(r.entry);
+        const records = this.byActant.get(r.actant);
+        if (records) {
+            const index = records.indexOf(r);
+            if (index !== -1) records.splice(index, 1);
+            if (!records.length) this.byActant.delete(r.actant);
+        }
         let disabledError;
         try { this.deactivate(r); } catch(error){disabledError=error;}
         try { r.instance.onDestroy?.(); } catch(error){
@@ -147,7 +209,11 @@ export class ScriptSystem {
                 if (!c.enabled || !c.actant.active || entry.enabled === false) continue;
                 if (typeof entry.type !== 'function') throw Error('Expected script class in script component');
                 let instance;
-                try { instance = new entry.type({ engine: this.engine, actant: c.actant, attributes: entry.attributes || {} }); }
+                try {
+                    const schema = parseScriptAttributesSchema(entry.type);
+                    const attributes = resolvedAttributes(schema, entry.attributes || {});
+                    instance = new entry.type({ engine: this.engine, actant: c.actant, attributes });
+                }
                 catch(error){throw scriptFailure(entry,c.actant,'constructor',error);}
                 const updates = typeof instance.onUpdate === 'function';
                 if(['initialize','fixedUpdate','update','postUpdate','destroy'].some(name=>typeof instance[name]==='function'))throw Error('Legacy script callbacks unsupported; use onInitialize, onUpdate and onDestroy');
@@ -156,9 +222,47 @@ export class ScriptSystem {
                 const record = { entry, component: c, actant: c.actant, instance, updates, interval: hz === undefined ? 0 : 1/hz, elapsed: 0, phase: 0, dt: 0, initialized: false, active: false };
                 Object.defineProperty(instance, 'dt', { get: () => record.dt, enumerable: false });
                 this.records.set(entry, record);
+                let records = this.byActant.get(c.actant);
+                if (!records) { records = []; this.byActant.set(c.actant, records); }
+                records.push(record);
             }
         }
     }
+    matches(record, identifier) {
+        if (identifier === undefined) return true;
+        const entry = record.entry;
+        if (identifier === entry.type || identifier === entry.asset || identifier === entry.type.name) return true;
+        if (typeof identifier !== 'string') return false;
+        const file = entry.file?.split(/[\\/]/).pop();
+        return file === identifier || file?.replace(/\.js$/i, '') === identifier;
+    }
+    getScript(actant, identifier) {
+        if (actant.destroyed) return null;
+        for (const record of this.byActant.get(actant) || empty)
+            if (this.active(record) && this.matches(record, identifier)) return record.instance;
+        return null;
+    }
+    getScripts(actant, identifier) {
+        const result = [];
+        if (actant.destroyed) return result;
+        for (const record of this.byActant.get(actant) || empty)
+            if (this.active(record) && this.matches(record, identifier)) result.push(record.instance);
+        return result;
+    }
+    setAttribute(actant, asset, key, value) {
+        if (typeof key !== 'string' || !attributeName.test(key)) throw Error('Invalid script attribute key');
+        for (const record of this.byActant.get(actant) || empty) {
+            if (!this.active(record) || record.entry.asset !== asset) continue;
+            const schema = parseScriptAttributesSchema(record.entry.type);
+            if (!Object.hasOwn(schema, key)) throw Error('Undeclared script attribute: ' + key);
+            validateScriptAttributeValue(schema[key], value, key);
+            record.instance.attributes[key] = value;
+            record.instance.onAttributeChanged?.(key, value);
+            return true;
+        }
+        throw Error('Active script not found');
+    }
+    resolveActant(guid) { return this.engine.world.guids.get(guid) ?? null; }
     step(dt) {
         if (this.disposed) return;
         if(!Number.isFinite(dt)||dt<=0)throw Error('Invalid script simulation step');
@@ -208,6 +312,6 @@ export class ScriptSystem {
     dispose() {
         if (this.disposed) return;
         this.disposed = true;
-        try { this.clear(); } finally { this.clearRegistrations(); }
+        try { this.clear(); } finally { this.clearRegistrations(); this.byActant.clear(); if (this.engine.world.scriptSystem === this) this.engine.world.scriptSystem = null; }
     }
 }

@@ -1,3 +1,7 @@
+import {extractDeclaredScriptAttributes} from './script-attributes.js';
+import {LiveScriptInspector} from './live-script-inspector.js';
+import {scriptExportedClass, scriptInspectorLabel} from './script-names.js';
+import {formatViewportStats} from './viewport-stats.js';
 import {migrateSceneMetadata} from './scene-metadata.js';
 import {engineAPI} from './engine-api.js';
 import {EditorGizmos} from './editor-gizmos.js';
@@ -50,12 +54,39 @@ let game=null,gizmos=null,authored=null,staged=null,selected=null,view=structure
 const treeRows=new VirtualRows(tree),assetRows=new VirtualRows($('assets')),sceneRows=new VirtualRows($('sceneList')),selection=new Set();
 const locked=new Set(),hiddenBranches=new Set();let branchClipboard=null,treeAnchor=null,previewCamera=false;
 const collapsed=new Set(),assetSelected=new Set();let collapseRevision=0,assetAnchor=null,inspectorAbort=null,scriptNames=new Map();
+// Cache script metadata by project identity; resolve it only for visible bindings.
+const scriptClassCache = new Map();
+let scriptCacheProject = null;
+function inspectorScriptLabel(id) {
+    const filename = scriptNames.get(id) ?? id;
+    if (scriptCacheProject !== project.current?.path) {
+        scriptCacheProject = project.current?.path;
+        scriptClassCache.clear();
+    }
+    if (id && !scriptClassCache.has(id) && project.current) {
+        const owner = scriptCacheProject;
+        scriptClassCache.set(id, null);
+        void project.call('scriptRead', {id}).then(file => {
+            if (owner !== project.current?.path) return;
+            const source = new TextDecoder().decode(assetBytes(file));
+            scriptClassCache.set(id, {className:scriptExportedClass(source), attributes:extractDeclaredScriptAttributes(source)});
+            renderInspector();
+        }).catch(error => {
+            if (owner === project.current?.path) console.warn('Script metadata unavailable:', error);
+        });
+    }
+    return scriptInspectorLabel(filename, scriptClassCache.get(id)?.className);
+}
+
 const menu=new ContextMenu($('panelContextMenu'));
 let prefs=readPreferences(localStorage);
 let viewportTimer=null,viewportPending=false,viewportResumePending=false;
 let gizmoMode='translate',gizmoSpace='world',gizmoPivot='center';
 function applyPreferences(){
     setLanguage(prefs.language);
+    const statLabels = ['DrawCalls (Malla / Totales)', 'Triángulos (Cámara)', 'VRAM Total', 'HEAP Total'];
+    const labels = document.querySelectorAll('[data-stat-label]');
+    for (let index = 0; index < labels.length; index++) labels[index].textContent = t(statLabels[index]);
     document.documentElement.dataset.theme=prefs.theme;
     document.documentElement.dataset.fontScale=prefs.fontScale;
     for(const key of ['grid','icons']){
@@ -72,7 +103,7 @@ function applyPreferences(){
         const renderer=gizmos.renderer;
         if(prefs.stats&&!renderer.geometryMetricsInterval){
             statsSession=null;
-            for(const id of ['statTriangles','statMeshDraws','statRejected','statLODInstances','statLODSaved','statImpostors','statImpostorSaved'])$(id).textContent='—';
+            for(const id of ['statTriangles','statDraws'])$(id).textContent='—';
             $('statTriangles').removeAttribute('title');
         }
         renderer.geometryMetricsInterval=prefs.stats?600:0;
@@ -154,6 +185,7 @@ async function validateTextSave(doc,source){
     finally{staged=null;previewCamera=previous;busy=false;controls();syncSelection();}
 }
 async function textSaved(doc,saved){
+    scriptClassCache.clear();
     if(!project.current||!saved.changed)return false;
     const active=doc.filePath==='scenes/'+project.current.scene;
     if(/^scenes\/[^/]+\.json$/i.test(doc.filePath)){
@@ -700,6 +732,67 @@ function renderScenes(){
 }
 
 let inspectorIdentity=null;
+let liveInspector=null,liveTimer=null,liveRequestPending=false,liveRevision=0;
+const playInspectionPending=new Map();
+let playInspectionSequence=0;
+window.addEventListener('message',event=>{
+    if(event.source!==playTab||event.origin!==new URL('./play.html',location.href).origin.replace(location.hostname,'localhost'))return;
+    const message=event.data;
+    if(!message||message.channel!=='xactora-play-inspection'||message.session!==playSessionId)return;
+    const pending=playInspectionPending.get(message.id);
+    if(!pending)return;
+    playInspectionPending.delete(message.id);
+    clearTimeout(pending.timer);
+    if(message.error)pending.reject(Error(message.error));else pending.resolve(message.inspection);
+});
+function playInspectionCommand(type,guid,asset,key,value){
+    if(!playTab||playTab.closed||!playSessionId)return Promise.reject(Error('Play session unavailable'));
+    const id=++playInspectionSequence,session=playSessionId;
+    return new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>{playInspectionPending.delete(id);reject(Error('Play inspection timed out'));},3000);
+        playInspectionPending.set(id,{resolve,reject,timer});
+        playTab.postMessage({channel:'xactora-play-inspection',type,id,session,guid,asset,key,value},new URL('./play.html',location.href).origin.replace(location.hostname,'localhost'));
+    });
+}
+function clearLiveInspector(){
+    liveRevision++;
+    clearInterval(liveTimer);liveTimer=null;
+    liveInspector?.dispose();liveInspector=null;
+}
+function refreshLiveInspector(){
+    clearLiveInspector();
+    const node=authored?.entities?.[selected];
+    if(!node?.components?.script||!inspector.isConnected||!project.current||(!dualSession&&!playSessionId))return;
+    const guid=selected,revision=liveRevision;
+    const host=document.createElement('div');
+    inspector.append(host);
+    const schema=asset=>scriptClassCache.get(asset)?.attributes;
+    const actants=()=>Object.entries(authored.entities).map(([id,actor])=>[id,`${actor.name} (${id.slice(0,8)})`]);
+    const edit=async(asset,key,value)=>{
+        if(revision!==liveRevision)throw Error('Inspector selection changed');
+        if(dualSession)await dualRequest('/api/dual-authority/script-attribute',{sessionId:dualSession.sessionId,guid,asset,key,value});
+        else await playInspectionCommand('edit',guid,asset,key,value);
+    };
+    liveInspector=new LiveScriptInspector(host,edit,schema,actants);
+    async function poll(){
+        if(liveRequestPending||revision!==liveRevision||document.hidden||!host.isConnected)return;
+        liveRequestPending=true;
+        try{
+            let inspection;
+            if(dualSession){
+                const url=`/api/dual-authority/inspect?session=${encodeURIComponent(dualSession.sessionId)}&guid=${encodeURIComponent(guid)}`;
+                const response=await fetch(url,{cache:'no-store'});
+                const result=await response.json();
+                if(!response.ok||!result.ok)throw Error(result.error??'Dual inspection failed');
+                inspection=result.inspection;
+            }else inspection=await playInspectionCommand('inspect',guid);
+            if(revision===liveRevision)liveInspector?.update(inspection);
+        }catch(error){if(revision===liveRevision)console.warn('Live script inspection:',error);}
+        finally{liveRequestPending=false;}
+    }
+    void poll();
+    liveTimer=setInterval(()=>void poll(),250);
+}
 function selectedAssets(){
     if(assetSelected.size>1)return assetItems.filter(item=>item.assetId&&assetSelected.has(item.id));
     return assetSelection?.assetId?[assetSelection]:[];
@@ -747,6 +840,7 @@ function renderInspector(){
             if(values?.length)detail.open=values.shift();
         }
         panel.scrollTop=scroll;
+        refreshLiveInspector();
     }
 }
 function renderLODCacheControls(assetId){
@@ -955,7 +1049,8 @@ function renderInspectorContent(){
         remove:type=>change(d=>{for(const key of ids){const c=d.entities[key].components;delete c[type];if(type==='camera')delete c.cameraController;}}),
         copy:(type,data)=>{componentClipboard={type,data:structuredClone(data),path};status(t('Componente copiado'));renderInspector();},
         pick:(kind,current,apply)=>void chooseReference(kind,current,apply).catch(error),
-        inspectMaterial:project.current?id=>void inspectMaterialReference(id).catch(error):null});
+        inspectMaterial:project.current?id=>void inspectMaterialReference(id).catch(error):null,
+        scriptLabel:inspectorScriptLabel,scriptSchema:id=>scriptClassCache.get(id)?.attributes,sceneActants:Object.entries(authored.entities).map(([guid,entity])=>({guid,name:entity.name}))});
     if(nodes.length===1&&id!==authored.root&&project.current){
         const b=document.createElement('button');
         b.type='button';
@@ -1433,6 +1528,7 @@ async function dualStatus(){
 async function stopDual(){
     if(!dualSession)return;
     const current=dualSession;dualSession=null;dualRtt=NaN;dualReconciliation=NaN;
+    clearLiveInspector();
     clearInterval(dualPoll);dualPoll=null;
     dualSecondTab?.close();dualSecondTab=null;
     playTab?.close();playTab=null;
@@ -1459,6 +1555,7 @@ async function playDual(){
         $('gameSecondClient').hidden=false;dualHud.hidden=false;
         await dualStatus();dualPoll=setInterval(()=>void dualStatus(),250);
         status(t('Sesión Dual-Authority iniciada'));
+        refreshLiveInspector();
     }catch(e){tab.close();throw e;}finally{busy=false;controls();}
 }
 function secondDualClient(){
@@ -1472,6 +1569,7 @@ async function stopPlay(){
     if(dualSession){await stopDual();return;}
     const tab=playTab;
     playTab=null;
+    clearLiveInspector();
     tab?.close();
     const id=playSessionId;playSessionId=null;
     if(id&&project.current)await project.call('playSessionClose',{id});
@@ -1507,6 +1605,7 @@ async function play(){
         if(previousId)await project.call('playSessionClose',{id:previousId});
         $('gameStop').disabled=false;
         status('Juego iniciado desde archivos del proyecto');
+        refreshLiveInspector();
     }catch(e){
         // A session created before navigation must not survive a failed launch.
         if(pendingSessionId)await project.call('playSessionClose',{id:pendingSessionId}).catch(error);
@@ -1954,42 +2053,39 @@ window.addEventListener('keydown',e=>{
     }
 });
 // No independent animation timer: use the common presentation callbacks for UI counters.
-let lastStat=0,statsSession=null,statsMinFrame=0,lastGeometryFrame=null;
-function stats(){
-    if(!game||!prefs.stats)return;
-    const e=game.engine,r=e.renderer,now=performance.now(),ms=e.frameTimeMs;
-    if(statsSession!==e.sceneGeneration){
-        statsSession=e.sceneGeneration;
-        statsMinFrame=r.renderSerial+1;
-        lastStat=-Infinity;
+let lastStat = 0, statsSession = null, statsMinFrame = 0, lastGeometryFrame = null;
+let meshDraws = null, cameraTriangles = null;
+function stats() {
+    if (!game || !prefs.stats) return;
+    const engine = game.engine;
+    const renderer = engine.renderer;
+    const now = performance.now();
+    if (statsSession !== engine.sceneGeneration) {
+        statsSession = engine.sceneGeneration;
+        statsMinFrame = renderer.renderSerial + 1;
+        lastGeometryFrame = null;
+        meshDraws = cameraTriangles = null;
+        lastStat = -Infinity;
     }
-    // Show completed GPU samples immediately, without scheduling more readbacks.
-    const frame=r.geometryMetrics?.frame;
-    const refresh=now-lastStat>=500;
-    if(refresh||frame!==lastGeometryFrame){
-        lastGeometryFrame=frame;
-        const geometry=geometryStatDisplay(r,now,statsMinFrame,prefs.language);
-        $('statTriangles').textContent=geometry.triangles;
-        $('statTriangles').title=geometry.title;
-        $('statMeshDraws').textContent=geometry.draws;
-        $('statRejected').textContent=geometry.rejected;
-        $('statLODInstances').textContent=geometry.lodInstances;
-        $('statLODSaved').textContent=geometry.lodSaved;
-        $('statImpostors').textContent=geometry.impostors;
-        $('statImpostorSaved').textContent=geometry.impostorSaved;
+    const sample = renderer.geometryMetrics;
+    if (sample?.frame !== lastGeometryFrame) {
+        lastGeometryFrame = sample?.frame;
+        if (sample && sample.frame >= statsMinFrame && now - sample.timestamp <= 2500) {
+            meshDraws = sample.nonEmptyMeshDraws;
+            cameraTriangles = sample.submittedTriangles;
+        }
     }
-    if(!refresh)return;
-    lastStat=now;
-    const s=r.stats,gpu=s?.gpuTiming;
-    $('statFPS').textContent=ms>0?(1000/ms).toFixed(1):'—';
-    $('statDraws').textContent=s?.drawCalls??'—';
-    $('statFrame').textContent=ms>0?ms.toFixed(2):'—';
-    $('statCPU').textContent=Number.isFinite(s?.cpuSubmitMs)?s.cpuSubmitMs.toFixed(2):'—';
-    $('statGPU').textContent=Number.isFinite(gpu?.gpuMs)&&now-gpu.timestamp<=2500?gpu.gpuMs.toFixed(2):'—';
-    $('statMeshDraws').title=prefs.language==='en'?'Nonempty scene mesh draws after culling and LOD':'Draws de malla con instancias después de culling y LOD';
-    $('statDraws').title=prefs.language==='en'?'All passes, including empty indirect draws':'Todos los pases, incluidos los draws indirectos vacíos';
-    $('statVRAM').textContent=(r.resources.bytes/1048576).toFixed(2)+' MiB';
-    $('statHeap').textContent=performance.memory?(performance.memory.usedJSHeapSize/1048576).toFixed(2)+' MiB':'—';
+    if (now - lastStat < 500) return;
+    lastStat = now;
+    const values = formatViewportStats(
+        engine.frameTimeMs, meshDraws, renderer.stats?.drawCalls,
+        cameraTriangles ?? renderer.stats?.submittedTriangles, renderer.resources.bytes, performance.memory
+    );
+    $('statFPS').textContent = values.fps;
+    $('statDraws').textContent = values.draws;
+    $('statTriangles').textContent = values.triangles;
+    $('statVRAM').textContent = values.vram;
+    $('statHeap').textContent = values.heap;
 }
 $('closeStats').onclick=()=>setPreferences({stats:false});bindFloatingDrag($('viewStats'),$('viewStats'),$('viewStats').parentElement);
 let profileReport=null;async function showProfiler(){

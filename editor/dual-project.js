@@ -57,6 +57,17 @@ export async function openProjectDualSession(http,project,scene,{origin,wsPath='
  const sessionId=randomUUID();
  return {sessionId,wsPath,room,clientScene,summary,files,stop(){detach?.();detach=null;room.close();}};
 }
+// Only the local editor session can invoke these commands. No RPC is exposed
+// to connected clients; the engine endpoint validates script types and ranges.
+export function inspectDualScript(session, guid) {
+ if (!session || !/^[0-9a-f-]{36}$/i.test(guid)) throw Error('Invalid authority inspection');
+ return session.room.inspectCommand({type:'inspect',guid});
+}
+export function editDualScript(session, {guid,asset,key,value}) {
+ if (!session || !/^[0-9a-f-]{36}$/i.test(guid) || typeof asset!=='string' ||
+     typeof key!=='string') throw Error('Invalid authority script edit');
+ return session.room.inspectCommand({type:'setScriptAttribute',guid,asset,key,value});
+}
 export function isClientOnly(scene,id){
  for(const component of scriptDocuments(scene))for(const binding of scriptBindings(component))
   if(binding.asset===id&&binding.authority!=='client')return false;

@@ -279,6 +279,34 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         validateSceneTopology();updateOrigin();if(audioActors.length)trackAudio();
         return staged.map(([a])=>a);
     }
+    function scriptInspection(a) {
+        const result = [];
+        const system = engine.scripts;
+        if (!system) return result;
+        for (const record of system.byActant.get(a) || []) {
+            const {entry, instance} = record;
+            const attributes = {};
+            for (const [key, value] of Object.entries(instance.attributes))
+                if (typeof value === 'number' && Number.isFinite(value) || typeof value === 'boolean' || typeof value === 'string') attributes[key] = value;
+            const state = {};
+            let count = 0;
+            for (const key of Object.keys(instance)) {
+                if (count >= 32) break;
+                if (['engine', 'actant', 'attributes', 'dt'].includes(key)) continue;
+                const value = instance[key];
+                if (typeof value === 'number' && Number.isFinite(value) || typeof value === 'boolean' || typeof value === 'string' && value.length <= 256) {
+                    state[key] = value;
+                    count++;
+                } else if (Array.isArray(value) && value.length <= 16 && value.every(item =>
+                    typeof item === 'number' && Number.isFinite(item) || typeof item === 'boolean' || typeof item === 'string' && item.length <= 256)) {
+                    state[key] = value.slice();
+                    count++;
+                }
+            }
+            result.push({asset: entry.asset ?? null, className: entry.type.name, enabled: system.active(record), authority: entry.authority ?? 'shared', attributes, state});
+        }
+        return result;
+    }
     function inspection(a){
         if(!a||a===engine.world.root||a.destroyed)return null;
         const {world}=engine,t=a.transform,source=getGLBSourceIdentity(a),components=[];
@@ -288,7 +316,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             else if(type!=='render'&&type!=='script'&&Object.hasOwn(sceneComponentSchemas,type))entry.data=captureSceneComponent(type,c,new Map());
             components.push(entry);
         }
-        return {guid:a.guid,name:a.name,parent:a.parent===world.root?null:a.parent?.guid??null,enabled:a.enabled,active:a.active,editable:editableActant(a),transform:t.matrixOverride?{matrix:Array.from(t.matrixOverride)}:{position:Array.from(t.position),rotation:Array.from(t.rotation),scale:Array.from(t.scale)},worldMatrix:Array.from(t.updateSimulation()),components,...(source?{source}:{})};
+        return {guid:a.guid,name:a.name,parent:a.parent===world.root?null:a.parent?.guid??null,enabled:a.enabled,active:a.active,editable:editableActant(a),transform:t.matrixOverride?{matrix:Array.from(t.matrixOverride)}:{position:Array.from(t.position),rotation:Array.from(t.rotation),scale:Array.from(t.scale)},worldMatrix:Array.from(t.updateSimulation()),components,scripts:scriptInspection(a),...(source?{source}:{})};
     }
     // Coalesce voice invalidations, not playback requests. A disable/re-enable
     // or clip change between polls must not resurrect the previous voice.
@@ -742,6 +770,12 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                         if(type==='editActant')editActants([{guid:message.guid,patch:message.patch}]);
                         post({id,ok:true,inspection:{fixedFrame:clock.fixedFrame,actant:inspection(a)}});
                     }
+                 }else if(type==='setScriptAttribute'){
+                    if (!validGuid(message.guid) || typeof message.asset !== 'string' || typeof message.key !== 'string') throw Error('Invalid script attribute edit');
+                    const actant = engine.world.guids.get(message.guid);
+                    if (!actant || actant.destroyed || !engine.scripts) throw Error('Script actant unavailable');
+                    engine.scripts.setAttribute(actant, message.asset, message.key, message.value);
+                    post({id,ok:true,inspection:{fixedFrame:engine.clock.fixedFrame,actant:inspection(actant)}});
                 }else if(type==='registerPrefab'){
                     if(!sceneShape)throw Error('Deferred worker prefab unavailable');
                     const assets=engine.workerRenderAssets,stage=stageAssets(assets,message.renderAssets,message.models);

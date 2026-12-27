@@ -104,25 +104,64 @@ test('Play disposes listeners, Worker-owned game and canvas on startup failure a
         .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xactora-engine\.min\.js['"];\s*/gm,'');
     async function scenario(failAt,closeEarly=false){
         const windowListeners=new Map(),canvasListeners=new Map();
-        const window={innerWidth:640,innerHeight:360,addEventListener(name,fn){windowListeners.set(name,fn);},removeEventListener(name,fn){if(windowListeners.get(name)===fn)windowListeners.delete(name);}};
+        const messages=[];
+        let messageHandler;
+        const opener={postMessage(message){messages.push(message);}};
+        const window={innerWidth:640,innerHeight:360,opener,addEventListener(name,fn){windowListeners.set(name,fn);if(name==='message')messageHandler=fn;},removeEventListener(name,fn){if(windowListeners.get(name)===fn)windowListeners.delete(name);}};
         let removed=0,disposed=0,opened;
         const canvas={addEventListener(name,fn){canvasListeners.set(name,fn);},removeEventListener(name,fn){if(canvasListeners.get(name)===fn)canvasListeners.delete(name);},remove(){removed++;},focus(){},requestPointerLock(){return Promise.resolve();}};
         const overlay={hidden:true,textContent:''};
         const game={engine:{renderer:{resize(){}}},async play(){if(failAt==='play')throw Error('play failed');},async waitForPresentation(){if(failAt==='presentation')throw Error('presentation failed');},async dispose(){disposed++;}};
         const document={pointerLockElement:null,getElementById(id){return id==='game'?canvas:overlay;}};
-        const context={window,document,cancelAnimationFrame(){},clearInterval(){},navigator:{gpu:true},location:{search:'?project=12345678-1234-1234-1234-123456789abc&scene=Main.json'},URLSearchParams,console:{error(){}},openProjectGame:async()=>{opened=true;return game;}};
+        const context={window,document,cancelAnimationFrame(){},clearInterval(){},navigator:{gpu:true},location:{protocol:'http:',port:'8918',search:'?project=12345678-1234-1234-1234-123456789abc&scene=Main.json'},URLSearchParams,console:{error(){}},openProjectGame:async()=>{opened=true;return game;}};
         runInNewContext(source,context);
         for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
         assert.ok(opened);
+        assert.equal(typeof messageHandler,'function');
         if(closeEarly)windowListeners.get('pagehide')();
         for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
         assert.equal(disposed,1);
         assert.equal(removed,1);
         assert.equal(windowListeners.size,0);
         assert.equal(canvasListeners.size,0);
+        await messageHandler({origin:'http://127.0.0.1:8918',source:opener,data:{channel:'xactora-play-inspection',session:'12345678-1234-1234-1234-123456789abc',id:1,type:'inspect',guid:'actant'}});
+        assert.equal(messages.length,0,'Closed Play must ignore late inspector requests');
         if(!closeEarly)assert.match(overlay.textContent,/failed/);
     }
     await scenario('play');
     await scenario('presentation');
     await scenario(null,true);
+});
+
+
+test('Play inspection bridge ignores in-flight responses after tab close',async()=>{
+    const {runInNewContext}=await import('node:vm');
+    const source=(await readFile(new URL('../editor/public/play.js',import.meta.url),'utf8'))
+        .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xactora-engine\.min\.js['"];\s*/gm,'');
+    const listeners=new Map();
+    const opener={messages:[],postMessage(message){this.messages.push(message);}};
+    const window={opener,addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name,fn){if(listeners.get(name)===fn)listeners.delete(name);}};
+    let resolveInspection;
+    let disposeCount=0;
+    const game={engine:{renderer:{resize(){}}},async play(){},async waitForPresentation(){},
+        inspectActant(){return new Promise(resolve=>{resolveInspection=resolve;});},
+        async dispose(){disposeCount++;}};
+    const canvas={addEventListener(){},removeEventListener(){},remove(){},focus(){}};
+    const document={getElementById(id){return id==='game'?canvas:{hidden:true,textContent:''};}};
+    const location={protocol:'http:',port:'8918',search:'?project=12345678-1234-1234-1234-123456789abc&scene=Main.json'};
+    runInNewContext(source,{window,document,location,URLSearchParams,navigator:{gpu:true},
+        cancelAnimationFrame(){},clearInterval(){},console:{error(){}},openProjectGame:async()=>game});
+    for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
+    const onMessage=listeners.get('message');
+    assert.equal(typeof onMessage,'function');
+    const pending=onMessage({origin:'http://127.0.0.1:8918',source:opener,
+        data:{channel:'xactora-play-inspection',session:'12345678-1234-1234-1234-123456789abc',id:7,type:'inspect',guid:'actant'}});
+    assert.equal(typeof resolveInspection,'function');
+    listeners.get('pagehide')();
+    for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
+    resolveInspection({guid:'actant'});
+    await pending;
+    assert.equal(disposeCount,1);
+    assert.equal(listeners.size,0);
+    assert.equal(opener.messages.length,0,'No late response after disposal');
 });

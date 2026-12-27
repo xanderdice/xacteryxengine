@@ -63,7 +63,8 @@ export class AuthorityServer {
         delete simulation.assets;
         delete simulation.metadata;
         let initial;
-        const endpoint = createSimulationEndpoint(result => { initial = result; }, {registerScripts});
+        let response;
+        const endpoint = createSimulationEndpoint(result => { initial = result; response = result; }, {registerScripts});
         try {
             await endpoint.receive({type:'init', scene:simulation, startPaused:true, clock:{fixedHz},
                 options:{runtimeRole:'server', floatingOrigin:false, remoteInput:true, remoteAudio:true, renderAssets, models}});
@@ -76,6 +77,18 @@ export class AuthorityServer {
             const room = new AuthorityServer();
             Object.assign(room, {endpoint, initial, scene:document, fixedHz, snapshotHz:Math.min(snapshotHz,fixedHz),
                 speed, movement, constrain, collision:collision ?? createWorldCollision(endpoint.engine.world, {physics:endpoint.engine.physics}), maxClients, bytesPerSecond, playerRender});
+            room.inspectionQueue = Promise.resolve();
+            room.inspectCommand = message => {
+                const operation = room.inspectionQueue.then(async () => {
+                    if (room.closed) throw Error('Authority session closed');
+                    response = null;
+                    await endpoint.receive(message);
+                    if (!response?.ok) throw Error(response?.error ?? 'Authority inspection failed');
+                    return response.inspection;
+                });
+                room.inspectionQueue = operation.catch(() => {});
+                return operation;
+            };
             room.layout = endpoint.layout();
             room.checkBudget(room.layout.snapshotFloats, 0);
             return room;

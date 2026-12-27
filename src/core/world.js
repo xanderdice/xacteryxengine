@@ -163,6 +163,8 @@ export class Actant {
         this.destroyed = false;
         this.transform = new Transform(this);
     }
+    getScript(identifier) { return this.world.scriptSystem?.getScript(this, identifier) ?? null; }
+    getScripts(identifier) { return this.world.scriptSystem?.getScripts(this, identifier) ?? []; }
     get tags(){return this._tags??=new Tags(this);}
     // Subtree query: does not include detached asset templates elsewhere in World.
     findByTag(...groups){

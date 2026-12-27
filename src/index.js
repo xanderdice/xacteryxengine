@@ -19,7 +19,7 @@ export {audioDocuments,referencedAssets,renderDocuments,sceneCount,scriptDocumen
 export {validateSceneSettingsAssets} from './core/scene-settings.js';
 export {isPrefabAsset,prefabDocument,migrateEffectComponents} from './core/scene.js';
 export {collectAuthorityAssets,sanitizeSceneForClient} from './core/scene-authority.js';
-export {ScriptSystem,scriptAuthorities,scriptBindings,validateScriptBindings,registerModuleScripts} from './core/scripts.js';
+export {ScriptSystem,parseScriptAttributesSchema,validateScriptAttributeValue,scriptAuthorities,scriptBindings,validateScriptBindings,registerModuleScripts} from './core/scripts.js';
 export {Transform,World} from './core/world.js';
 export {toLinear,toSRGB} from './gpu/textures.js';
 export {Physics,physicsComponentError} from './physics/physics.js';

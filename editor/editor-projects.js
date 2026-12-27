@@ -1,3 +1,4 @@
+import {scriptFilename, scriptClassName} from './public/script-names.js';
 import {validateEditorViewport,migrateSceneMetadata,stripSceneMetadata} from './public/scene-metadata.js';
 import {openSOGArchive} from '../src/assets/gaussian-sog.js';
 import {lodArtifactIdentity,deserializeLODArtifact,serializeLODArtifact,lodLevelPaths,serializeLODLevels,deserializeLODLevels} from '../src/assets/lod-artifact.js';
@@ -1546,12 +1547,12 @@ if errorlevel 1 (
         }
         if(op==='assetCreate'){
             if(!Object.hasOwn(assetTypes,data.kind))throw Error('Unsupported asset type');
-            const name=nameOf(nameOf(data.name)+assetTypes[data.kind]);
+            const name=data.kind==='script' ? nameOf(scriptFilename(nameOf(data.name))) : nameOf(nameOf(data.name)+assetTypes[data.kind]);
             if(isPrefabAsset(name))throw Error('Use Save as prefab');
             if(isEnvironmentCubeAsset(name))throw Error('Use Create cubemap');
             const file=join(folder,name);
             if(paths.has(assetPath(folderPath,name)))throw Error('EEXIST: asset path already registered');
-            if(data.kind==='folder')await mkdir(file);else await writeFile(file,{json:'{}\n',material:json(newMaterialDocument()),script:'import { Script } from \"xactora\";\n\nexport default class Behaviour extends Script {\n    onUpdate() {\n        // this.actant · this.dt\n    }\n}\n',shader:'// WGSL\n',text:''}[data.kind],{flag:'wx'});
+            if(data.kind==='folder')await mkdir(file);else await writeFile(file,{json:'{}\n',material:json(newMaterialDocument()),script:`import { Script } from \"xactora\";\n\nexport default class ${scriptClassName(name)} extends Script {\n    onUpdate() {\n        // this.actant · this.dt\n    }\n}\n`,shader:'// WGSL\n',text:''}[data.kind],{flag:'wx'});
             if(data.kind==='folder')return {name};
             const id=register(assetPath(folderPath,name));try{await this.saveRegistry(p,registry);}catch(error){await unlink(file);throw error;}return {name,id};
         }
