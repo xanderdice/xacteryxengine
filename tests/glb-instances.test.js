@@ -286,7 +286,8 @@ test('consumer interpolates actual Worker GLB local poses and morph, preserves a
             const values=new Float32Array(buffer).slice(0,client.targets.length*17);
             if(previous&&values.some((v,k)=>v!==previous[k])){assert.equal(projection.sample(.5).interpolatedRigs,0);changed++;}previous=values;
         }
-        assert.ok(changed>0);await close();projection.dispose({gpuIdle:true});projection=null;
+        assert.ok(changed>0);
+        await close();projection.dispose({gpuIdle:true});projection=null;
         const cuts=makeWorkerMorphScene();cuts.entities[cuts.root].components.script={enabled:true,bindings:[{asset:'asset-00000000-0000-0000-0000-000000000101',enabled:true,attributes:{change:'pose'}}]};
         await open(cuts,{models:[['robot',definition]],interpolatePoses:true},new URL('./fixtures/worker-scene-lifecycle.js',import.meta.url).href);
         const flagFor=id=>{const target=client.targets.find(t=>t.source?.rootGuid===id&&t.source.key==='skin:0'),p=client.poses.find(p=>p.guid===target.guid);return p.localOffset+p.joints*10;};
@@ -377,4 +378,223 @@ test('scalability fixtures have exact expanded Worker rosters and real physics/p
             }finally{client.dispose();await worker.terminate();}
         }
     }finally{source.destroy();cleanup();}
+});
+
+async function authoredRobot(source){
+    const {insertGLBHierarchy,nodeDocument,insertNode}=await import('../editor/public/authoring.js');
+    const {nodeMatrix,glbPrimitiveLayout}=await import('../src/assets/glb-data.js');
+    const {json}=parseGLB(bytes),id='asset-00000000-0000-4000-8000-000000000123';
+    const root=nodeDocument('Scene',null);
+    const scene={version:2,coordinates:'LH-Y-up-Z-forward',origin:[0,0,0],root:root.resource_id,entities:{[root.resource_id]:root}};
+    const nodes=[];
+    function visit(index,parent=-1){
+        const n=json.nodes[index];
+        nodes.push({index,parent,skin:n.skin??null,name:n.name,mesh:n.mesh??null,matrix:Array.from(nodeMatrix(n))});
+        for(const child of n.children??[])visit(child,index);
+    }
+    for(const index of json.scenes[json.scene??0].nodes)visit(index);
+    const assets=new Map([[id,source],['matte',source.materials[0]]]);
+    const primitives=glbPrimitiveLayout(json,nodes.map(n=>n.index)).map((p,i)=>{
+        const handle=id+':mesh:'+i;
+        assets.set(handle,source.primitives[i]);
+        return {...p,handle,material:'matte'};
+    });
+    const actor=insertGLBHierarchy(scene,{nodes,primitives,source:id,animated:true},scene.root,'Robot',[3,0,0]);
+    scene.entities[actor].components.animator.clip=1;
+    const bone=Object.values(scene.entities).find(n=>n.name==='leftArm');
+    bone.name='Renamed';
+    const prop=insertNode(scene,nodeDocument('Tool',bone.resource_id,{light:{enabled:true,type:'point'}},{position:[0,.3,0]}));
+    const skin=Object.values(scene.entities).find(n=>n.components.render).resource_id;
+    return {scene,assets,actor,skin,prop,id};
+}
+
+test('ordinary animator drives bone children, supports Script changes, and round-trips authored v1/v2 data',async()=>{
+    const {instantiateScene,serializeScene}=await import('../src/core/scene.js');
+    const {source,engine,r,s,world,frame,cleanup}=await setup();
+    engine.root=world.root;
+    source.root.setEnabled(false);
+    const {scene,assets,actor,prop,skin}=await authoredRobot(source);
+    const bad=structuredClone(scene);
+    delete bad.entities[actor].components.animator;
+    assert.throws(()=>instantiateScene(engine,bad,{assets}),/compatible animator/);
+    bad.entities[actor].components.animator={...scene.entities[actor].components.animator,clip:77};
+    assert.throws(()=>instantiateScene(engine,bad,{assets}),/missing animator clip/);
+    const baseline=s.meshes.size;
+    const root=instantiateScene(engine,scene,{assets});
+    const a=world.guids.get(actor),tool=world.guids.get(prop),c=a.getComponent('animator');
+    const mesh=world.guids.get(skin).getComponent('render').mesh;
+    assert.equal(mesh.skinActor,a);
+    assert.equal(mesh.skinRoot,a);
+    assert.equal(mesh.sharePose,true);
+    assert.equal(c.clip,source.getAnimationClip(1));
+    frame();
+    const before=tool.transform.update().slice();
+    frame(.25);
+    assert.notDeepEqual(tool.transform.update(),before);
+    assert.equal(r.animation.getPlaybackTime(a),.25);
+    a.updateComponent('animator',{clip:0,fadeDuration:.2,speed:2});
+    frame(.05);
+    assert.equal(c.clip,source.getAnimationClip(0));
+    assert.ok(r.animation.getBlendSample(a));
+    c.playing=false;
+    frame(.2);
+    assert.equal(r.animation.getPlaybackTime(a),.1);
+    const captured=serializeScene(root,{assets,format:'entities'});
+    assert.equal(captured.entities[actor].components.animator.clip,0);
+    assert.deepEqual(captured.entities[skin].components.render,scene.entities[skin].components.render);
+    assert.equal(captured.entities[tool.parent.guid].glbNode,4);
+    assert.equal(captured.entities[tool.parent.guid].matrix,undefined);
+    const v1=serializeScene(root,{assets});
+    root.destroy();
+    assert.equal(s.meshes.size,baseline);
+    const reloaded=instantiateScene(engine,v1,{assets});
+    frame();
+    assert.equal([...world.query('render')][0].mesh.skinAsset,mesh.skinAsset);
+    reloaded.destroy();
+    source.destroy();
+    cleanup();
+});
+
+test('explicit GLB uses real Worker pose and morph transfer, including interpolated snapshots and shutdown',async()=>{
+    const {createWorkerScenePresentation}=await import('../src/core/scene.js');
+    const {openTestWorker}=await import('./fixtures/simulation-worker-node.js');
+    const {source,r,s,world,frame,cleanup}=await setup();
+    source.root.setEnabled(false);
+    const {scene,assets,actor,skin,prop}=await authoredRobot(source);
+    const baseline=s.meshes.size;
+    for(const enabled of [true,false]){
+        scene.entities[actor].components.animator.enabled=enabled;
+        const projection=createWorkerScenePresentation(r,scene,{assets,morph:true,interpolatePoses:true,interpolatePhysics:true});
+        const {client,worker}=openTestWorker();
+        try{
+            const ready=await client.request('init',{scene:projection.simulationDocument,options:{...projection.simulationOptions,systems:{scripts:false,physics:false,audio:false}},startPaused:true});
+            assert.equal(ready.targets.length,Object.keys(scene.entities).length);
+            assert.equal(ready.poses.length,1);
+            assert.equal(ready.poses[0].guid,actor);
+            assert.equal(ready.morphs[0].actorGuid,actor);
+            projection.bindTargets(ready.targets,ready.poses,ready.morphs);
+            if(enabled){
+                const initial=await client.snapshot();
+                projection.apply(initial);
+                const originalFrame=initial.timing.fixedFrame;
+                let lastEpoch=initial.poseEpoch;
+                for(const x of [2,4,6]){
+                    await client.editActants([{guid:actor,patch:{position:[x,0,0]}}]);
+                    const edited=await client.snapshot();
+                    assert.equal(edited.timing.fixedFrame,originalFrame);
+                    assert.ok(edited.poseEpoch>lastEpoch);
+                    lastEpoch=edited.poseEpoch;
+                    projection.apply(edited);
+                    assert.equal(projection.sample(.5).interpolatedRigs,0);
+                    const duplicate=await client.snapshot();
+                    assert.deepEqual(new Uint32Array(duplicate.buffer),new Uint32Array(edited.buffer));
+                    projection.apply(duplicate);
+                    const conflicting=structuredClone(duplicate);
+                    new Float32Array(conflicting.buffer)[12]+=1;
+                    assert.throws(()=>projection.apply(conflicting),/conflicting exact presentation snapshot/);
+                    assert.equal((await client.inspectActant(actor)).actant.transform.position[0],x);
+                    assert.equal(world.guids.get(actor).transform.update()[12],x);
+                }
+                await client.resume();await client.pause();
+                projection.apply(await client.snapshot());
+            }
+            const inspected=await client.inspectActant(actor);
+            assert.deepEqual(inspected.actant.components.find(c=>c.type==='animator').data,scene.entities[actor].components.animator);
+            const mesh=world.guids.get(skin).getComponent('render').mesh;
+            assert.equal(mesh.skinActor.getComponent('animator'),undefined);
+            assert.ok(mesh.morphState.external);
+            let buffer,first,weights;
+            for(let i=0;i<=15;i++){
+                if(i)await client.step();
+                const state=await client.snapshot(buffer);
+                if(buffer)assert.equal(buffer.byteLength,0);
+                buffer=state.buffer;
+                projection.applyAndSample(state,1);
+                frame();
+                const palette=r.skinning.poseFor(mesh).palette;
+                const target=world.guids.get(prop).transform.update();
+                if(i===0){first=target.slice();weights=mesh.morphState.output.slice();}
+                if(i===15){
+                    const compare=enabled?assert.notDeepEqual:assert.deepEqual;
+                    compare(target,first);
+                    compare(mesh.morphState.output,weights);
+                    assert.ok(palette.every(Number.isFinite));
+                }
+            }
+            await client.close();
+        }finally{
+            client.dispose();
+            await worker.terminate();
+            projection.dispose({gpuIdle:true});
+        }
+        assert.equal(s.meshes.size,baseline);
+        assert.equal(world.guids.has(actor),false);
+    }
+    source.destroy();
+    cleanup();
+});
+
+test('Worker removal of the last skin consumer retires its GPU output and repacks both deformation suffixes',async()=>{
+    const {createWorkerScenePresentation}=await import('../src/core/scene.js');
+    const {createSimulationEndpoint}=await import('../src/core/simulation-worker-runtime.js');
+    const {source,r,s,world,frame,cleanup}=await setup();
+    source.root.setEnabled(false);
+    const {scene,assets,actor,skin}=await authoredRobot(source);
+    const baseline=s.meshes.size;
+    const projection=createWorkerScenePresentation(r,scene,{assets});
+    let response;
+    const endpoint=createSimulationEndpoint(reply=>{response=reply;});
+    const errors=[];
+    try{
+        await endpoint.receive({type:'init',scene:projection.simulationDocument,startPaused:true,
+            options:{...projection.simulationOptions,runtimeRole:'server'}});
+        assert.equal(response.ok,true,response.error);
+        projection.bindTargets(response.targets,response.poses,response.morphs);
+        await endpoint.receive({type:'snapshot'});
+        projection.apply(response);
+        frame();
+        assert.equal(s.meshes.size,baseline+1);
+        const owner=endpoint.engine.world.guids.get(actor);
+        endpoint.engine.world.guids.get(skin).destroy();
+        endpoint.advance();
+        await endpoint.receive({type:'snapshot'});
+        assert.equal(response.ok,true,response.error);
+        assert.deepEqual(response.poses,[]);
+        assert.deepEqual(response.morphs,[]);
+        assert.equal(response.buffer.byteLength,response.targets.length*17*4);
+        projection.reconcileTopology(response,{onError:e=>errors.push(e)});
+        projection.apply(response);
+        await r.resources.waitForRetirements();
+        assert.equal(world.guids.has(skin),false);
+        assert.ok(owner.getComponent('animator'));
+        assert.equal(s.meshes.size,baseline);
+        assert.equal(r.resources.retiringBytes,0);
+        assert.deepEqual(errors,[]);
+    }finally{
+        endpoint.dispose();
+        projection.dispose({gpuIdle:true});
+        source.destroy();
+        cleanup();
+    }
+});
+
+test('a shared scene output survives template disposal and the first sibling removal',async()=>{
+    const {instantiateScene}=await import('../src/core/scene.js');
+    const {source,r,s,engine,world,frame,cleanup}=await setup();
+    const {scene,assets,skin}=await authoredRobot(source);
+    const sibling=structuredClone(scene.entities[skin]);
+    sibling.resource_id=crypto.randomUUID();
+    scene.entities[sibling.parent].children.push(sibling.resource_id);
+    scene.entities[sibling.resource_id]=sibling;
+    const root=instantiateScene({...engine,root:world.root},scene,{assets});
+    const mesh=world.guids.get(skin).getComponent('render').mesh;
+    assert.equal(world.guids.get(sibling.resource_id).getComponent('render').mesh,mesh);
+    source.destroy();
+    frame(.1);
+    world.guids.get(skin).destroy();
+    assert.ok(s.meshes.has(mesh));
+    assert.ok(r.materials.has(world.guids.get(sibling.resource_id).getComponent('render').material));
+    frame(.1);
+    root.destroy();
+    cleanup();
 });

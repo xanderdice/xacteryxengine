@@ -172,7 +172,26 @@ export function nodeMatrix(n){
 // Include non-joint ancestors in the runtime rig so their TRS is not lost.
 function morphCount(j,node){const mesh=j.meshes?.[node.mesh];if(!mesh)return 0;const count=mesh.primitives?.[0]?.targets?.length??0;if(mesh.primitives.some(p=>(p.targets?.length??0)!==count))throw Error('GLB morph target count mismatch');return count;}
 
-function* prepareGLBSkinSteps(asset,scene,{strict=false,releaseRawTracks=false}={}){
+// Both the project registry and the editor use first-use order in the active scene.
+// Two skins can bind the same geometry with different joint palettes.
+export function glbPrimitiveLayout(json, order) {
+    const seen = new Set(), layout = [];
+    for (const index of order) {
+        const {mesh, skin = null} = json.nodes[index];
+        if (mesh === undefined) continue;
+        for (const [primitive, data] of json.meshes[mesh].primitives.entries()) {
+            const key = [skin, mesh, primitive].join(':');
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const hasMorphs = !!data.targets?.length;
+            layout.push({mesh, primitive, skin, node:index, hasMorphs,
+                skinned:skin !== null || hasMorphs, materialIndex:data.material ?? null});
+        }
+    }
+    return layout;
+}
+
+function* prepareGLBSkinSteps(asset,scene,{strict=false,releaseRawTracks=false,sceneAnimation=false}={}){
     const j=asset.json,nodes=j.nodes??[],parents=new Map(),order=[];
     function visit(i,p){if(!Number.isInteger(i)||!nodes[i]||parents.has(i))throw Error('GLB nodo inválido/cíclico');parents.set(i,p);order.push(i);for(const c of nodes[i].children??[])visit(c,i);}
     for(const i of scene.nodes??[])visit(i,-1);
@@ -202,6 +221,26 @@ function* prepareGLBSkinSteps(asset,scene,{strict=false,releaseRawTracks=false}=
         }finally{asset.work?.releaseDecoded(inverseBytes);}
         const remap=skin.joints.map(i=>map.get(i));for(const i of ids)used.add(i);rigs.set(n.skin,{skeleton,remap,map,clips:[]});
     }
+    // Non-skeletal TRS channels drive the real scene nodes. Each track is local
+    // to its own Actant, whose hierarchy already composes the ancestor transforms.
+    if(sceneAnimation){
+        const targets=new Set();
+        for(const clip of j.animations??[])for(const {target} of clip.channels??[]){
+            if(target?.path!=='weights'&&parents.has(target?.node)&&!used.has(target.node))targets.add(target.node);
+        }
+        if(targets.size){
+            const map=new Map(),bones=[];
+            for(const index of targets){
+                const node=nodes[index];
+                if(node.matrix)throw Error('Animated GLB node requires TRS');
+                map.set(index,bones.length);
+                bones.push({name:'node#'+index,translation:node.translation&&mirrorTrackX(node.translation.slice(),3),
+                    rotation:node.rotation&&mirrorTrackX(node.rotation.slice(),4),scale:node.scale});
+                used.add(index);
+            }
+            rigs.set('motion',{skeleton:compileSkeleton(bones),map,clips:[]});
+        }
+    }
     const compatibility={ignoredMorphChannels:0,ignoredNodeChannels:0,frozenRigidMeshes:0,omittedClips:0,morphPrimitives:0,morphTargets:0,morphChannels:0,morphTangentTargets:0,authoredTangentPrimitives:0};
     // The clip constructor copies keys. Charge that copy while the original
     // accessors are still live, including its bounded joint scratch.
@@ -221,7 +260,7 @@ function* prepareGLBSkinSteps(asset,scene,{strict=false,releaseRawTracks=false}=
         if(!used.has(node)){compatibility.ignoredNodeChannels++;asset.work?.releaseDecoded(times.data.byteLength);continue;}
         const values=yield s.output,interpolation=s.interpolation??'LINEAR';if(values.componentType!==5126||values.normalized||values.size!==(path==='rotation'?4:3)||values.count!==times.count*(interpolation==='CUBICSPLINE'?3:1))throw Error('GLB animation accessor inválido');tracks.push({node,path,times:times.data,values:path==='scale'?values.data:mirrorTrackX(values.data,values.size),interpolation});}
         // A single key at t=0 is a valid constant clip. Only advertise playable skeletal clips.
-        if(!tracks.length&&!morphTracks.size){compatibility.omittedClips++;continue;}
+        if(!tracks.length&&!morphTracks.size&&!sceneAnimation){compatibility.omittedClips++;continue;}
         const animation={name:a.name??`Animation ${index}`,sourceIndex:index,duration:duration||1,tracks,morphTracks};
         for(const rig of rigs.values())rig.clips.push(compile(rig.skeleton,animation,tracks.filter(t=>rig.map.has(t.node)).map(t=>({...t,joint:rig.map.get(t.node)}))));
         // Only the runtime import may discard the raw TRS list. The public
@@ -234,7 +273,7 @@ function* prepareGLBSkinSteps(asset,scene,{strict=false,releaseRawTracks=false}=
     }
     // A morph-only mesh reuses the same GPU deformation path with an identity bone.
     const morphNodes=new Map();let identityRig=null;for(const i of order){const node=nodes[i],count=morphCount(j,node);if(!count)continue;const mesh=j.meshes[node.mesh],defaults=morphWeights(node.weights??mesh.weights??new Float32Array(count),count),names=Array.from({length:count},(_,k)=>String(mesh.extras?.targetNames?.[k]??`target${k}`));let key=node.skin;if(key===undefined){key=`morph:${i}`;if(!identityRig){const skeleton=compileSkeleton([{}]);identityRig={skeleton,clips:animations.map(a=>compile(skeleton,a))};}rigs.set(key,identityRig);}const rig=rigs.get(key);morphNodes.set(i,{key,defaults,names,tracks:new Map(animations.flatMap((a,k)=>a.morphTracks.has(i)?[[rig.clips[k],a.morphTracks.get(i)]]:[]))});}
-    const targets=new Set((j.animations??[]).flatMap(a=>(a.channels??[]).filter(c=>c.target?.path!=='weights').map(c=>c.target?.node)));for(const i of order){if(nodes[i].mesh===undefined||nodes[i].skin!==undefined)continue;for(let p=i;p!==-1;p=parents.get(p))if(targets.has(p)){if(strict)throw Error('GLB malla rígida animada no soportada');compatibility.frozenRigidMeshes++;break;}}
+    const targets=new Set((j.animations??[]).flatMap(a=>(a.channels??[]).filter(c=>c.target?.path!=='weights').map(c=>c.target?.node)));for(const i of order){if(nodes[i].mesh===undefined||nodes[i].skin!==undefined)continue;for(let p=i;p!==-1;p=parents.get(p))if(targets.has(p)&&!sceneAnimation){if(strict)throw Error('GLB malla rígida animada no soportada');compatibility.frozenRigidMeshes++;break;}}
     return {rigs,order,animations,compatibility,morphNodes,...(releaseRawTracks?{rawTrackBytesReleased}:{})};
 }
 

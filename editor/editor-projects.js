@@ -3,7 +3,7 @@ import {validateEditorViewport,migrateSceneMetadata,stripSceneMetadata} from './
 import {openSOGArchive} from '../src/assets/gaussian-sog.js';
 import {lodArtifactIdentity,deserializeLODArtifact,serializeLODArtifact,lodLevelPaths,serializeLODLevels,deserializeLODLevels} from '../src/assets/lod-artifact.js';
 import {isGaussianSplatAsset,isStreamedSplatAsset,gaussianPLYHeader,gaussianStreamHeader,gaussianStreamIndex} from '../src/assets/gaussian-splat.js';
-import {splatDocuments} from '../src/core/scene-references.js';
+import {splatDocuments,animatorDocuments} from '../src/core/scene-references.js';
 import {serveFile,mediaType} from './media-stream.js';
 import {environmentCubeDocument,isEnvironmentAsset,isEnvironmentFaceAsset,isEnvironmentCubeAsset,isEnvironmentVideoAsset} from '../src/assets/environment-document.js';
 import {pipeline} from 'node:stream/promises';
@@ -37,7 +37,7 @@ import { parseKTX2, textureCacheRangeLimit, textureFormat } from '../src/gpu/tex
 import { readTextureRange } from './texture-cache-range.js';
 import {bc7KTX2Header} from '../src/gpu/bc7.js';
 import { decodeGLBLightmapPackage } from '../src/assets/glb-lightmap-package.js';
-import {parseGLBRanges,nodeMatrix} from '../src/assets/glb-data.js';
+import {parseGLBRanges,nodeMatrix,glbPrimitiveLayout} from '../src/assets/glb-data.js';
 import {CooperativeWork} from '../src/core/cooperative-work.js';
 import {buildFingerprint} from '../tools/build-fingerprint.js';
 import { planGLBPackage, validateGLBReimport } from './glb-package.js';
@@ -395,6 +395,10 @@ export class EditorProjects {
             const plan=await decodeGLBLightmapPackage(await readBinaryAsset(await inside(p.assets,registeredPath(registry,id),false),48*1048576));
             const hash=createHash('sha256');for await(const chunk of createReadStream(await inside(p.assets,registeredPath(registry,source),false)))hash.update(chunk);
             if(hash.digest('hex')!==plan.sourceHash)throw Error('Invalid or stale GLB lightmap package');
+        }
+        for(const animator of animatorDocuments(document))if(animator?.asset){
+            if(!/\.glb$/i.test(registeredPath(registry,animator.asset)))throw Error('Expected GLB animator asset');
+            models.add(animator.asset);
         }
         for(const render of renderDocuments(document))for(const key of [render?.mesh,render?.material])if(key?.startsWith('asset-')&&key.includes(':'))models.add(key.split(':')[0]);
         if(models.size)for(const mesh of await this.modelLinks(p,registry,models)){ids.add(mesh.id);for(const primitive of mesh.primitives)if(primitive.material)ids.add(primitive.material);}
@@ -1380,19 +1384,29 @@ if errorlevel 1 (
                 if(!Number.isInteger(index)||!node||visited.has(index)||depth>sceneLimits.maxDepth-2)throw Error('Invalid GLB hierarchy');
                 visited.add(index);if(visited.size>sceneLimits.maxActants-2)throw Error('GLB exceeds scene hierarchy limit');
                 if(node.mesh!==undefined&&(!Number.isInteger(node.mesh)||!meshes[node.mesh]?.primitives?.length))throw Error('Invalid GLB mesh reference');
-                order.push({index,parent,name:node.name??`Node ${index}`,matrix:Array.from(nodeMatrix(node)),mesh:node.mesh??null});
+                order.push({index,parent,name:node.name??`Node ${index}`,matrix:Array.from(nodeMatrix(node)),
+                    mesh:node.mesh??null, skin:node.skin??null,
+                    hasMorphs:!!meshes[node.mesh]?.primitives.some(p=>p.targets?.length)});
                 for(const child of [...(node.children??[])].reverse())stack.push({index:child,parent:index,depth:depth+1});
             }
-            // The native rigid loader publishes unique primitives in first-use traversal order.
-            const primitives=[],seen=new Set();
-            for(const node of order)if(node.mesh!==null)for(const [primitiveIndex,primitive] of meshes[node.mesh].primitives.entries()){
-                const key=`${node.mesh}:${primitiveIndex}`;
-                if(seen.has(key))continue;
-                seen.add(key);primitives.push({mesh:node.mesh,primitive:primitiveIndex,materialIndex:primitive.material??null});
-            }
+            const primitives=glbPrimitiveLayout(json,order.map(node=>node.index));
+            const skins=(json.skins??[]).map(({joints,skeleton},index)=>({index,joints,skeleton:skeleton??null}));
+            const animations=(json.animations??[]).map((clip,index)=>{
+                let duration=0;
+                for(const sampler of clip.samplers??[]){
+                    const end=json.accessors?.[sampler.input]?.max?.[0];
+                    if(Number.isFinite(end))duration=Math.max(duration,end);
+                }
+                return {index,name:clip.name??`Animation ${index+1}`,duration};
+            });
             const links=await this.modelLinks(p,registry,data.id),materials=new Map();
             for(const descriptor of links)for(const [index,primitive] of descriptor.primitives.entries())materials.set(`${descriptor.index}:${index}`,primitive.material);
-            return {source:data.id,animated:!!(json.animations?.length||json.skins?.length||meshes.some(mesh=>mesh.primitives.some(primitive=>primitive.targets?.length))),nodes:order,primitives:primitives.map((primitive,index)=>({...primitive,handle:`${data.id}:mesh:${index}`,material:materials.get(`${primitive.mesh}:${primitive.primitive}`)??'matte'}))};
+            return {
+                source:data.id, nodes:order, skins, animations,
+                animated:!!(animations.length||skins.length||primitives.some(p=>p.skinned)),
+                primitives:primitives.map((p,index)=>({...p,handle:`${data.id}:mesh:${index}`,
+                    material:materials.get(`${p.mesh}:${p.primitive}`)??'matte'}))
+            };
         }
         if(op==='modelLinks'){if(!/\.glb$/i.test(registeredPath(registry,data.id)))throw Error('Expected model asset');return this.modelLinks(p,registry,data.id);}
         if(op==='assetInfo')return this.describeAsset(p,data);

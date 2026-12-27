@@ -11,7 +11,15 @@ test('HUD draft is detached, validates touch bounds and strips irrelevant widget
 });
 test('preview recipe uses one common source; only KTX2 adds temporary unlit material',async()=>{
  const source={readAsset:(id)=>({path:'T.ktx2',id})},recipe=previewSource({id:'T.ktx2',assetId:id},source);validateGameManifest(recipe.source.manifest);const doc=await recipe.source.readScene(),subject=doc.entities[recipe.subject],material=subject.components.render.material;assert.equal(subject.components.render.mesh,'box');assert.notEqual(material,id);const file=await recipe.source.readAsset(material);assert.deepEqual(JSON.parse(new TextDecoder().decode(file.bytes)).maps,{texture:id});assert.equal((await recipe.source.readAsset(id)).id,id);
- const model=previewSource({id:'Rig.glb',assetId:id,clip:2},source);assert.deepEqual((await model.source.readScene()).entities[model.subject].model,{asset:id,clip:2});assert.equal((await model.source.readAsset(id)).id,id);
+ const hierarchy={animated:true,source:id,nodes:[{index:0,parent:-1,name:'Skin',mesh:0,matrix:Array.from(compose([0,0,0],[0,0,0],[1,1,1]))}],
+     primitives:[{mesh:0,primitive:0,skinned:true,handle:id+':mesh:0',material:'matte'}]};
+ const model=previewSource({id:'Rig.glb',assetId:id,clip:2},source,hierarchy);
+ const preview=await model.source.readScene(),root=preview.entities[model.subject];
+ assert.equal(root.model,undefined);
+ assert.equal(root.components.animator.asset,id);
+ assert.equal(root.components.animator.clip,2);
+ assert.equal(preview.entities[root.children[0]].components.render.mesh,id+':mesh:0');
+ assert.equal((await model.source.readAsset(id)).id,id);
 });
 test('preview pose uses finite world bounds and rejects missing geometry',()=>{
  const root={active:true,children:[],getComponent:()=>({mesh:{bounds:{low:[-1,-1,-1],high:[1,1,1]}}}),transform:{update:()=>compose([3,4,5],[0,0,0],[1,1,1])}};

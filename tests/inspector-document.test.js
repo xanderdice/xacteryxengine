@@ -36,10 +36,14 @@ test('new component recipes use the same codec and do not share mutable defaults
  const a=componentDefaults('cameraController');a.speed=200;assert.notEqual(componentDefaults('cameraController').speed,200);
 });
 
-test('component menu offers only common valid additions and excludes native models',()=>{
+test('component menu offers only common valid additions on ordinary and imported Actants',()=>{
  const a={components:{light:{type:'point'}}},b={components:{camera:{}}};
  assert.ok(availableComponents([a]).includes('camera'));assert.ok(!availableComponents([a]).includes('cameraController'));assert.ok(!availableComponents([a,b]).includes('light'));assert.ok(!availableComponents([a,b]).includes('camera'));assert.ok(availableComponents([b]).includes('cameraController'));
- assert.deepEqual(availableComponents([a,{model:{asset},components:{}}]),[]);assert.deepEqual(availableComponents([]),[]);
+ const imported={model:{asset},components:{}};
+ assert.deepEqual(availableComponents([a,imported]),availableComponents([a]));
+ assert.ok(availableComponents([{components:{animator:{asset}}}]).includes('render'));
+ assert.ok(availableComponents([{components:{render:{}}}]).includes('animator'));
+assert.deepEqual(availableComponents([]),[]);
 });
 
 test('box depth defaults are inherited per selection and authored false wins',()=>{

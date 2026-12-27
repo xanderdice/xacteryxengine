@@ -143,8 +143,7 @@ export class ProjectResources {
         if(this.loaded.has(id)){
             const item=this.loaded.get(id);
             if(item.bakeSource!==bakeSource)throw Error('Baked model source mismatch');
-            if(item.nativeInstance&&!forPreview&&!forScene)throw Error(item.model.streaming?.primitives?'Streamed GLB requires a native model instance':'Animated GLB requires a native model instance');
-            if(forScene&&item.kind==='model'&&!this.assets.has(id)){this.assets.set(id,item.model);item.keys.push(id);}
+            if(item.model?.streaming?.primitives&&!forPreview&&!forScene)throw Error('Streamed GLB requires a native model instance');
             return item;
         }
         if(bakeSource!==undefined){
@@ -221,11 +220,10 @@ export class ProjectResources {
                 encode:levels=>serializeLODArtifact(levels,identity),
                 decode:bytes=>deserializeLODArtifact(bytes,identity)};
         }
-        const model=await this.engine.loadGLB(glbInput,{lodCache,
+        const model=await this.engine.loadGLB(glbInput,{lodCache,sceneAnimation:true,
             lodOptions:lodCache?{...lodCache.identity?.parameters}:undefined,signal,name:file.path.split('/').pop(),streaming:nativeStreaming?'auto':false,autoImpostor:false,textureCache:index=>this.textureCache?.(id,'image'+index),forceCompression:file.reimport===true,
             prepareImport:async(json,signal)=>{
                 animated=!!(json.animations?.length||json.skins?.length||json.meshes?.some(m=>m.primitives?.some(p=>p.targets?.length)));
-                if(animated&&!forPreview&&!forScene)throw Error('Animated GLB requires a native model instance');
                 const links=new Map();
                 for(const descriptor of await this.modelLinks(id,signal)){
                     const primitives=json.meshes?.[descriptor.index]?.primitives;
@@ -242,27 +240,42 @@ export class ProjectResources {
             }});
         const keys=[],aliases=new Map();
         try{
-            if(animated||model.streaming?.primitives){
-                // Animated and partitioned models retain native ownership; never flatten animator or skin into a rigid scene.
-                model.root.setEnabled(false);
-                if(forScene){this.assets.set(id,model);keys.push(id);}
-                const item={kind:'model',id,model,keys,aliases,nativeInstance:true};this.loaded.set(id,item);return item;
-            }
-            for(const [kind,list] of [['mesh',model.meshes],['material',model.materials]])for(const [index,resource] of list.entries()){
-                const key=`${id}:${kind}:${index}`;if(kind==='material'&&canonical.has(resource)){aliases.set(key,canonical.get(resource));continue;}if(this.assets.has(key))throw Error('Duplicate imported resource');this.assets.set(key,resource);keys.push(key);
-            }
-            const document=serializeScene(model.root,{assets:this.assets});document.nodes[0].enabled=true;model.root.setEnabled(false);
-            if(forScene){this.assets.set(id,model);keys.push(id);}
-            const item={kind:'model',model,document,keys,aliases};this.loaded.set(id,item);return item;
+            model.root.setEnabled(false);
+            const item={kind:'model',id,model,keys,aliases};
+            const register=(key,resource)=>{
+                if(!resource||this.assets.has(key))throw Error('Invalid or duplicate imported resource '+key);
+                this.assets.set(key,resource);
+                keys.push(key);
+            };
+            register(id,model);
+            if(!model.streaming?.primitives){
+                const meshes=model.primitives??model.meshes;
+                for(const [index,mesh] of meshes.entries())register(id+':mesh:'+index,mesh);
+                for(const [index,material] of model.materials.entries()){
+                    const key=id+':material:'+index;
+                    if(canonical.has(material))aliases.set(key,canonical.get(material));
+                    else register(key,material);
+                }
+                if(!animated){
+                    item.document=serializeScene(model.root,{assets:this.assets});
+                    item.document.nodes[0].enabled=true;
+                }
+            }else item.nativeInstance=true;
+            this.loaded.set(id,item);
+            return item;
         }catch(error){for(const key of keys)this.assets.delete(key);model.destroy();throw error;}
     }
     commitMaterial(id,item,replacement,session){
         const r=this.engine.renderer,old=item.material,{material}=replacement;
         // Native GLB instances and future clones share the updated import recipe.
         for(const model of this.loaded.values())if(model.kind==='model')model.model.replaceBorrowedMaterial(old,material);
-        // Rigid authored copies are reconstructed by the scene codec, not GLB instantiate().
+        // The session owns ordinary renders, including skin/morph primitives and flat mirrors.
         const queue=[session.root];
-        for(let i=0;i<queue.length;i++){const e=queue[i],c=e.getComponent('render');if(c?.material===old)e.updateComponent('render',{material});for(const child of e.children)queue.push(child);}
+        for(let i=0;i<queue.length;i++){
+            const actor=queue[i];
+            if(actor.getComponent('render')?.material===old)actor.updateComponent('render',{material});
+            for(const child of actor.children)queue.push(child);
+        }
         this.assets.set(id,material);const oldOwner=item.owner;Object.assign(item,replacement);releaseGLBResources(r,[],[old],[],oldOwner===item.owner?null:oldOwner);
     }
     // Keep direct references from the active scene and surviving history, plus

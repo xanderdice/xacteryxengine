@@ -27,7 +27,7 @@ export function hierarchyItems(doc,query,fields,collapsed,scriptNames,smart=true
 // The existing primary icon identifies authored effects, even when disabled.
 export function setHierarchyLabel(button,node){
     const c=node.components,fx=Object.hasOwn(c,'particleSystem')||Object.hasOwn(c,'volumeEffect');
-    button.dataset.icon=fx?'fx':node.model?'mesh':c.camera?'camera':c.light?'light':c.render?'box':'group';
+    button.dataset.icon=fx?'fx':(c.animator||node.model)?'mesh':c.camera?'camera':c.light?'light':c.render?'box':'group';
     button.textContent=node.name;
     button.title=fx?(Object.hasOwn(c,'particleSystem')?(Object.hasOwn(c,'volumeEffect')?'particleSystem / volumeEffect':'particleSystem'):'volumeEffect'):'';
 }

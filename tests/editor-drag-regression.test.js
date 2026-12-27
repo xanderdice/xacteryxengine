@@ -48,3 +48,23 @@ test('finishDrag accepts a legacy drag job without ids and does not crash',async
     await finishDrag();
     assert.deepEqual(Array.from(authored.entities.group.position),[3,4,5]);
 });
+
+test('terminal Worker loss during drag never triggers rollback, persistence or resume',async()=>{
+    const source=await readFile(new URL('../editor/public/main.js',import.meta.url),'utf8');
+    const start=source.indexOf('async function finishDrag(cancel=false){');
+    const end=source.indexOf("for(const button of document.querySelectorAll('[data-mode]'))",start);
+    const failure=Error('Scene: conflicting exact presentation snapshot');
+    let calls=0,errors=0;
+    const job={finishing:false,initial:[{guid:'cube',patch:{position:[0,0,0]}}],work:null,running:true,previous:{}};
+    const context={dragJob:job,authored:{entities:{cube:{position:[0,0,0]}}},cursorId:'cursor',transformKeys:['position'],dirty:true,busy:true,
+        gizmos:{end(){}},gestureEntries:()=>job.initial,
+        drainDrag:async j=>{j.error=failure;},remember(){},persist:async()=>{calls++;},
+        document:{hidden:false},controls(){},renderInspector(){},syncSelection(){},
+        error:e=>{assert.equal(e,failure);errors++;},
+        game:{closed:true,editActants:async()=>{calls++;throw Error('No worker scene loaded');},play:async()=>{calls++;throw Error('No worker scene loaded');}}};
+    const finishDrag=runInNewContext(`${source.slice(start,end)}\nfinishDrag`,context);
+    await finishDrag();
+    assert.equal(errors,1);
+    assert.equal(calls,0);
+    assert.equal(context.dragJob,null);
+});

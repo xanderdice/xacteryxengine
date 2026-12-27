@@ -1,5 +1,5 @@
 import {blendSampleKey} from './motion-sample.js';
-import {matrixScaleBound} from '../core/math.js';
+import {matrixScaleBound,composeQuatTRS} from '../core/math.js';
 import {clipTime,samplePose} from './pose.js';
 export const animationPresets=Object.freeze({performance:Object.freeze([30,15,5,3]),balanced:Object.freeze([60,20,10,5]),realistic:Object.freeze([60,30,15,10])});
 // Imported visual actors can use an extra temporal tier; zoom/scale counteract distance.
@@ -74,18 +74,34 @@ export class AnimationSystem {
             stats.deferredMs+=performance.now()-start;
         }
     }
-    evaluate(s,c,plan,time,poseTime,key,frame){const {skeleton,clip}=s,{actant}=c,{cache,held,stats}=frame;let byPlan=cache.get(key);if(!byPlan){byPlan=new Map();cache.set(key,byPlan);}let bucket=byPlan.get(plan);if(!bucket){bucket=new Map();byPlan.set(plan,bucket);}let pose=bucket.get(poseTime);
+    evaluate(s,c,plan,time,poseTime,key,frame){const {skeleton,clip}=s,{actant}=c,{cache,held,stats}=frame;let byPlan=cache.get(key);if(!byPlan){byPlan=new Map();cache.set(key,byPlan);}const cacheKey=c._sceneJoints&&!this.retainLocalTRS?'local':plan;
+        let bucket=byPlan.get(cacheKey);
+        if(!bucket){bucket=new Map();byPlan.set(cacheKey,bucket);}let pose=bucket.get(poseTime);
         if(pose){stats.sharedHits++;}else if(s.pose&&s.poseTime===poseTime&&s.plan===plan&&s.poseClip===clip&&s.poseSource===s.blendSample?.fromClip){
             pose=s.pose;
             stats.reusedPoses++;
             bucket.set(poseTime,pose);
         }else{
-            pose=samplePose(skeleton,clip,time,{loop:false,jointPlan:plan,blend:s.blendSample,retainLocalTRS:this.retainLocalTRS===true});
+            pose=samplePose(skeleton,clip,time,{loop:false,jointPlan:plan,blend:s.blendSample,retainLocalTRS:this.retainLocalTRS===true||!!c._sceneJoints});
             bucket.set(poseTime,pose);
             stats.poseEvaluations++;
             stats.bonesEvaluated+=pose.bonesEvaluated;
             stats.tracksEvaluated+=pose.tracksEvaluated;
             stats.fullBonesEquivalent+=skeleton.jointCount;
+        }
+        if(c._sceneJoints&&pose!==s.pose){
+            const local=this.jointLocal??=new Float32Array(16);
+            const joints=c._sceneJoints;
+            let live=0;
+            for(let i=0;i<joints.length;i++){
+                const joint=joints[i];
+                if(joint.actant.destroyed)continue;
+                if(live!==i)joints[live]=joint;
+                live++;
+                composeQuatTRS(pose.localTRS,joint.offset,local);
+                joint.actant.transform.setLocalMatrix(local,0);
+            }
+            if(live!==joints.length)joints.length=live;
         }
         if(pose!==s.pose||s.attachments!==c.attachments){
             for(const [i,target] of (c.attachments??[]).entries()){
@@ -112,7 +128,9 @@ export class AnimationSystem {
             if(controller.update(dt))stats.stateTransitions++;
         }
     }if(!this.world.components.get('animator')?.size){stats.stepMs=performance.now()-start;return stats;}const eye=camera?.active?camera.transform.update():null,frame=this.frame={id:this.frameId,cache:new Map(),held:new Set(),stats,assets:new Set(),camera,eye,simulationHz,deferRenderPoses,processPreset:this.processPreset};
-        for(const c of this.world.query('animator')){const {actant,skeleton,clip}=c;if(!skeleton||clip&&clip.skeleton!==skeleton)throw Error('Animator needs compatible skeleton and clip');const loop=c.loop!==false,speed=c.speed??1;if(!Number.isFinite(speed))throw Error('Invalid animation speed');if(c.updateHz!=null&&(!Number.isFinite(c.updateHz)||c.updateHz<=0))throw Error('Invalid animation updateHz');let s=this.states.get(c);if(!s){s={time:0};this.states.set(c,s);}const tree=c._blendTree,motion=c._graphMotion;const changed=s.graphActive!==!!motion||s.treeActive!==!!tree||s.clip!==clip||s.skeleton!==skeleton||s.loop!==loop||s.seek!==c.seek||s.playRevision!==c.playRevision;
+        for(const c of this.world.query('animator')){
+            if(c._scenePose===false&&!c.skeleton)continue;
+            const {actant,skeleton,clip}=c;if(!skeleton||clip&&clip.skeleton!==skeleton)throw Error('Animator needs compatible skeleton and clip');const loop=c.loop!==false,speed=c.speed??1;if(!Number.isFinite(speed))throw Error('Invalid animation speed');if(c.updateHz!=null&&(!Number.isFinite(c.updateHz)||c.updateHz<=0))throw Error('Invalid animation updateHz');let s=this.states.get(c);if(!s){s={time:0};this.states.set(c,s);}const tree=c._blendTree,motion=c._graphMotion;const changed=s.graphActive!==!!motion||s.treeActive!==!!tree||s.clip!==clip||s.skeleton!==skeleton||s.loop!==loop||s.seek!==c.seek||s.playRevision!==c.playRevision;
             if(changed){s.graphActive=!!motion;s.treeActive=!!tree;const fade=c.fadeDuration??0;if(!Number.isFinite(fade)||fade<0)throw Error('Invalid animation fadeDuration');
                 // On interruption, transition from the previous destination clip (no nested graphs).
                 s.transition=!tree&&!motion&&fade>0&&s.clip&&clip&&s.clip!==clip&&s.skeleton===skeleton?{fromClip:s.clip,fromTime:s.time,loop:s.loop,speed:s.speed??1,elapsed:0,duration:fade}:null;

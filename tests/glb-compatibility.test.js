@@ -77,3 +77,68 @@ test('geometry cancellation during worker construction rolls back the leased idl
         assert.ok(engine.lastGLBImport.stages.geometryWorkerPrepare);
     }finally{if(previous===undefined)delete globalThis.Worker;else globalThis.Worker=previous;}
 });
+
+test('project GLB publishes first-use handles and animates rigid channels beside a skin and morph',async()=>{
+    const {getGLBSimulationDefinition}=await import('../src/assets/glb-instances.js');
+    const {openTestWorker}=await import('./fixtures/simulation-worker-node.js');
+    const {insertGLBHierarchy,nodeDocument}=await import('../editor/public/authoring.js');
+    const {nodeMatrix,glbPrimitiveLayout}=await import('../src/assets/glb-data.js');
+    const {ProjectResources}=await import('../src/assets/project-resources.js');
+    for(const morphOnly of [false,true]){
+        const asset=mixed(),j=asset.json;
+        if(morphOnly){
+            delete j.nodes[8].skin;
+            delete j.skins;
+            const attributes=j.meshes[0].primitives[0].attributes;
+            delete attributes.JOINTS_0;
+            delete attributes.WEIGHTS_0;
+            j.animations=[j.animations[2]];
+            j.nodes.push({...j.nodes[8],weights:[.7]});
+            j.scenes[0].nodes.push(10);
+        }
+        const nodes=[];
+        function visit(index,parent=-1){
+            const n=j.nodes[index];
+            nodes.push({index,parent,mesh:n.mesh??null,name:n.name,skin:n.skin??null,matrix:Array.from(nodeMatrix(n))});
+            for(const child of n.children??[])visit(child,index);
+        }
+        for(const index of j.scenes[0].nodes)visit(index);
+        const id='asset-00000000-0000-4000-8000-000000000001';
+        const primitives=glbPrimitiveLayout(j,nodes.map(node=>node.index)).map((p,i)=>({...p,handle:id+':mesh:'+i,material:'matte'}));
+        const root=nodeDocument('Scene',null);
+        const scene={version:2,root:root.resource_id,coordinates:'LH-Y-up-Z-forward',origin:[0,0,0],entities:{[root.resource_id]:root}};
+        const actor=insertGLBHierarchy(scene,{nodes,primitives,animated:true,source:id},scene.root,'Mixed',[0,0,0]);
+        scene.entities[actor].components.animator.clip=morphOnly?0:1;
+        const {engine,assets,meshes}=mock();
+        engine.loadGLB=(input,options)=>loadGLB(engine,input,options);
+        const resources=new ProjectResources(engine,[],async()=>({path:'Mixed.glb',bytes:encode(asset)}));
+        const {client,worker}=openTestWorker();
+        try{
+            await resources.prepare(scene);
+            const model=resources.assets.get(id);
+            assert.ok(resources.assets.get(id+':mesh:0').skinAsset);
+            assert.equal(resources.assets.get(id+':mesh:1'),model.getStaticMesh(1,0));
+            assert.equal(model.primitives.length,2);
+            const definition=getGLBSimulationDefinition(model,{morph:true});
+            const renderAssets=[['matte','material'],...primitives.map(p=>[p.handle,'mesh'])];
+            const ready=await client.request('init',{scene,startPaused:true,options:{models:[[id,definition]],renderAssets}});
+            assert.equal(ready.poses.length,morphOnly?2:1);
+            assert.equal(ready.morphs.length,morphOnly?2:1);
+            for(let i=0;i<30;i++)await client.step();
+            const state=await client.snapshot(),values=new Float32Array(state.buffer);
+            assert.ok(Math.abs(values[ready.morphs[0].offset]-1/6)<1e-5);
+            if(morphOnly)assert.ok(Math.abs(values[ready.morphs[1].offset]-.7)<1e-5);
+            else{
+                const rigid=Object.values(scene.entities).find(n=>n.glbNode===9);
+                const {actant}=await client.inspectActant(rigid.resource_id);
+                assert.ok(Math.abs(actant.worldMatrix[12]+1/6)<1e-5);
+            }
+            await client.close();
+        }finally{
+            client.dispose();
+            await worker.terminate();
+            resources.dispose();
+        }
+        assert.equal(assets.size+meshes.size,0);
+    }
+});

@@ -242,7 +242,7 @@ export class SkinningManager{
   if(!main&&!this.shared.size){for(const m of this.meshes)if(m.culled){m.culled=false;changed=true;}return changed;}
   for(const c of r.world.query('render')){
    if(wallCam&&wallCones.length<8&&c.mesh?.solidBox&&(!r.renderFilter||r.renderFilter(c.actant))&&r.meshes.has(c.mesh)&&r.materials.has(c.material)&&depthSourceEnabled(r,c)&&canOcclude(c)){
-       const mat=c.actant.transform.update();
+       const mat=(c.mesh.skinRoot??c.actant).transform.update();
        if(skinSphereVisible(main,mat,skinWorldScale(mat)*c.mesh.radius)){
            const cone=boxOcclusionCone(mat,[wallCam.x,wallCam.y,wallCam.z],main,wallCam.scale);
            if(cone)wallCones.push(cone);
@@ -260,7 +260,7 @@ export class SkinningManager{
    // envelope rejects all users of this mesh before any matrix evaluation, including a proven opaque box occlusion.
    const blend=r.animation?.getBlendSample?.(m.skinActor);
    if(main&&r.animation?.isDeferred?.(m.skinActor)&&items.every(item=>{
-       const mat=item.actant.transform.update();
+       const mat=(item.mesh.skinRoot??item.actant).transform.update();
        return !skinSphereVisible(main,mat,0)||(wallCones.length&&sphereOccludedByBoxCones(wallCones,mat,0));
    })){
     let envelope;
@@ -290,7 +290,7 @@ export class SkinningManager{
     if(envelope){const radius=(envelope.offset+envelope.scale*(base.radius+(weights?morphRadius(base.morph,weights):0)))*(1+1e-5)+1e-6;
      let wallRejected=false;
      const needed=items.some(item=>{
-         const t=item.actant.transform,mat=t.update();
+         const t=(item.mesh.skinRoot??item.actant).transform,mat=t.update();
          const scale=this.#worldScale(t,mat);
          const worldRadius=radius*scale;
          if(skinSphereVisible(main,mat,worldRadius)){
@@ -331,7 +331,7 @@ export class SkinningManager{
     }
     const {radius,extent}=bound;
     if(useMorphLOD)relativeExtent=extent/Math.max(1e-9,base.radius+extent);
-    for(const item of items){const t=item.actant.transform,mat=t.update();const scale=this.#worldScale(t,mat);
+    for(const item of items){const t=(item.mesh.skinRoot??item.actant).transform,mat=t.update();const scale=this.#worldScale(t,mat);
      if(useLOD||useMorphLOD)pixels=Math.max(pixels,skinProjectedPixels(mat,radius,cam,scale));
      if(main){const worldRadius=radius*scale;visible ||= skinSphereVisible(main,mat,worldRadius)&&(!wallCones.length||!sphereOccludedByBoxCones(wallCones,mat,worldRadius));
       if(!visible&&!shadow&&item.castShadows!==false&&item.material.alphaMode!=='blend')for(const planes of shadowPlanes)if(skinSphereVisible(planes,mat,worldRadius)){shadow=true;break;}

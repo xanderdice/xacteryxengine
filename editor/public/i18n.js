@@ -1,5 +1,8 @@
 // UI labels only; actant names, paths, code and authored data are never translated.
 const en={
+    'Detener previsualización':'Stop preview',
+    'Previsualizar clip':'Preview clip',
+    'Sin clips':'No clips',
     'DrawCalls (Malla / Totales)':'DrawCalls (Mesh / Total)',
     'Triángulos (Cámara)':'Triangles (Camera)',
     'Play Dual':'Play Dual',

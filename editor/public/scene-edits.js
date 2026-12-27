@@ -30,7 +30,9 @@ export function planSceneEdit(previous,next,cursorId=null){
     const before=sceneSettings(as),after=sceneSettings(bs),settingsChanged=!same(before,after),entries=[];
     for(const [guid,node] of Object.entries(a)){
         const candidate=b[guid];if(node===candidate||same(node,candidate))continue;
-        if(node.model||node.matrix||candidate.model||candidate.matrix)return {kind:'reload'};
+        // Changing rigs or playback rebuilds the Worker layout. Ordinary TRS edits stay incremental.
+        if(node.matrix||candidate.matrix||node.model||candidate.model||
+            !same(node.components.animator,candidate.components.animator))return {kind:'reload'};
         const effectTypes=['particleSystem','volumeEffect'];
         const other=n=>({...Object.fromEntries(Object.entries(n).filter(([key])=>!poseKeys.includes(key)&&key!=='components')),components:Object.fromEntries(Object.entries(n.components).filter(([type])=>!effectTypes.includes(type)))});
         if(!same(other(node),other(candidate)))return {kind:'reload'};

@@ -83,6 +83,7 @@ export function patchComponents(doc, ids, type, key, value, axis = null) {
         } else {
             next[key] = structuredClone(value);
         }
+        if (type === 'animator' && key === 'asset' && value !== data.asset) next.clip = 0;
         if (type === 'gaussianSplat' && key === 'asset' && value && value !== data.asset && data.sourceAxes === undefined) {
             next.sourceAxes = createSceneComponent(type).sourceAxes;
         }
@@ -245,10 +246,10 @@ function componentAction(parent,icon,label,type,run,disabled=false){
     b.onclick=event=>{event.preventDefault();event.stopPropagation();if(!b.disabled)run();};parent.append(b);return b;
 }
 export function availableComponents(nodes){
-    return nodes.length?Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>!n.model&&!Object.hasOwn(n.components,type)&&(type!=='cameraController'||Object.hasOwn(n.components,'camera')))):[];
+    return nodes.length?Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>!Object.hasOwn(n.components,type)&&(type!=='cameraController'||Object.hasOwn(n.components,'camera')))):[];
 }
 export function renderComponentAdd(parent,nodes,{add,paste,clipboardType}){
-    if(!nodes.length||nodes.some(n=>n.model))return;
+    if(!nodes.length)return;
     const available=availableComponents(nodes),body=componentSection(parent,'Añadir componente',true,false);
     body.classList.add('component-add');
     const choice=selectControl(parent.ownerDocument,available.length?available.map(v=>[v,v]):[['',t('No hay componentes disponibles')]]);
@@ -258,7 +259,30 @@ export function renderComponentAdd(parent,nodes,{add,paste,clipboardType}){
         const b=componentAction(body,'paste','Pegar componente',clipboardType,()=>paste(clipboardType));b.dataset.pasteComponent=clipboardType;
     }
 }
-export function renderComponents(parent,nodes,{edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,scriptLabel,scriptSchema,sceneActants}){
+async function animatorClips(body,component,edit,animatorInfo,previewClip){
+    const asset=component.asset,doc=body.ownerDocument;
+    const select=doc.createElement('select');
+    select.disabled=true;
+    labelControl(body,'clip',select);
+    try{
+        const info=await animatorInfo(asset);
+        if(!select.isConnected)return;
+        const names=info.model.animations;
+        if(!names.length){
+            select.add(new Option(t('Sin clips'),0));
+            return;
+        }
+        for(const [index,name] of names.entries())select.add(new Option(name,index));
+        select.value=String(component.clip??0);
+        select.disabled=false;
+        select.onchange=()=>edit('animator','clip',Number(select.value));
+        if(previewClip)button(body,t('Previsualizar clip'),()=>previewClip(body,asset,info.path,Number(select.value)));
+    }catch(error){
+        if(select.isConnected)select.add(new Option(error.message,''));
+    }
+}
+
+export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,scriptLabel,scriptSchema,sceneActants}){
     const common=Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>Object.hasOwn(n.components,type)));
     for(const type of common){
         const components=nodes.map(n=>n.components[type]),body=componentSection(parent,type,true);
@@ -280,7 +304,11 @@ export function renderComponents(parent,nodes,{edit,pick,remove,copy,paste,clipb
             const unset = values.every(value => value === undefined);
             const clear = required ? null : () => edit(type, key, undefined);
             const state = {kind, values, effective, hint, disabled, clear, unset, inherited:unset && hint !== undefined};
-            const reference=type==='gaussianSplat'&&key==='asset'?'gaussianSplat':kind==='actant'?'actant':kind==='asset'?key:type==='audioSource'&&key==='clip'?'audio':null;
+            if(type==='animator'&&key==='clip'&&nodes.length===1&&components[0].asset&&animatorInfo){
+                void animatorClips(body,components[0],edit,animatorInfo,previewClip);
+                continue;
+            }
+            const reference=type==='animator'&&key==='asset'?'model':type==='gaussianSplat'&&key==='asset'?'gaussianSplat':kind==='actant'?'actant':kind==='asset'?key:type==='audioSource'&&key==='clip'?'audio':null;
             if(reference&&(project||reference==='actant'||reference==='mesh'||reference==='material')){
                 const b=body.ownerDocument.createElement('button');b.type='button';b.textContent=mixed?'Valores distintos':values[0]||'Elegir…';b.onclick=()=>pick(reference,mixed?'':values[0],v=>edit(type,key,v));
                 inlineProperty(labelControl(body,key,b),[b],{...state,label:key,clearLabel:'Quitar referencia',unsetLabel:'Sin referencia'});

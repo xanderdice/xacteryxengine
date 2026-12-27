@@ -2,13 +2,15 @@
 
 The editor is an application of the engine, never an alternative simulation or renderer. Create/open projects in the local server. Save and Play; exported scripts execute only with explicit trust, in the isolated game package. Do not run the file-management server as a public hosting service.
 
-## GLB import hierarchy (0.10.131 editor revision)
+## GLB import hierarchy
 
 Importing a GLB through the project asset service retains the original binary and registers indexed mesh descriptors, extracted PBR materials, embedded textures, and animation/skin/morph descriptors. The `modelHierarchy` metadata operation reads only the GLB JSON through the existing range parser; it does not decode geometry or allocate GPU resources. Existing raw GLBs without a generated package can be inspected, but automatic retroactive disk extraction is not performed merely by opening a project.
 
-Dropping a rigid GLB creates an authored root at the cursor, followed by the original node hierarchy in left-handed engine coordinates. Each mesh primitive receives a standard editable Render component. Multi-primitive nodes get individual primitive Actants. The engine's actual flat mesh identity is `<asset-id>:mesh:<flat-index>`; the source `(meshIndex, primitiveIndex)` is preserved in project metadata, not used as an unsupported runtime handle. Only representable TRS matrices are expanded: singular/sheared transforms are rejected explicitly rather than silently altered. Existing scene limits and normal prefab/scene validation still apply.
+A single rigid primitive on a single node becomes one Actant. For a hierarchy, the editor places a root at the cursor and preserves the local transforms of the source nodes. A sheared node keeps its matrix. Each primitive uses a standard `render` component. Multi-primitive nodes have a child Actant per primitive. The mesh picker lists built-ins and imported handles of the form `<asset-id>:mesh:<flat-index>`. Skin and morph handles require a compatible animator on the Actant or an ancestor. Linked project materials can be edited in place.
 
-Animated/skin/morph GLBs remain a native model instance for the authoritative Worker, SkinningManager, and animation system. Picking a rendered descendant resolves to the authored root. Its gizmo uses a detached editor transform and commits the final pose via a validated scene rebuild, not a forbidden Worker edit of a native GLB descendant. Native generated subactants remain read-only. The Render mesh picker lists box, sphere, capsule and the registered rigid GLB primitives; the material picker uses the project material registry. Capsule is a native engine built-in mesh, not an editor approximation.
+Animated models expose their bones as Actants. Attach a prop to a bone by parenting it in the hierarchy. The source node index in `glbNode` keeps the binding stable across renames. The root's `animator` references the GLB, with a zero-based clip index, playback and looping switches, speed multiplier and fade duration in seconds. Select a clip by name and use the preview button to play it in an isolated view. Opening the preview again restarts it. Scripts can call `actant.updateComponent('animator', {clip: 1, fadeDuration: 0.2})` on a model with a second clip.
+
+Saved legacy GLB model references remain readable. Adding a component or child to such a root expands it while preserving its identity. New imports use the editable hierarchy. Existing scene limits and normal prefab and scene validation apply.
 
 ## Project Browser
 
@@ -29,7 +31,7 @@ Project: general metadata, description, start scene and runtime settings. Scene 
 
 ## Additional tools in 0.10.4
 
-The workspace restores script editing commands, visual preferences, camera navigation settings, hierarchy branch lock/hide and sibling ordering. Locks and visibility filters are local to the current authoring scene and do not modify exported content. Hide filters geometry, not simulation or lighting. Project settings include HUD and touch layout authoring, and prefab updates preserve the registered prefab GUID. Clip selection on an authored native GLB root uses the validated scene reload. For native animated GLBs, the source node hierarchy is read-only and limited to 1000 displayed entries. Rigid GLBs expand into editable authored Actants when placed.
+The workspace restores script editing commands, visual preferences, camera navigation settings, hierarchy branch lock/hide and sibling ordering. Locks and visibility filters are local to the current authoring scene and do not modify exported content. Hide filters geometry, not simulation or lighting. Project settings include HUD and touch layout authoring, and prefab updates preserve the registered prefab GUID. Changing an animator setting uses the validated scene reload.
 
 Model, material and KTX2 inspectors offer an explicit still capture. It creates and disposes a temporary instance of the same engine, pauses/resumes the active session as necessary, and retains only a small 2D canvas. This is not an interactive viewport or raw texture decoder. The active scene remains resident during capture: peak memory can increase, so user confirmation is required. Large streamed or animated model framing is not guaranteed. Native material capture passed in the operator 0.10.4 report. Model and KTX2 capture coverage and peak-memory measurements are still limited.
 
@@ -50,10 +52,10 @@ The Cursor 3D toolbar button selects the numeric cursor position. The current en
 
 ## Remaining parity work and API boundaries
 
-- Native GLB generated subactants: source inspection only; independent edit/delete/reparent is not exposed by the current authoritative commands.
-- Live clip play/pause/seek, independent blend/weight and generated-node animation tools: not exposed as authoritative session operations. Selection of the authored clip uses a scene reload instead.
+- Legacy GLB model references retain their generated descendants until expanded. New imports expose ordinary Actants immediately.
+- Clip preview runs in a separate game instance. The scene Inspector does not provide a timeline or per-weight animation editor.
 - General structural edits and component changes remain validated scene reloads; renderer-only settings and ordinary pose-only history edits now have in-place routes. Full incremental topology and hot resource replacement are not supported by the current editor-facing API. Raw scene/prefab editing now uses the actual common loader with session restoration; it is not an incremental edit. External scene JSON accepts v2 only, not the legacy local v1 path.
-- Still captures replace the former local interactive preview; no orbit, timeline scrub, or exact KTX2 texel inspection. Full localization and some advanced visual panel preferences remain incomplete. Audio preview uses browser playback, not the spatial game audio pipeline.
+- Asset thumbnails use still captures. Orbit, timeline scrubbing and exact KTX2 texel inspection are unavailable. Full localization and some advanced visual panel preferences remain incomplete. Audio preview uses browser playback, not the spatial game audio pipeline.
 - The full historical Unified Update Lab and physical low-end certification remain separate engine verification work. The new editor integration, import replacement, textual validation and profiler still need end-to-end browser validation.
 
 Do not restore `startPreview`, a second World authority or direct mutation of visual projections. The current instruction is to adapt the editor to the engine without changing executable engine modules. See [roadmap](ROADMAP.md) and [manual](../src/manual.md).

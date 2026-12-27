@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {EditorProjects} from '../editor/editor-projects.js';
-import {newDocument,insertRigidGLBHierarchy,editableGLBTransform,gestureTarget,meshReferenceChoices} from '../editor/public/authoring.js';
+import {newDocument,insertGLBHierarchy,insertRigidGLBHierarchy,editableGLBTransform,gestureTarget,meshReferenceChoices} from '../editor/public/authoring.js';
 import {nodeMatrix} from '../src/assets/glb-data.js';
 
 function glb(json){
@@ -21,7 +21,7 @@ const baseGLB={asset:{version:'2.0'},scenes:[{nodes:[0,2]}],scene:0,
 async function setup(t){
     const dir=await mkdtemp(join(tmpdir(),'xactora-hierarchy-'));t.after(()=>rm(dir,{recursive:true,force:true}));
     const service=new EditorProjects(dir),document=newDocument(),project=await service.run('create',{base:dir,name:'Models',document});
-    const call=(op,data={})=>service.run(op,{project:project.path,...data});return {call,document};
+    const call=(op,data={})=>service.run(op,{project:project.path,...data});return {call,document,service};
 }
 
 test('rigid GLB import exposes source mesh and material and expands editable Actants',async t=>{
@@ -46,12 +46,25 @@ test('rigid GLB import exposes source mesh and material and expands editable Act
     assert.deepEqual(document.entities[document.entities[root].children[0]].position,[-2,0,0]);
 });
 
-test('skin GLB remains a native model and is not expanded into ordinary render Actants',async t=>{
-    const {call}=await setup(t),source=structuredClone(baseGLB);
+test('skin GLB expands into editable Actants with a root animator and per-skin render handles',async t=>{
+    const {call,document}=await setup(t),source=structuredClone(baseGLB);
     source.skins=[{joints:[0]}];source.nodes[1].skin=0;
     const imported=await call('assetImport',{name:'Animated.glb',base64:glb(source).toString('base64')});
     const hierarchy=await call('modelHierarchy',{id:imported.id});
     assert.equal(hierarchy.animated,true);
+    assert.deepEqual(hierarchy.skins,[{index:0,joints:[0],skeleton:null}]);
+    assert.equal(hierarchy.nodes[1].skin,0);
+    assert.equal(hierarchy.primitives[0].skinned,true);
+    const root=insertGLBHierarchy(document,hierarchy,document.root,'Actor',[1,2,3]);
+    const actor=document.entities[root],bone=document.entities[actor.children[0]];
+    assert.deepEqual(actor.components.animator,{asset:imported.id,enabled:true,clip:0,playing:true,loop:true,speed:1,fadeDuration:0});
+    assert.equal(bone.glbNode,0);
+    const skin=document.entities[bone.children[0]].components.render;
+    assert.equal(skin.mesh,imported.id+':mesh:0');
+    assert.equal(skin.impostor,false);
+    assert.equal(skin.mobility,'dynamic');
+    assert.equal(document.entities[actor.children[1]].components.render.mesh,imported.id+':mesh:1');
+    assert.ok(Object.values(document.entities).every(node=>!node.model));
     assert.equal(hierarchy.nodes.length,3);
 });
 
@@ -125,4 +138,31 @@ test('multi-piece group has editable TRS and its children retain local transform
     assert.deepEqual(group.rotation,[0,.4,0]);
     assert.deepEqual(group.scale,[2,2,2]);
     assert.deepEqual(group.children.map(child=>document.entities[child]),children);
+});
+
+test('animator alone keeps its GLB in the Play session and the exported game',async t=>{
+    const {call,document,service}=await setup(t);
+    const bytes=await readFile(new URL('../editor/public/audits/assets/morph-robot.glb',import.meta.url));
+    const asset=await call('assetImport',{name:'Robot.glb',base64:bytes.toString('base64')});
+    const hierarchy=await call('modelHierarchy',{id:asset.id});
+    assert.deepEqual(hierarchy.animations,[
+        {index:0,name:'Idle',duration:2},
+        {index:1,name:'Walk',duration:1},
+        {index:2,name:'Facial',duration:1}
+    ]);
+    assert.ok(hierarchy.nodes.some(node=>node.hasMorphs&&node.skin===0));
+    assert.ok(hierarchy.primitives.some(p=>p.skinned&&p.handle===asset.id+':mesh:0'));
+    const root=insertGLBHierarchy(document,hierarchy,document.root,'Robot',[0,0,0]);
+    document.entities[root].components.animator.clip=1;
+    for(const node of Object.values(document.entities))delete node.components.render;
+    await call('sceneSave',{name:'Main.json',document});
+    const {id}=await call('playSession',{scene:'Main.json'});
+    const session=service.playSessions.get(id);
+    assert.equal(session.manifest.assets[asset.id],'Robot/Robot.glb');
+    assert.equal(session.document.entities[root].components.animator.clip,1);
+    await call('playSessionClose',{id});
+    const result=await call('projectBuild',{trustedScripts:true});
+    assert.deepEqual(await readFile(join(result.path,'assets','Robot','Robot.glb')),bytes);
+    const exported=JSON.parse(await readFile(join(result.path,'assets','scenes','Main.json'),'utf8'));
+    assert.deepEqual(exported.entities[root].components.animator,document.entities[root].components.animator);
 });

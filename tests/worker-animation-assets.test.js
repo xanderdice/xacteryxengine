@@ -104,3 +104,49 @@ test('local joint interpolation preserves rigid rotation and signed scale, rejec
     const step=createAnimationClip(skeleton,{duration:1,tracks:[{joint:0,path:'rotation',interpolation:'STEP',times:[0,1],values:[0,0,0,1,0,0,1,0]}]});
     assert.equal(continuousPoseClip(step),false);
 });
+
+test('skinned output retirement is idempotent across render replacement and actor destruction', async () => {
+    globalThis.GPUBufferUsage = { STORAGE: 1, COPY_SRC: 2, COPY_DST: 4, INDEX: 8, VERTEX: 16 };
+    const device = {
+        limits: { maxStorageBufferBindingSize: 1e6, maxBufferSize: 1e6, maxComputeWorkgroupsPerDimension: 65535 },
+        createBuffer: ({ size }) => ({ size, destroy() {} }),
+        queue: { writeBuffer() {} },
+        createBindGroup: value => value,
+        createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) })
+    };
+    const world = new World();
+    const renderer = {
+        world, device, resources: new Resources(device),
+        animation: new AnimationSystem(world), nextId: 1,
+        meshes: new Set(), batches: new Map(), casterRevision: 0
+    };
+    const skin = new SkinningManager(renderer);
+    await skin.init(async () => ({}));
+    const glb = parseGLB(bytes);
+    const rigData = prepareGLBSkins(glb, glb.json.scenes[0]).rigs.get(0);
+    const primitive = glb.json.meshes[0].primitives[0];
+    const geometry = primitiveGeometry(glb, primitive, { skinned: true });
+    const influences = skinPrimitive(glb, primitive, geometry, rigData);
+    const asset = skin.createAsset(geometry, influences.joints, influences.weights, rigData.skeleton);
+    const actor = world.createActant();
+    actor.addComponent('animator', { skeleton: rigData.skeleton });
+    const output = skin.createMesh(asset, actor);
+    actor.addComponent('render', { mesh: output });
+    assert.equal(skin.meshes.has(output), true);
+    actor.removeComponent('render');
+    actor.addComponent('render', { mesh: geometry });
+    assert.equal(skin.releaseMesh(output), true);
+    assert.equal(skin.releaseMesh(output), false);
+    assert.equal(skin.meshes.has(output), false);
+    assert.equal(skin.slots.size, 0);
+    actor.removeComponent('render');
+    const restored = skin.createMesh(asset, actor);
+    actor.addComponent('render', { mesh: restored });
+    assert.equal(skin.meshes.has(restored), true);
+    actor.removeComponent('render');
+    assert.equal(skin.releaseMesh(restored), true);
+    assert.equal(skin.slots.size, 0);
+    actor.destroy();
+    assert.equal(skin.releaseAsset(asset), true);
+    assert.equal(renderer.resources.bytes, 0);
+});

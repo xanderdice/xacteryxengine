@@ -1,3 +1,24 @@
+## 0.10.155 — Presentation resource and editor lifecycle audit
+
+- Reuse camera and lighting scratch values in hot presentation paths.
+- Expose explicit packaged-game session closure state and stop editor recovery on closed sessions.
+- Remove renderer method monkey-patching from asset previews; use presentation fence before capture.
+- Preserve GPU-safe deferred retirement for skinned render replacement and make output release idempotent.
+
+## 0.10.154 — Authoritative pose epoch editing
+
+- Validate exact presentation identity by `(fixedFrame, poseEpoch)` so paused transform edits and origin changes can publish a new authoritative pose without weakening same-epoch conflict detection.
+- Avoid redundant pose epochs on repeated pause requests; keep interpolation isolated across epochs.
+- Guard Editor drag rollback, persistence and resume after a terminal Worker session failure; guard transform commit resume as well.
+- Add regression coverage for paused skinned GLB hierarchy edits and exact snapshot conflicts.
+
+## 0.10.153 — Editable GLB hierarchies
+
+- Import static meshes, skins and morph targets as Actants with standard render components. Preserve bone identities across renames, saves and reloads.
+- Add the animator scene component, a named clip selector and isolated preview. Scripts can change clips, speed, looping, playback and fade duration.
+- Share GLB primitive and material registrations between authored scenes and saved legacy model references. Include animator assets in Play and published games.
+- Drive attachments from the authoritative pose. Reuse the Worker pose and morph transfers and release per-actor outputs as their last consumers leave the scene.
+
 ## 0.10.152 — Play inspection listener lifecycle fix
 
 - Remove the Play inspection message listener during disposal on both startup failure and normal tab closure.

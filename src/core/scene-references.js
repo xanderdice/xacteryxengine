@@ -4,6 +4,7 @@ function componentDocuments(document,type){
     return document.version===2?Object.values(document.entities??{}).map(e=>e.components?.[type]):document.nodes?.map(e=>e.components?.find(c=>c.type===type)?.data)??[];
 }
 export const splatDocuments=document=>componentDocuments(document,'gaussianSplat');
+export const animatorDocuments=document=>componentDocuments(document,'animator');
 export const renderDocuments=document=>componentDocuments(document,'render');
 export const audioDocuments=document=>componentDocuments(document,'audioSource');
 export const scriptDocuments=document=>componentDocuments(document,'script');
@@ -16,6 +17,8 @@ export function referencedAssets(document,{includeAudio=true,includeScripts=true
         if(typeof node.model?.asset==='string')ids.add(node.model.asset);
         if(includeBakeSources&&typeof node.model?.bakeSource==='string')ids.add(node.model.bakeSource);
         const components=node.components;
+        const animator=flat?components?.animator:components?.find(c=>c.type==='animator')?.data;
+        if(animator?.asset)ids.add(animator.asset);
         const splat=flat?components?.gaussianSplat:components?.find(c=>c.type==='gaussianSplat')?.data;if(splat?.asset)renderIds.add(splat.asset);
         const render=flat?components?.render:components?.find(c=>c.type==='render')?.data;
         for(const key of [render?.mesh,render?.material])if(typeof key==='string'&&key.startsWith('asset-'))renderIds.add(key.split(':')[0]);

@@ -96,6 +96,7 @@ test('every authored field survives edits, serialization, project reload and run
     const target = insertNode(document, nodeDocument('Target', document.root));
     const edits = {
         npc:{},
+        animator:{asset:'',clip:1,playing:false,loop:false,speed:.75,fadeDuration:.25},
         camera:{followPlayer:true, followOffset:[1,2,-4], target:[0,0,3], near:.2, far:500, fov:80},
         cameraController:{
             mode:'thirdPerson', target, sensitivity:.01, distance:4, height:3, lookHeight:2,

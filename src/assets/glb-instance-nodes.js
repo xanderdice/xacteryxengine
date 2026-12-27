@@ -5,6 +5,10 @@ import {MorphState,createMorphTrack,morphWeights} from '../animation/morph.js';
 // Resident graphical templates register their detached logical definition here.
 // The headless codec can share the registry without importing GPU modules.
 const simulationDefinitions=new WeakMap();
+const sceneAssets=new WeakMap();
+export function registerSceneGLB(model, data){sceneAssets.set(model,data);}
+export function sceneGLB(model){return sceneAssets.get(model);}
+export function registerSceneMorphs(root, entries){headlessMorphs.set(root,entries);}
 export function registerGLBSimulationDefinition(model,describe){simulationDefinitions.set(model,describe);}
 export function getGLBSimulationDefinition(model,options){
     const describe=simulationDefinitions.get(model);
@@ -57,7 +61,18 @@ export function createHeadlessGLBTemplate(engine,definition){
         if(typeof a?.name!=='string'||!Number.isFinite(a.duration)||a.duration<0||!Number.isInteger(a.sourceIndex)||a.sourceIndex<0||indices.has(a.sourceIndex))throw Error('Invalid GLB simulation clips');
         indices.add(a.sourceIndex);
     }
-    const prepared=rigs.map(createAnimationRig),used=new Set(),actorNodes=[];
+    function prepareRig(definition){
+        const rig=createAnimationRig(definition);
+        const indices=definition.sourceNodes;
+        if(indices!==undefined){
+            if(!Array.isArray(indices)||indices.length!==rig.skeleton.jointCount||
+                new Set(indices).size!==indices.length||indices.some(i=>!Number.isSafeInteger(i)||i<0))
+                throw Error('Invalid GLB rig source nodes');
+            rig.map=new Map(indices.map((id,joint)=>[id,joint]));
+        }
+        return rig;
+    }
+    const prepared=rigs.map(prepareRig),used=new Set(),actorNodes=[];
     if(prepared.some(r=>r.clips.length!==animations.length))throw Error('Invalid GLB simulation clip layout');
     const finite=(v,n)=>(Array.isArray(v)||ArrayBuffer.isView(v))&&v.length===n&&Array.from(v).every(x=>typeof x==='number'&&Number.isFinite(Math.fround(x)));
     const blueprint=nodes.map((d,i)=>{
@@ -102,6 +117,24 @@ export function createHeadlessGLBTemplate(engine,definition){
             }};
         }catch(error){root.destroy();throw error;}
     }};
+    const sceneRigs=new Map();
+    for(const [i,index] of actorNodes)sceneRigs.set(nodes[i].sourceKey,prepared[index]);
+    if(definition.motion){
+        const motion=prepareRig(definition.motion);
+        if(motion.clips.length!==animations.length)throw Error('Invalid GLB motion tracks');
+        sceneRigs.set('motion',motion);
+    }
+    for(const rig of sceneRigs.values())if(rig.map){
+        for(const id of rig.map.keys())if(!keys.has('node:'+id))throw Error('Missing GLB rig source node');
+    }
+    const meshes=new Map();
+    for(const entry of definition.deformations??[]){
+        if(!Number.isInteger(entry?.index)||entry.index<0||meshes.has(entry.index)||
+            !keys.has('node:'+entry.node)||!sceneRigs.has(entry.rig))throw Error('Invalid GLB deformation handle');
+        meshes.set(entry.index,entry);
+    }
+    const weights=new Map(morphBlueprint.map(m=>[Number(m.key.slice(5)),m]));
+    registerSceneGLB(template,{rigs:sceneRigs,meshes,morphs:weights});
     templates.set(template,{world:engine.world,extent:{count:nodes.length,depth},members:new Map(blueprint.map(d=>[d.sourceKey,Object.freeze({parent:d.parent===-1?null:blueprint[d.parent].sourceKey,skeleton:d.animator?.skeleton})]))});
     return template;
 }

@@ -1,3 +1,4 @@
+import {bindSceneAnimations,planSceneAnimations,sceneMesh,releaseSceneMesh} from './scene-animation.js';
 import {fixedProcessField} from '../gpu/resource-policy.js';
 import {impliesMotion} from '../renderer/mobility.js';
 import {sceneSettings} from './scene-settings.js';
@@ -31,6 +32,7 @@ const schemas = {
         shadowSplitLambda: 'number', shadowBias: 'number', shadowNormalBias: 'number',
         shadowSoftness: 'number', shadowStrength: 'number', shadowNear: 'number',
         volumetric:'boolean', volumetricIntensity:'number', shadowFilter: 'string', shadowAngularRadius: 'number', shadowMaxPenumbra: 'number' },
+    animator: {asset:'asset',clip:'number',playing:'boolean',loop:'boolean',speed:'number',fadeDuration:'number'},
     render: { mesh: 'asset', material: 'asset', color: 4, castShadows: 'boolean',
         receiveShadows: 'boolean', lod: 'boolean', impostor: 'boolean', occluder: 'boolean', occlusionCull: 'boolean', mobility: 'string' },
     gaussianSplat: {asset:'string',sourceAxes:'string',processPreset:'string',lod:'boolean',relighting:'boolean',castShadows:'boolean',receiveShadows:'boolean',windResponse:'number'},
@@ -65,6 +67,7 @@ const enums={
     particleSystem:{effectPreset:vfxPresetNames,processPreset:fixedProcessField.options},
     gaussianSplat:{sourceAxes:splatSourceAxes,processPreset:gaussianSplatPresets},
     volumeEffect:{effectPreset:volumePresetNames,processPreset:volumeProcessPresets},
+    animator:{},
     render:{mobility:['static','dynamic']},
     collider:{type:['box','sphere','obb']},
     rigidbody:{type:['static','dynamic']},
@@ -83,6 +86,7 @@ const componentDefaults = {
         bakeMode:'auto', castShadows:false, shadowCascades:1, shadowSplitLambda:.75,
         volumetric:false, volumetricIntensity:1, shadowAngularRadius:.27, shadowMaxPenumbra:12
     },
+    animator:{asset:'',clip:0,playing:true,loop:true,speed:1,fadeDuration:0},
     render: {
         mesh:'box', material:'matte', color:[1,1,1,1], castShadows:true, receiveShadows:true,
         lod:true, impostor:true, occlusionCull:true, mobility:'static'
@@ -259,6 +263,10 @@ function componentData(type, data, resolveAsset, capture) {
         if (!Object.hasOwn(schema, key)) fail('unsupported ' + type + '.' + key);
         const kind = schema[key];
         if(kind==='scriptBindings')out[key]=validateScriptBindings(value);
+        else if (type==='animator'&&key==='asset'){
+            if(typeof value!=='string')fail('invalid animator asset');
+            out.asset=value;
+        }
         else if (kind === 'asset') out[key] = resolveAsset(value);
         else if(kind==='actant'){if(value!==''&&!validGuid(value)&&!(!capture&&Number.isInteger(value)&&value>=0))fail('invalid actant reference');out[key]=value;}
         else if (typeof kind === 'number') out[key] = vector(value, kind);
@@ -266,6 +274,10 @@ function componentData(type, data, resolveAsset, capture) {
             if (typeof value !== kind || kind === 'number' && !Number.isFinite(Math.fround(value))) fail('invalid ' + type + '.' + key);
             out[key] = value;
         }
+    }
+    if(type==='animator'){
+        if(!Number.isSafeInteger(out.clip??0)||(out.clip??0)<0||(out.fadeDuration??0)<0)fail('invalid animator configuration');
+        return {...componentDefaults.animator,...out};
     }
     if (type === 'rigidbody') {
         if (!enums.rigidbody.type.includes(out.type) || (out.mass ?? 1) < .0001 || (out.restitution ?? 0) < 0 || (out.restitution ?? 0) > 1 || (out.friction ?? .5) < 0 || (out.friction ?? .5) > 1 || (out.angularDamping ?? .05) < 0) fail('invalid rigidbody configuration');
@@ -311,10 +323,21 @@ function assetRegistry(assets) {
     return reverse;
 }
 function checkRender(data) {
-    if (data.mesh?.skinAsset || data.material?.lightmap) fail('skinned or baked render requires its original import pipeline');
+    if(data.material?.lightmap)fail('baked render requires its original import pipeline');
+    if(data.mesh?.skinAsset&&!data.mesh.rig)fail('unregistered skinned render requires its original import pipeline');
+}
+function ownsMesh(renderer,mesh){
+    return renderer.meshes.has(mesh)||!!(mesh?.rig&&mesh.skinAsset&&renderer.skinning?.assets.has(mesh.skinAsset));
 }
 function captureComponent(type,data,reverse){
-    if(type==='render')checkRender(data);
+    if(type==='render'){
+        if(data.mesh?.skinAsset)data={...data,mesh:sceneMesh(data.mesh)};
+        checkRender(data);
+    }
+    if(type==='animator'&&data._scenePose!==undefined){
+        const {enabled,asset,playing,loop,speed,fadeDuration}=data;
+        data={enabled,asset,clip:data.clipIndex??data.clip??0,playing,loop,speed,fadeDuration};
+    }
     return componentData(type,data,value=>{
         if(!reverse.has(value))fail('unregistered render asset');
         return reverse.get(value);
@@ -325,7 +348,7 @@ export function captureSceneComponent(type,data,assets){
     return captureComponent(type,data,assetRegistry(assets));
 }
 function transformData(t) {
-    if (t.matrixOverride) return { matrix: vector(t.matrixOverride,16) };
+    if (t.matrixOverride&&!t.actant?._sceneJoint) return { matrix: vector(t.matrixOverride,16) };
     return { position: vector(t.position,3), rotation: vector(t.rotation,3), scale: vector(t.scale,3) };
 }
 // Build an authored node document without walking an unrelated scene.
@@ -354,6 +377,7 @@ export function serializeScene(root, { assets = new Map(), format = 'nodes', exc
                 const error=physicsComponentError(actant.getComponent('rigidbody'),actant.getComponent('character'),actant.getComponent('collider'));if(error)fail(error);
             }
             for (const [type,c] of actant.components) {
+                if(type==='animator'&&c._scenePrimary)continue;
                 const data=captureComponent(type,c,reverse);
                 if(flat)components[type]=data;
                 else{
@@ -363,15 +387,16 @@ export function serializeScene(root, { assets = new Map(), format = 'nodes', exc
             }
             for (const child of actant.children) if(child!==exclude)queue.push([child,i,depth+1]);
         }
+        const source=actant.glbNode===undefined?null:{glbNode:actant.glbNode};
         const transform=transformData(actant.transform),model=native?{model:{...native.reference}}:null,tags=actant._tags?.size?{tags:actant.tags.list()}:null;
         if(flat){
             // Parents precede children in the same breadth-first traversal. Emit
             // the final document directly, without retaining a second node graph.
             const id=actant.guid,parentId=parent<0?null:queue[parent][0].guid;
             if(Object.hasOwn(entities,id))fail('duplicate actant GUID');
-            entities[id]={resource_id:id,name:actant.name,enabled:actant.enabled,parent:parentId,children:[],...transform,components,...model,...tags};
+            entities[id]={resource_id:id,name:actant.name,enabled:actant.enabled,parent:parentId,children:[],...transform,components,...model,...source,...tags};
             if(parentId!==null)entities[parentId].children.push(id);
-        }else nodes.push({parent,name:actant.name,enabled:actant.enabled,transform,components,...model,...tags});
+        }else nodes.push({parent,name:actant.name,enabled:actant.enabled,transform,components,...model,...source,...tags});
     }
     if(format==='nodes'){
         // V1 is a portable subtree: internal references use node indexes, external
@@ -416,12 +441,12 @@ function readActantMap(scene){
     for(let i=0;i<queue.length;i++){
         const [id,parent,depth]=queue[i],e=scene.entities[id];
         if(depth>=MAX_DEPTH)fail('hierarchy limit');
-        fields(e,['resource_id','name','enabled','parent','children','position','rotation','scale','matrix','components','model','tags']);
+        fields(e,['resource_id','name','enabled','parent','children','position','rotation','scale','matrix','components','model','tags','glbNode']);
         if(e.resource_id!==id||e.parent!==(parent<0?null:ids[parent])||!Array.isArray(e.children)||!plain(e.components))fail('invalid actant links');
         const transform=Object.hasOwn(e,'matrix')?{matrix:e.matrix}:{position:e.position,rotation:e.rotation,scale:e.scale};
         if(Object.hasOwn(e,'matrix')&&['position','rotation','scale'].some(k=>Object.hasOwn(e,k)))fail('mixed matrix and TRS');
         const components=Object.entries(e.components).map(([type,data])=>({type,data}));
-        nodes.push({parent,name:e.name,enabled:e.enabled,transform,components,...(Object.hasOwn(e,'model')?{model:e.model}:{}),...(Object.hasOwn(e,'tags')?{tags:e.tags}:{})});
+        nodes.push({parent,name:e.name,enabled:e.enabled,transform,components,...(e.glbNode!==undefined?{glbNode:e.glbNode}:{}),...(Object.hasOwn(e,'model')?{model:e.model}:{}),...(Object.hasOwn(e,'tags')?{tags:e.tags}:{})});
         ids.push(id);
         for(const child of e.children){
             if(!idValid(child)||!Object.hasOwn(scene.entities,child)||seen.has(child))fail('invalid child link');
@@ -445,7 +470,7 @@ export function validateSceneComponents(type,documents,{assets=new Map(),rendere
         const result=componentData(type,data,resolve,true);
         if(type==='render'){
             checkRender(result);
-            if(renderer&&(!renderer.meshes.has(result.mesh)||!renderer.materials.has(result.material)))fail('render asset not owned by this renderer or wrong kind');
+            if(renderer&&(!ownsMesh(renderer,result.mesh)||!renderer.materials.has(result.material)))fail('render asset not owned by this renderer or wrong kind');
         }
         return result;
     });
@@ -572,7 +597,7 @@ function scenePlan(engine, scene, {assets,parent,maxActants,workerPresentation=f
     for (let p = parent; p.parent; p = p.parent) parentDepth++;
     for (let i = 0; i < scene.nodes.length; i++) {
         const n = scene.nodes[i];
-        fields(n,['parent','name','enabled','transform','components','model','tags']);
+        fields(n,['parent','name','enabled','transform','components','model','tags','glbNode']);
         if (!Number.isInteger(n.parent) || (i === 0 ? n.parent !== -1 : n.parent < 0 || n.parent >= i) || typeof n.name !== 'string' || typeof n.enabled !== 'boolean') fail('invalid node');
         const depth = i === 0 ? 0 : depths[n.parent]+1;
         if (depth+parentDepth+1 > MAX_DEPTH) fail('hierarchy limit');
@@ -595,7 +620,7 @@ function scenePlan(engine, scene, {assets,parent,maxActants,workerPresentation=f
             fields(c,['type','data']);
             if (seen.has(c.type)) fail('duplicate component');
             if(runtimePrefab&&!workerDynamicComponentTypes.includes(c.type))fail('unsupported runtime prefab component '+c.type);
-            if(worker&&!['npc','camera','cameraController','collider','rigidbody','character','script'].includes(c.type)&&!(workerPresentation&&workerVisualTypes.has(c.type))&&!(headless&&engine.workerRenderAssets&&['render','light',...workerEffectTypes].includes(c.type))&&!((workerPresentation?remoteAudio:engine.remoteAudio===true)&&workerAudioTypes.includes(c.type)))fail('unsupported headless component '+c.type);
+            if(worker&&!['npc','camera','cameraController','collider','rigidbody','character','script','animator'].includes(c.type)&&!(workerPresentation&&workerVisualTypes.has(c.type))&&!(headless&&engine.workerRenderAssets&&['render','light',...workerEffectTypes].includes(c.type))&&!((workerPresentation?remoteAudio:engine.remoteAudio===true)&&workerAudioTypes.includes(c.type)))fail('unsupported headless component '+c.type);
             seen.add(c.type);
             const data = componentData(c.type,c.data,key => {
                 if (typeof key !== 'string' || !assets.has(key)) fail('missing render asset ' + key);
@@ -608,7 +633,7 @@ function scenePlan(engine, scene, {assets,parent,maxActants,workerPresentation=f
             if (c.type === 'render') {
                 checkRender(data);
                 if(headless)captureWorkerRender(data,engine.workerRenderAssets);
-                else if (!renderer.meshes.has(data.mesh) || !renderer.materials.has(data.material)) fail('render asset not owned by this renderer or wrong kind');
+                else if (!ownsMesh(renderer,data.mesh) || !renderer.materials.has(data.material)) fail('render asset not owned by this renderer or wrong kind');
             }
             if(c.type==='cameraController'&&data.target!==undefined&&data.target!==''){
                 if(typeof data.target==='number'&&(documentOrder||data.target>=scene.nodes.length))fail('invalid camera target node');
@@ -621,9 +646,11 @@ function scenePlan(engine, scene, {assets,parent,maxActants,workerPresentation=f
             const error=physicsComponentError(get('rigidbody'),get('character'),get('collider'));if(error)fail(error);
         }
         let tags;try{tags=n.tags===undefined?undefined:validateTags(n.tags);}catch(error){fail(error.message);}
-        plan.push({ parent:n.parent, name:n.name, enabled:n.enabled, transform, components, native,tags });
+        const meshId=seen.has('render')?n.components.find(c=>c.type==='render').data.mesh:undefined;
+        plan.push({parent:n.parent,name:n.name,enabled:n.enabled,transform,components,native,tags,meshId,glbNode:n.glbNode});
     }
-    return {plan,documentOrder,cameraReferences};
+    const animations=planSceneAnimations(plan,assets);
+    return {plan,documentOrder,cameraReferences,animations};
 }
 // Validate before closing the previous session, without acquiring mirror identities.
 export function validateWorkerGameScene(engine,document,assets){
@@ -649,7 +676,7 @@ export function validateRuntimePrefab(engine,document,assets){
     }
 }
 export function instantiateScene(engine, scene, { assets = new Map(), parent = engine.root, maxActants=MAX_ACTANTS, replaceRoot=null, runtimePrefab=false } = {}) {
-    const {world}=engine,{plan,documentOrder,cameraReferences}=scenePlan(engine,scene,{assets,parent,maxActants,runtimePrefab});
+    const {world}=engine,{plan,documentOrder,cameraReferences,animations}=scenePlan(engine,scene,{assets,parent,maxActants,runtimePrefab});
     // Restore identities only for this scene replacement. A second instance of a
     // document in the same World receives fresh GUIDs for any conflicting IDs.
     if(replaceRoot&&(replaceRoot.world!==world||replaceRoot.destroyed||replaceRoot===world.root))fail('invalid replacement root');
@@ -676,8 +703,14 @@ export function instantiateScene(engine, scene, { assets = new Map(), parent = e
             if (t.matrix) e.transform.setLocalMatrix(t.matrix);
             else e.transform.setPosition(...t.position).setRotation(...t.rotation).setScale(...t.scale);
             if (n.parent !== -1) entities[n.parent].addChild(e);
-            for (const [type,data] of n.components) e.addComponent(type,data);
+            if(n.glbNode!==undefined)e.glbNode=n.glbNode;
+            for(const [type,data] of n.components){
+                if(type==='animator'){
+                    if(!data.asset)e.addComponent(type,{...data,_scenePose:false});
+                }else e.addComponent(type,data);
+            }
         }
+        bindSceneAnimations(animations,entities,engine.renderer,null,engine.systems?.animation!==false);
         if(cameraReferences.length){
             const remapped=documentOrder&&new Map(documentOrder.map((id,i)=>[id,entities[i].guid]));
             for(const i of cameraReferences){const c=entities[i].getComponent('cameraController');
@@ -730,12 +763,14 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     let ownedShifts=world.originShifts,originRevision=0;
     const validRoot=()=>world.originShifts===ownedShifts&&root.active&&root.transform.updateSimulation().every((v,i)=>v===(i%5===0?1:0));
     if(!validRoot()||world.origin.some(Boolean))fail('presentation requires identity World root and zero origin');
-    const {plan,documentOrder}=scenePlan({world,renderer},scene,{assets,parent:root,maxActants:MAX_ACTANTS,workerPresentation:true,remoteInput,remoteAudio});
+    const {plan,documentOrder,animations}=scenePlan({world,renderer},scene,{assets,parent:root,maxActants:MAX_ACTANTS,workerPresentation:true,remoteInput,remoteAudio});
     runtimePrefabEntries(prefabs);runtimePrefabSelection(deferredPrefabs);
     if(prefabs.length+deferredPrefabs.length>1000||prefabs.some(([id])=>deferredPrefabs.includes(id)))fail('invalid deferred prefab catalog');
     if(documentOrder.some(guid=>world.guids.has(guid)))fail('presentation GUID already in use');
     const rootGuid=scene.root,mirrors=new Map(),owners=[],expected=new Map(),definitions=new Map(),expectedMorphs=new Map(),morphStates=new Map();
     const sourceKey=(guid,key)=>guid+'/'+key;
+    const morphAssets=new Set(animations.map(group=>group.data.asset));
+    const authoredRigs=new Map(),authoredMorphs=new Map();
     const audioActors=[],audioMatrices=new Map();
     const renderAssets=new Map(),renderStates=new Map(),lightStates=new Map(),effectStates=new Map(),cameraStates=new Set(),nativeTargets=new Map(),nativeTemplates=new Map(),nativeRootAssets=new Map();
     function readEffects(data){
@@ -748,7 +783,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
             const entry=renderAssets.get(id);if(!entry)fail('unregistered worker render asset');return entry.asset;
         },false);
         checkRender(result);
-        if(!renderer.meshes.has(result.mesh)||!renderer.materials.has(result.material))fail('worker render resource released or wrong kind');
+        if(!ownsMesh(renderer,result.mesh)||!renderer.materials.has(result.material))fail('worker render resource released or wrong kind');
         return result;
     }
     function resolveLight(target){
@@ -773,7 +808,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     function registerNativeTemplate(id,template,staged=nativeTemplates,logical=definitions){
         const existing=nativeTemplates.get(id)??staged.get(id);
         if(existing){if(existing.template!==template)fail('worker native template identity changed');return;}
-        const definition=getGLBSimulationDefinition(template,{morph});logical.set(id,definition);
+        const definition=getGLBSimulationDefinition(template,{morph:morph||morphAssets.has(id)});logical.set(id,definition);
         // Keep only structural metadata after transferring the detached logical
         // definition. Geometry and clip data remain in their existing owner.
         staged.set(id,{
@@ -814,7 +849,19 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     for(const [i,n] of plan.entries()){
         const guid=documentOrder[i];
         if(!n.native){
-            expected.set(guid,{local:false});
+            const description={local:false};
+            if(n.animation){
+                registerNativeTemplate(n.animation.data.asset,n.animation.model);
+                for(const part of n.animation.parts.values()){
+                    if(!part.renders.length)continue;
+                    const consumers=part.renders.map(({i})=>documentOrder[i]);
+                    authoredRigs.set(documentOrder[part.owner],{local:false,joints:part.rig.skeleton.jointCount,consumers});
+                }
+            }
+            if(n.poseRig){
+                description.joints=n.poseRig.skeleton.jointCount;
+            }
+            expected.set(guid,description);
             const render=scene.entities[guid].components.render;
             if(render){
                 addRenderAssets(render);
@@ -917,7 +964,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         mirrors.clear();
         expected.clear();
         expectedMorphs.clear();
-        morphStates.clear();
+        morphStates.clear();authoredMorphs.clear();authoredRigs.clear();
         audioActors.length=0;
         audioMatrices.clear();
         simulationOptions=null;
@@ -965,12 +1012,22 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
                 cloneNative(guid,n.native.reference.asset,n.name,expected,expectedMorphs,mirrors,skeletons,morphStates,owners);
                 continue;
             }
-            if(!visual.length&&!network)continue;
+            if(!visual.length&&!network&&!n.poseRig&&!n.animation&&n.glbNode===undefined)continue;
             const a=world.createActant(n.name,true,{guid});owners.push(a);mirrors.set(guid,a);a.setEnabled(false);
             for(const [type,data] of visual)a.addComponent(type,data);
             const types=workerAudioTypes.filter(type=>a.getComponent(type));
             if(types.length)audioActors.push({a,types,stopRevision:0});
         }
+        if(animations.length)bindSceneAnimations(animations,documentOrder.map(id=>mirrors.get(id)),renderer,{
+            rigs:skeletons,
+            morph(root,{actor,key,state,renders}){
+                const id=sourceKey(root.guid,key);
+                const record={actor:actor.guid,count:state.defaults.length,root:root.guid,renders};
+                expectedMorphs.set(id,record);
+                authoredMorphs.set(id,record);
+                morphStates.set(id,state);
+            }
+        });
         if(remoteAudio)simulationOptions.remoteAudio=true;
         // Visibility records belong to presentation. Never clone them into the simulation.
         const settings=scene.settings?.occlusion?.bake
@@ -1064,6 +1121,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         if(identities>workerIdentityLimit)fail('worker topology identity budget exceeded');
         const next=new Set(byTarget.keys());
         if(!next.has(rootGuid))fail('worker managed root removed');
+        const usesSkin=guid=>renderAssets.get(byTarget.get(guid)?.render?.mesh)?.asset.skinAsset;
         const nativeKeys=new Set(),nextNative=new Map(),nextRootAssets=new Map(),newRoots=new Map(),nodeMap=new Map(),morphMap=new Map(),byGuid=new Map();
         // Preflight the complete groups before allocating any visual clones.
         for(const t of targets)if(t.source){
@@ -1089,8 +1147,14 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
                 nativeKeys.add(key);nextNative.set(t.guid,{key,rootGuid:t.source.rootGuid,local:description.local,offset});byGuid.set(t.guid,{key,description,offset});
             }else{
                 if(old||t.localMatrix||t.modelAsset!==undefined)fail('invalid worker topology layout');
-                byGuid.set(t.guid,{key,description:{local:false},offset});
+                const rig=authoredRigs.get(t.guid);
+                const description=rig?.consumers.some(usesSkin)?rig:{local:false};
+                byGuid.set(t.guid,{key,description,offset});
             }
+        }
+        for(const [id,description] of authoredMorphs){
+            if(next.has(description.root)&&next.has(description.actor)&&description.renders.some(usesSkin))
+                morphMap.set(id,description);
         }
         if(nativeKeys.size!==nodeMap.size)fail('native worker topology removed');
         for(const [guid,native] of nativeTargets)if(!nextNative.has(guid)&&nextRootAssets.has(native.rootGuid))fail('native worker topology removed');
@@ -1114,6 +1178,11 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         for(const [i,t] of targets.entries()){
             if(nextNative.has(t.guid))continue;
             const a=mirrors.get(t.guid),description=t.render,render=description===undefined?null:resolveRender(description),signature=description===undefined?undefined:JSON.stringify(description);
+            if(render?.mesh.skinAsset){
+                const mesh=a?.getComponent('render')?.mesh;
+                if(!mesh||sceneMesh(mesh)!==render.mesh)fail('invalid worker skin binding');
+                render.mesh=mesh;
+            }
             const light=resolveLight(t),lightKey=lightSignature(t),camera=t.camera===true;
             const effects=readEffects(t),effectKey=effects?JSON.stringify(effects):undefined;
             if(effects)nextEffectStates.set(t.guid,effectKey);
@@ -1130,8 +1199,14 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
             changes.push({t,a,render,light,effects,camera,renderChanged,lightChanged,effectsChanged,cameraChanged});
         }
         if(lightOrder.length!==nextLightStates.size)fail('invalid worker light order');
+        const retireSkins=[];
+        for(const [,a] of removed)if(a.getComponent('render')?.mesh.skinAsset)retireSkins.push(a);
+        for(const change of changes){
+            if(change.renderChanged&&change.a?.getComponent('render')?.mesh.skinAsset&&!change.render?.mesh.skinAsset)
+                retireSkins.push(change.a);
+        }
         const rebuild=hasRenderedOwners([...removed.map(([,a])=>a),...changes.filter(c=>c.renderChanged).map(c=>c.a).filter(Boolean)]);
-        if((rebuild||nativeRoots.length||newRoots.size)&&(typeof renderer.resources?.deferReleases!=='function'||typeof renderer.rebuild!=='function'||typeof onError!=='function'||typeof renderer.device?.queue?.onSubmittedWorkDone!=='function'))fail('worker GPU retirement unavailable');
+        if((rebuild||nativeRoots.length||newRoots.size||retireSkins.length)&&(typeof renderer.resources?.deferReleases!=='function'||typeof renderer.rebuild!=='function'||typeof onError!=='function'||typeof renderer.device?.queue?.onSubmittedWorkDone!=='function'))fail('worker GPU retirement unavailable');
         let boundPoses,boundMorphs;
         try{
             for(const [guid,t] of newRoots)cloneNative(guid,t.modelAsset,t.name,nodeMap,morphMap,stagedMirrors,rigs,weights,stagedOwners);
@@ -1162,7 +1237,12 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         // All references, identities and matrices are checked before mutating owners.
         for(const guid of next)issuedGuids.add(guid);
         for(const [key,a] of stagedMirrors)mirrors.set(key,a);owners.push(...stagedOwners);
-        if(nativeRoots.length)renderer.resources.deferReleases(()=>{for(const a of nativeRoots)a.destroy();},onError);
+        if(nativeRoots.length||retireSkins.length)renderer.resources.deferReleases(()=>{
+            for(const a of nativeRoots)a.destroy();
+            for(const a of retireSkins)releaseSceneMesh(a);
+        },onError);
+        for(const [key,record] of authoredMorphs)if(!next.has(record.root))authoredMorphs.delete(key);
+        for(const guid of authoredRigs.keys())if(!next.has(guid))authoredRigs.delete(guid);
         for(const [guid,a] of removed){if(!a.destroyed){onRemove?.(a);audioMatrices.delete(a);a.destroy();}mirrors.delete(guid);}
         if(removed.length){
             for(let i=owners.length-1;i>=0;i--)if(owners[i].destroyed)owners.splice(i,1);
@@ -1171,7 +1251,13 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         for(const {t,a:existing,render,light,effects,camera,renderChanged,lightChanged,effectsChanged,cameraChanged} of changes){
             const a=existing??world.createActant(t.name,true,{guid:t.guid});
             if(!existing){owners.push(a);mirrors.set(t.guid,a);a.setEnabled(false);}
-            if(renderChanged){a.removeComponent('render');if(render)a.addComponent('render',render);}
+            if (renderChanged) {
+                // Retire skinned GPU outputs only after submitted work completes.
+                // retireSkins owns that release; component removal must not
+                // destroy a resource still referenced by the GPU.
+                a.removeComponent('render');
+                if (render) a.addComponent('render', render);
+            }
             if(lightChanged){
                 const c=a.getComponent('light');
                 if(!light)a.removeComponent('light');
@@ -1364,12 +1450,12 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
             syncOrigin(snapshot);
         }
         const sameFrame=current&&frame===current.timing.fixedFrame,sameEpoch=sameFrame&&epoch===current.poseEpoch;
-        if(sameFrame){
-            // A pause/resume may change continuity flags without advancing the
-            // authoritative state. A conflicting exact pose is never accepted.
-            const ignored=sameEpoch?null:new Set(poseIndices.map(p=>p[6]));
-            if(!sameView(snapshot.camera,current.camera)||(sameEpoch?!equalRange(values,0,current.values,0,visualMatrixOffset):values.subarray(0,visualMatrixOffset).some((v,i)=>v!==current.values[i]&&!ignored.has(i))))fail('conflicting exact presentation snapshot');
-        }
+        // An edit or origin shift advances the authoritative pose epoch even
+        // when the fixed simulation frame is paused. Only the same identity
+        // (fixedFrame, poseEpoch) must reproduce an identical exact snapshot.
+        if(sameEpoch&&(!sameView(snapshot.camera,current.camera)||
+            !equalRange(values,0,current.values,0,visualMatrixOffset)))
+            fail('conflicting exact presentation snapshot');
         // Validate the exact authoritative state, but do not publish an
         // intermediate pose that a live capture immediately overwrites.
         const checked=validatePublication(snapshot,values,sampleSerial+1,true);
@@ -1382,7 +1468,29 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
             next.camera=snapshot.camera===null?null:{guid:snapshot.camera.guid,target:snapshot.camera.target.slice(),projection:{...snapshot.camera.projection}};
             previous=current;current=next;
         }else if(combinedInterpolation)current.values.set(values.subarray(visualMatrixOffset),visualMatrixOffset);
-        if(combinedInterpolation){current.visual=visual;current.alpha=snapshot.alpha;current.visualCamera=visual?structuredClone(snapshot.visualCamera):null;}
+        if (combinedInterpolation) {
+            current.visual = visual;
+            current.alpha = snapshot.alpha;
+            if (visual && snapshot.visualCamera) {
+                // Each history slot owns its camera cache; never share between
+                // previous and current epochs or allocate in the hot path.
+                const camera = current.visualCamera ?? (current.visualCamera = {
+                    guid: '',
+                    target: [0, 0, 0],
+                    projection: { near: 0.1, far: 1000, fov: 60 }
+                });
+                const source = snapshot.visualCamera;
+                camera.guid = source.guid;
+                camera.target[0] = source.target[0];
+                camera.target[1] = source.target[1];
+                camera.target[2] = source.target[2];
+                camera.projection.near = source.projection.near;
+                camera.projection.far = source.projection.far;
+                camera.projection.fov = source.projection.fov;
+            } else {
+                current.visualCamera = null;
+            }
+        }
         return exact?sampleInternal(alpha,{snapshot,values,validated:exact}):camera;
     }
     // Only the network consumer owns this history. Sample into scratch so

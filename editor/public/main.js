@@ -12,7 +12,7 @@ import {componentSection} from './fields.js';
 import {ScriptEditor} from './script-editor.js';
 import {EffectsEditor} from './effects-editor.js';
 import {field,renderComponents,renderComponentAdd,componentDefaults,patchComponents} from './inspector.js';
-import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,readViewportPose,newDocument,nodeDocument,insertNode,insertRigidGLBHierarchy,meshReferenceChoices,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
+import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,readViewportPose,newDocument,nodeDocument,insertNode,insertGLBHierarchy,meshReferenceChoices,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
 import {renderMaterialFields} from './material.js';
 import {VirtualRows} from './virtual-rows.js';
 import {previewTexture} from './texture-preview.js';
@@ -221,7 +221,7 @@ async function textSaved(doc,saved){
 const scriptEditor=new ScriptEditor($('scripteditor'),{project,status,reportError:error,download,menu:$('menubar'),beforeSave:validateTextSave,onSaved:textSaved});
 const effectsEditor=new EffectsEditor($('effectseditor'),{run,openScene:async()=>{await showViewport();selectPanel('scene');},apply:async(type,component)=>{
     const id=selected;
-    if(!id||!authored?.entities[id]||authored.entities[id].model)throw Error('Select an authored Actant first');
+    if(!id||!authored?.entities[id]||authored.entities[id].model?.bakeSource)throw Error('Select an authored Actant first');
     await showViewport();
     await structural(doc=>{doc.entities[id].components[type]=component;});
 }});
@@ -231,7 +231,7 @@ async function showEffects(){
     await game.pause();$('viewport').hidden=true;$('viewport').inert=true;
     for(const e of document.querySelectorAll('[data-script-command],[data-scene-menu]'))e.hidden=true;
     const node=authored?.entities[selected],type=node?.components.volumeEffect?'volumeEffect':node?.components.particleSystem?'particleSystem':null;
-    try{await effectsEditor.show({quality:project.current?.info.gameSettings?.quality??'balanced',type,component:node?.components[type],canApply:!!node&&!node.model});}
+    try{await effectsEditor.show({quality:project.current?.info.gameSettings?.quality??'balanced',type,component:node?.components[type],canApply:!!node&&!node.model?.bakeSource});}
     catch(e){await showViewport();throw e;}
 }
 async function showScripts(){
@@ -278,6 +278,7 @@ function projectSource(path,doc,settings){
         readScene:async()=>viewportDocument(staged??authored,view,viewportId,prefs,previewCamera),
         readAsset:(id,maxBytes,signal,options)=>request('assetRead',{id,maxBytes:Math.min(maxBytes,ASSET_LIMIT),...options},signal),
         modelLinks:(id,signal)=>request('modelLinks',{id},signal),
+        modelHierarchy:(id,signal)=>request('modelHierarchy',{id},signal),
         lodMode:geometryLOD?.mode??'auto',
         lodProfile:engineAPI.resolveGeometryLODProfile(geometryLOD, {profile:settings?.quality??'auto'}),
         lodProvider:{
@@ -356,36 +357,12 @@ async function persist(){
     renderScenes();
     status('Escena guardada');
 }
-// Switching a GLB between native streaming and flattened meshes requires a
-// fresh ProjectResources owner. The old game is disposed before new assets load.
-function glbModes(document){
-    const modes=new Map();
-    for(const node of Object.values(document.entities)){
-        const model=node.model?.asset;
-        const mesh=node.components?.render?.mesh;
-        const flat=typeof mesh==='string'&&mesh.startsWith('asset-')?mesh.split(':')[0]:null;
-        for(const [id,mode] of [[model,'native'],[flat,'flat']])if(id){
-            const modesForAsset=modes.get(id)??new Set();
-            modesForAsset.add(mode);modes.set(id,modesForAsset);
-        }
-    }
-    return modes;
-}
-function requiresGLBResourceTransition(previous,next){
-    const before=glbModes(previous),after=glbModes(next);
-    for(const [id,modes] of after){
-        if(modes.size>1)throw Error('Un GLB no puede usarse simultáneamente como modelo nativo y submallas: '+id);
-        if(before.has(id)&&![...modes].every(mode=>before.get(id).has(mode)))return true;
-    }
-    return false;
-}
 async function replace(next,nextView=null,{refresh=true}={}){
     if(!game)throw Error('No hay motor activo');
     const previous=authored;await refreshView();const previousView=view;if(nextView)view=structuredClone(nextView);staged=next;notice('Actualizando escena…','updating');
-    const resourceTransition=requiresGLBResourceTransition(previous,next);
     try{
-        if(resourceTransition)await newGame(project.current?.path,next,project.current?.info?.gameSettings??{});
-        else {await game.load('authoring.json');await game.waitForPresentation();}
+        await game.load('authoring.json');
+        await game.waitForPresentation();
         authored=next;if(!game.running&&!document.hidden)await game.play();notice('');
     }
     catch(e){
@@ -393,8 +370,7 @@ async function replace(next,nextView=null,{refresh=true}={}){
         authored=previous;
         view=previousView;
         try{
-            if(resourceTransition)await newGame(project.current?.path,previous,project.current?.info?.gameSettings??{});
-            else await game.load('authoring.json');
+            await game.load('authoring.json');
             if(!game.running&&!document.hidden)await game.play();
             applyVisibility(game.engine);
             syncSelection();
@@ -429,6 +405,16 @@ async function structural(mutate){
     const previous = snapshotJSON(authored);
     const draft = structuredClone(authored);
     const choice = mutate(draft);
+    // Preserve legacy references on read. Materialize an ordinary hierarchy only
+    // when a legacy branch is copied, or gains its first component or child.
+    const imports=new Map();
+    for(const node of Object.values(draft.entities)){
+        if(!node.model||node.model.bakeSource)continue;
+        if(authored.entities[node.resource_id]?.model&&!node.children.length&&!Object.keys(node.components).length)continue;
+        const {asset}=node.model;
+        if(!imports.has(asset))imports.set(asset,await project.call('modelHierarchy',{id:asset}));
+        insertGLBHierarchy(draft,imports.get(asset),node.parent,node.name,node.position,node);
+    }
     const next = engineAPI.normalizeSceneComponentDefaults(draft);
     if(locked.size)for(const [id,node] of Object.entries(authored.entities))if(branchMarked(authored,id,locked)&&node!==next.entities[id]&&!sameValue(node,next.entities[id]))throw Error('Edición bloqueada en la jerarquía');
     const treeChanged=hierarchyChanged(authored,next);
@@ -456,7 +442,11 @@ async function commitPose(entries,next){
             const node=next.entities[guid];for(const key of transformKeys)if(Object.hasOwn(patch,key))node[key]=accepted.transform[key];
             if(Object.hasOwn(patch,'enabled'))node.enabled=accepted.enabled;
         }
-    }finally{if(running&&!document.hidden)await game.play();}
+    } finally {
+        if (running && !document.hidden && game && !game.closed) {
+            await game.play();
+        }
+    }
 }
 async function editTransforms(ids,patchFor){
     if(ids.some(id=>branchMarked(authored,id,locked)))throw Error('Actante bloqueado');
@@ -626,7 +616,7 @@ function foldBranch(id,fold){
 }
 function addPrimitive(type,parent=selected??authored.root){
     return structural(d=>{
-        if(branchMarked(d,parent,locked)||d.entities[parent].model)throw Error('Padre no editable');
+        if(branchMarked(d,parent,locked)||d.entities[parent].model?.bakeSource)throw Error('Padre no editable');
         return insertPrimitive(d,type,parent);
     });
 }
@@ -662,7 +652,7 @@ function renderTree(){
             if(busy)return;
             e.preventDefault();
             if(!selection.has(id))select(id);
-            menu.open([{label:'Nuevo actante',icon:'add',children:creationMenu(id),disabled:!!node.model||branchMarked(authored,id,locked)},{label:'Renombrar',disabled:selection.size!==1||branchMarked(authored,id,locked),run:()=>{
+            menu.open([{label:'Nuevo actante',icon:'add',children:creationMenu(id),disabled:!!node.model?.bakeSource||branchMarked(authored,id,locked)},{label:'Renombrar',disabled:selection.size!==1||branchMarked(authored,id,locked),run:()=>{
                 const input=inspector.querySelector('[data-actant-name]');
                 input?.focus();
                 input?.select();
@@ -676,7 +666,7 @@ function renderTree(){
                 applyVisibility(game.engine);
                 syncSelection();
                 renderTree();
-            }},{label:'Subir',disabled:id===authored.root,run:()=>run(()=>structural(d=>reorderSibling(d,id,-1)))},{label:'Bajar',disabled:id===authored.root,run:()=>run(()=>structural(d=>reorderSibling(d,id,1)))},{label:'Agrupar selección',icon:'group',disabled:selectedRoots().length<2||!selectedRoots().every(key=>authored.entities[key].parent===node.parent),run:()=>run(()=>structural(d=>groupSiblings(d,selectedRoots())))},{label:'Copiar rama',disabled:id===authored.root,run:copyBranch},{label:'Pegar como hijo',disabled:!branchClipboard||!!node.model,run:()=>run(()=>structural(d=>insertPrefab(d,branchClipboard,id)))},{label:'Duplicar',icon:'copy',disabled:id===authored.root,run:()=>$('duplicate').click()},{label:'Eliminar',icon:'trash',danger:true,disabled:id===authored.root,run:()=>$('remove').click()},{label:'Guardar como prefab',disabled:!project.current||id===authored.root,run:()=>run(()=>savePrefab(id))}],e.clientX,e.clientY,b);
+            }},{label:'Subir',disabled:id===authored.root,run:()=>run(()=>structural(d=>reorderSibling(d,id,-1)))},{label:'Bajar',disabled:id===authored.root,run:()=>run(()=>structural(d=>reorderSibling(d,id,1)))},{label:'Agrupar selección',icon:'group',disabled:selectedRoots().length<2||!selectedRoots().every(key=>authored.entities[key].parent===node.parent),run:()=>run(()=>structural(d=>groupSiblings(d,selectedRoots())))},{label:'Copiar rama',disabled:id===authored.root,run:copyBranch},{label:'Pegar como hijo',disabled:!branchClipboard||!!node.model?.bakeSource,run:()=>run(()=>structural(d=>insertPrefab(d,branchClipboard,id)))},{label:'Duplicar',icon:'copy',disabled:id===authored.root,run:()=>$('duplicate').click()},{label:'Eliminar',icon:'trash',danger:true,disabled:id===authored.root,run:()=>$('remove').click()},{label:'Guardar como prefab',disabled:!project.current||id===authored.root,run:()=>run(()=>savePrefab(id))}],e.clientX,e.clientY,b);
         };
         row.oncontextmenu=context;
         row.ondragstart=e=>{
@@ -695,7 +685,7 @@ function renderTree(){
             }
             const child=e.dataTransfer.getData('application/x-xactora-actant');
             if(child&&!busy)void run(()=>structural(d=>{
-                if(d.entities[id].model||branchMarked(d,id,locked))throw Error('Padre no editable');
+                if(d.entities[id].model?.bakeSource||branchMarked(d,id,locked))throw Error('Padre no editable');
                 reparent(d,child,id);
             }));
         };
@@ -955,7 +945,8 @@ function renderInspectorContent(){
         });
         return;
     }
-    if(node.model?.asset&&project.current?.path)renderLODCacheControls(node.model.asset);
+    const modelAsset=node.components.animator?.asset??node.model?.asset;
+    if(modelAsset&&project.current?.path)renderLODCacheControls(modelAsset);
     const nodes=ids.map(key=>authored.entities[key]),section=componentSection(inspector,nodes.length>1?`${nodes.length} Actantes`:node.name,true,false);
     if(nodes.length===1)field(section,'Nombre',node.name,value=>run(()=>structural(d=>{
         if(!value.trim())throw Error('Nombre vacío');
@@ -971,7 +962,7 @@ function renderInspectorContent(){
     const scene=authored,path=project.current?.path;
     const change=fn=>run(async()=>{if(!section.isConnected||authored!==scene||project.current?.path!==path)throw Error('Inspector desactualizado');await structural(fn);},{refreshOnError:true});
     const patch=(type,key,value,axis=null)=>change(d=>patchComponents(d,ids,type,key,typeof value==='function'?value(d.entities[id].components[type]):value,axis));
-    const clipboard=componentClipboard?.path===path&&componentClipboard&&nodes.every(n=>!n.model&&(componentClipboard.type!=='cameraController'||n.components.camera))?componentClipboard:null;
+    const clipboard=componentClipboard?.path===path&&componentClipboard&&nodes.every(n=>(componentClipboard.type!=='cameraController'||n.components.camera))?componentClipboard:null;
     const paste=type=>change(d=>{
         if(clipboard?.type!==type)throw Error('Portapapeles de componente incompatible');
         const {data}=clipboard;
@@ -983,11 +974,14 @@ function renderInspectorContent(){
             d.entities[key].components[type]=next;
         }
     });
+    const inspectionSignal=inspectorAbort.signal;
     renderComponentAdd(inspector,nodes,{clipboardType:clipboard?.type,paste,add:type=>change(d=>{for(const key of ids)d.entities[key].components[type]=componentDefaults(type);})});
     const tr=componentSection(inspector,'Transform',true);
     if(nodes.some(n=>n.matrix)){tr.textContent='Matriz de transformación importada · solo lectura';}
     else for(const key of transformKeys)field(tr,key,node[key],(value,axis)=>run(()=>editTransforms(ids,n=>({[key]:axis===undefined?value:n[key].map((v,i)=>i===axis?value:v)})),{refreshOnError:true}),null,{values:nodes.map(n=>n[key]),kind:3});
     renderComponents(inspector,nodes,{project:!!project.current,edit:patch,clipboardType:clipboard?.type,paste,
+        animatorInfo:path?asset=>projectRequest('assetInfo',{project:path,id:asset},inspectionSignal):null,
+        previewClip:(host,asset,file,clip)=>run(()=>showAssetPreview({id:file,assetId:asset,clip},host,inspectionSignal)),
         lodDiagnostic:node=>{
             const r=game?.engine?.renderer,actor=game?.engine?.world?.guids?.get(id);
             const component=actor?.getComponent('render'),mesh=component?.mesh,material=component?.material;
@@ -1058,11 +1052,10 @@ function renderInspectorContent(){
         b.onclick=()=>run(()=>savePrefab(id));
         inspector.append(b);
     }
-    if(node.model&&project.current)void inspectNativeModel(node,inspectorAbort.signal);
 }
 async function addSplat(item,parent=selected??authored.root){
     await structural(d=>{
-        if(d.entities[parent]?.model||branchMarked(d,parent,locked))throw Error('Padre no editable');
+        if(d.entities[parent]?.model?.bakeSource||branchMarked(d,parent,locked))throw Error('Padre no editable');
         return insertNode(d,nodeDocument(item.id.split('/').at(-1),parent,{gaussianSplat:{...componentDefaults('gaussianSplat'),asset:item.assetId}},{position:cursorSpawnPosition(d,parent)}));
     });
 }
@@ -1072,10 +1065,9 @@ async function addModel(item,parent=selected??authored.root){
     const hierarchy=await project.call('modelHierarchy',{id:item.assetId});
     if(scene!==authored||project.current?.path!==path)throw Error('Escena cambiada durante la importación');
     await structural(d=>{
-        if(d.entities[parent]?.model||branchMarked(d,parent,locked))throw Error('Padre no editable');
+        if(d.entities[parent]?.model?.bakeSource||branchMarked(d,parent,locked))throw Error('Padre no editable');
         const name=item.id.split('/').at(-1),position=cursorSpawnPosition(d,parent);
-        if(hierarchy.animated)return insertNode(d,{...nodeDocument(name,parent,{}, {position}),model:{asset:item.assetId}});
-        return insertRigidGLBHierarchy(d,hierarchy,parent,name,position);
+        return insertGLBHierarchy(d,hierarchy,parent,name,position);
     });
 }
 let assetRequest=null,assetSearchTimer=0;
@@ -1316,7 +1308,30 @@ async function showAssetPreview(item,host,signal){
     const path=project.current.path,running=game.running;
     if(running)await game.pause();
     try{
-        const canvas=await captureAssetPreview(item,projectSource(path,authored),{signal});
+        const canvas=await captureAssetPreview(item,projectSource(path,authored),{signal,
+            playClip:item.clip===undefined?null:async canvas=>{
+                if(signal.aborted||!host.isConnected)return;
+                const dialog=document.createElement('dialog');
+                dialog.setAttribute('aria-label',t('Previsualizar clip'));
+                canvas.style.cssText='display:block;width:256px;height:256px';
+                const stop=document.createElement('button');
+                stop.type='button';
+                stop.textContent=t('Detener previsualización');
+                const close=()=>dialog.close();
+                stop.onclick=close;
+                dialog.append(canvas,stop);
+                document.body.append(dialog);
+                try{
+                    dialog.showModal();
+                    signal.addEventListener('abort',close,{once:true});
+                    await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+                }finally{
+                    signal.removeEventListener('abort',close);
+                    dialog.remove();
+                }
+            }
+        });
+        if(!canvas)return;
         if(!signal.aborted&&host.isConnected){
             host.querySelector('.gpu-preview')?.remove();
             canvas.className='inspector-raster gpu-preview';
@@ -1324,36 +1339,6 @@ async function showAssetPreview(item,host,signal){
         }
     }finally{
         if(running&&!document.hidden&&!game.engine.deviceLoss)await game.play();
-    }
-}
-async function inspectNativeModel(node,signal){
-    const path=project.current.path,host=componentSection(inspector,'Modelo GLB nativo'),scene=authored;
-    try{
-        const info=await projectRequest('assetInfo',{project:path,id:node.model.asset},signal);
-        if(signal.aborted||!host.isConnected)return;
-        properties(host,'Fuente',{Ruta:info.path,GUID:node.model.asset,Nodos:info.model?.nodes,Animaciones:info.model?.animations.length});
-        if(info.model?.animations.length){
-            const choice=document.createElement('select');
-            for(const [i,name] of info.model.animations.entries())choice.add(new Option(name,i));
-            choice.value=String(node.model.clip??0);
-            choice.onchange=()=>run(async()=>{
-                if(scene!==authored)throw Error('Inspector desactualizado');
-                await structural(d=>{
-                    d.entities[node.resource_id].model.clip=Number(choice.value);
-                });
-            });
-            host.append(choice);
-            actionButton(host,'Previsualizar clip',()=>run(()=>showAssetPreview({id:info.path,assetId:node.model.asset,clip:Number(choice.value)},host,signal)));
-        }
-        if(info.model?.hierarchy?.length){
-            const summary=document.createElement('details'),title=document.createElement('summary'),pre=document.createElement('pre');
-            title.textContent='Subactantes GLB · sólo lectura'+(info.model.hierarchyTruncated?' (primeros 1000)':'');
-            pre.textContent=info.model.hierarchy.map(n=>`${n.index}: ${n.name} · hijos: ${n.children.join(', ')}`).join('\n');
-            summary.append(title,pre);
-            host.append(summary);
-        }
-    }catch(e){
-        if(!signal.aborted&&host.isConnected)host.textContent=e.message;
     }
 }
 function showPreferences(){
@@ -1386,7 +1371,7 @@ async function readDocument(id){const file=await project.call('assetRead',{id,ma
 async function placePrefab(item,parent=selected??authored.root){
     const recipe=await readDocument(item.assetId);
     await structural(d=>{
-        if(d.entities[parent]?.model||branchMarked(d,parent,locked))throw Error('Padre no editable');
+        if(d.entities[parent]?.model?.bakeSource||branchMarked(d,parent,locked))throw Error('Padre no editable');
         const id=insertPrefab(d,recipe,parent),node=d.entities[id],position=cursorSpawnPosition(d,parent);
         if(node.matrix)node.matrix.splice(12,3,...position);else node.position=position;
         return id;
@@ -1459,13 +1444,26 @@ async function inspectMaterialReference(id){
 async function chooseReference(kind,current,apply){
     const scene=authored,path=project.current?.path,valid=()=>authored===scene&&project.current?.path===path;
     if(kind==='actant')return showReferencePicker(Object.values(scene.entities).map(n=>({id:n.resource_id,path:n.name})),current,apply,valid);
+    if(kind==='model'){
+        const models=project.current?await project.call('modelAssets'):[];
+        if(valid())return showReferencePicker(models,current,apply,valid);
+        return;
+    }
     if(kind==='mesh'){
+        let compatible;
+        for(const guid of selection){
+            const ancestors=new Set();
+            for(let node=scene.entities[guid];node;node=scene.entities[node.parent]){
+                if(node.components.animator?.asset)ancestors.add(node.components.animator.asset);
+            }
+            compatible=compatible?new Set([...compatible].filter(id=>ancestors.has(id))):ancestors;
+        }
         const models=[];
         if(project.current)for(const model of await project.call('modelAssets')){
             const hierarchy=await project.call('modelHierarchy',{id:model.id});
             models.push({path:model.path,hierarchy});
         }
-        if(valid())return showReferencePicker(meshReferenceChoices(models,scene),current,apply,valid);
+        if(valid())return showReferencePicker(meshReferenceChoices(models,scene,compatible??new Set()),current,apply,valid);
         return;
     }
     if(kind==='material'){
@@ -1969,11 +1967,20 @@ async function finishDrag(cancel=false){
             remember(job.previous);
             dirty=true;
         }
-    }catch(e){error(e);try{await game.editActants(job.initial);}catch(recovery){error(recovery);}}
+    }catch(e){
+        error(e);
+        job.error = e;
+        // A terminal capture failure closes the Worker. Never issue rollback,
+        // persistence or resume commands against that invalidated session.
+        if (game && !game.closed) {
+            try{await game.editActants(job.initial);}catch(recovery){error(recovery);}
+        }
+    }
     finally{
         dragJob=null;
-        try{if(dirty&&!cancel)await persist();}catch(e){error(e);}
-        try{if(job.running&&!document.hidden)await game.play();}catch(e){error(e);}
+        const sessionAvailable = !!game && !game.closed && !job.error;
+        try{if(sessionAvailable&&dirty&&!cancel)await persist();}catch(e){error(e);}
+        try{if(sessionAvailable&&job.running&&!document.hidden)await game.play();}catch(e){error(e);}
         busy=false;
         controls();
         renderInspector();

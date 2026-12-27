@@ -9,7 +9,7 @@ import {collectAuthorityAssets} from './scene-authority.js';
 import {Physics,physicsGridRangeBytes} from '../physics/physics.js';
 import {ParallelContacts} from '../physics/parallel-contacts.js';
 import {AnimationSystem,animationPresets} from '../animation/animator.js';
-import {continuousPoseClip,validLocalPose} from '../animation/pose.js';
+import {continuousPoseClip,validLocalPose,samplePose} from '../animation/pose.js';
 import {stepSimulation,simulationSystems} from './simulation-step.js';
 import {cameraViewTarget,updateCameraController} from './camera.js';
 import {SimulationInput,cameraRelativeMove,readPlayerControls} from './input.js';
@@ -179,14 +179,15 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         for(const {members,seen} of newNative.values())if(members.size!==seen.size)throw Error('Incomplete new worker native model');
         if(next.size!==world.actants.size-1)throw Error('Worker dynamic actors must belong to managed scene');
         if(next.size!==targets.length)rosterChanged=true;
-        if(rosterChanged){
+        const deformationChanged=visualChanged&&poseTargets.some(p=>p.animator._sceneRenders);
+        if(rosterChanged||deformationChanged){
             for(const a of targets)if(!next.has(a)&&(!a.destroyed||sceneShape.get(a).nativeRoot&&!sceneShape.get(a).nativeRoot.destroyed))throw Error('Worker dynamic actor ownership changed or partial native model removed');
             engine.physics.validateGameplay(sceneRoot);
             // Preserve stable order for survivors; new members follow World insertion order.
             targets=[...world.actants.values()].filter(a=>a!==world.root);
             // Repack the deformation suffix for the live roster only.
             const oldPoses=new Map(poseTargets.map(p=>[p.a,p]));
-            buildDeformationLayout(targets.filter(a=>a.getComponent('animator')),true,oldPoses);
+            buildDeformationLayout(targets.filter(hasPoseTarget),true,oldPoses);
             if(localMatrices)localMatrices=targets.map(usesLocalMatrix);
             changed=true;
         }else if(changed)engine.physics.validateGameplay(sceneRoot);
@@ -195,12 +196,19 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         if(changed){engine.physicsPresentation?.reset();if(interpolatePoses)poseEpoch++;}
         sceneShape=next;sceneRevision=world.revision;sceneDataRevision=world.componentDataRevision;
     }
+    function liveRender({guid,mesh}){
+        return engine.world.guids.get(guid)?.getComponent('render')?.mesh===mesh;
+    }
+    function hasPoseTarget(a){
+        const animator=a.getComponent('animator');
+        return animator&&animator._scenePose!==false&&(!animator._sceneRenders||animator._sceneRenders.some(liveRender));
+    }
     function buildDeformationLayout(poseActors,authored,previous=new Map()){
         snapshotFloats=targets.length*17;
         let jointTotal=0;
         poseTargets=poseActors.map(a=>{
             const animator=a.getComponent('animator'),skeleton=animator?.skeleton,joints=skeleton?.jointCount;
-            if(!animator?.enabled||!Number.isInteger(joints)||joints<1||joints>256||(jointTotal+=joints)>10000)throw Error('Invalid worker pose budget or rig');
+            if(!animator?.enabled&&!animator?._scenePose||!Number.isInteger(joints)||joints<1||joints>256||(jointTotal+=joints)>10000)throw Error('Invalid worker pose budget or rig');
             const entry=previous.get(a)??{a,animator,skeleton,guid:a.guid,joints};
             if(entry.animator!==animator||entry.skeleton!==skeleton)throw Error('Worker pose target changed');
             entry.offset=snapshotFloats;snapshotFloats+=joints*16;
@@ -209,7 +217,8 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         });
         if(engine.physicsPresentation&&poseTargets.length&&!combinedInterpolation)throw Error('Visual interpolation of skinned scenes requires consumer poses');
         const targetSet=new Set(targets);let morphTotal=0;morphTargets=[];
-        if(authored)for(const root of targets)for(const {key,actor,state} of getHeadlessGLBMorphs(root)??[]){
+        if(authored)for(const root of targets)for(const {key,actor,state,renders} of getHeadlessGLBMorphs(root)??[]){
+            if(renders&&!renders.some(liveRender))continue;
             const count=state.defaults.length;
             if((morphTotal+=count)>10000||!targetSet.has(actor))throw Error('Invalid worker morph budget or owner');
             morphTargets.push({rootGuid:root.guid,key,actor,state,offset:snapshotFloats,count});snapshotFloats+=count;
@@ -313,6 +322,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         for(const [type,c] of a.components){
             const entry={type,enabled:c.enabled};
             if(type==='render')entry.data=captureWorkerRender(c,engine.workerRenderAssets,sceneShape.get(a)?.render);
+            else if(type==='animator'&&c._scenePose===undefined)continue;
             else if(type!=='render'&&type!=='script'&&Object.hasOwn(sceneComponentSchemas,type))entry.data=captureSceneComponent(type,c,new Map());
             components.push(entry);
         }
@@ -413,9 +423,10 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         tick();
     }
     function pause(){
+        const wasPaused=paused;
         paused=true;
         engine?.physics.parallelContacts?.close();
-        if(interpolatePoses)poseEpoch++;
+        if(interpolatePoses&&!wasPaused)poseEpoch++;
         cancel();
         if(engine?.input instanceof SimulationInput)engine.input.clear();
         if(engine?.physicsPresentation instanceof PhysicsPresentation)engine.physicsPresentation.reset();
@@ -432,7 +443,19 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         const predicted=previous?previous.time+(playing?speed*clock.step:0):0;
         const expected=loop?predicted:Math.max(0,Math.min(clip?.duration??0,predicted));
         const continuous=!!(eligible&&previous?.eligible&&previous.frame+1===frame&&previous.epoch===poseEpoch&&previous.clip===clip&&previous.seek===animator.seek&&previous.revision===animator.playRevision&&previous.speed===speed&&previous.playing===playing&&previous.loop===loop&&(!loop||predicted>=0&&predicted<clip.duration)&&Math.abs(time-expected)<1e-8&&(sampleTime-previous.sampleTime)*speed>=0);
-        entry.previousSample={frame,epoch:poseEpoch,clip,time,sampleTime,speed,playing,loop,seek:animator.seek,revision:animator.playRevision,eligible,continuous};
+        const sample=entry.previousSample??={};
+        sample.frame=frame;
+        sample.epoch=poseEpoch;
+        sample.clip=clip;
+        sample.time=time;
+        sample.sampleTime=sampleTime;
+        sample.speed=speed;
+        sample.playing=playing;
+        sample.loop=loop;
+        sample.seek=animator.seek;
+        sample.revision=animator.playRevision;
+        sample.eligible=eligible;
+        sample.continuous=continuous;
         return continuous;
     }
     function acceptInput(sample){
@@ -544,7 +567,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             }
             engine.scenes.load(message.scene,{assets,prepareScripts:systems.scripts,validateGameplay:true});settingsRevision=engine.scenes.settingsRevision;
             targets=[...world.actants.values()].filter(a=>a!==world.root);
-            poseActors=targets.filter(a=>a.getComponent('animator'));
+            poseActors=targets.filter(hasPoseTarget);
             if(engine.remoteAudio){
                 audioActors=targets.filter(a=>workerAudioTypes.some(type=>a.getComponent(type))).map(a=>({a,stopRevision:0,active:false,clip:undefined}));
                 for(const entry of audioActors)audioByActor.set(entry.a,entry);
@@ -604,9 +627,10 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         // Resolve any lazy pose before copying the matching world matrices.
         for(const entry of poseTargets){
             const {a,animator,skeleton,offset,joints,localOffset}=entry;
-            if(a.getComponent('animator')!==animator||!animator.enabled||animator.skeleton!==skeleton||!a.active&&!sceneShape)throw Error('Worker pose target changed');
+            if(a.getComponent('animator')!==animator||!animator.enabled&&!animator._scenePose||animator.skeleton!==skeleton||!a.active&&!sceneShape)throw Error('Worker pose target changed');
             if(!a.active){values.fill(0,offset,interpolatePoses?localOffset+joints*10+1:offset+joints*16);if(interpolatePoses)entry.previousSample=null;continue;}
-            const pose=engine.animation.getPose(a);
+            const pose=animator.enabled?engine.animation.getPose(a):
+                (entry.rest??=samplePose(skeleton,null,0,{retainLocalTRS:interpolatePoses}));
             if(!pose||pose.palette.length!==joints*16)throw Error('Invalid worker pose');
             if(validatedPoses?.get(pose)!==skeleton){
                 for(let i=0;i<pose.palette.length;i++)if(!Number.isFinite(pose.palette[i]))throw Error('Invalid worker pose');
@@ -615,13 +639,13 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             }
             values.set(pose.palette,offset);
             if(interpolatePoses){
-                values.set(pose.localTRS,localOffset);values[localOffset+joints*10]=Number(poseContinuous(entry));
+                values.set(pose.localTRS,localOffset);values[localOffset+joints*10]=Number(animator.enabled&&poseContinuous(entry));
             }
         }
         for(const {actor,state,offset,count} of morphTargets){
             if(!actor.active){values.fill(0,offset,offset+count);continue;}
             const animator=actor.getComponent('animator');
-            const weights=state.sample(animator.clip,engine.animation.getSampleTime(actor),engine.animation.getBlendSample(actor));
+            const weights=state.sample(animator.enabled?animator.clip:null,engine.animation.getSampleTime(actor),engine.animation.getBlendSample(actor));
             if(weights.length!==count||!weights.every(Number.isFinite))throw Error('Invalid worker morph weights');
             values.set(weights,offset);
         }
@@ -684,7 +708,8 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             const eligible=deltaRequested&&deltaEligible(bytes)&&deltaCooldown===0;
             const buffer=eligible&&deltaScratch?.byteLength===bytes?deltaScratch:message.buffer instanceof ArrayBuffer&&message.buffer.byteLength===bytes?message.buffer:new ArrayBuffer(bytes);
             deltaScratch=null;
-            const values=new Float32Array(buffer),validatedPoses=poseTargets.length>1?new Map():null;
+            const values=new Float32Array(buffer),validatedPoses=poseTargets.length>1?poseCache:null;
+            validatedPoses?.clear();
             packDeformations(values,validatedPoses);
             const firstVisual = sampleVisual && !combinedInterpolation;
             packMatrices(values,0,firstVisual);

@@ -66,12 +66,28 @@ function materialViewResolver(){
     };
 }
 // Slots are derived from resident batches; no world scan on transform edits.
+function instanceTransform(component){
+    return (component.mesh.skinRoot??component.actant).transform;
+}
 function releaseInstanceSlots(renderer,b){
-    for(const c of b.items){const t=c.actant.transform;if(renderer.instanceSlots?.get(t)?.b===b)renderer.instanceSlots.delete(t);}
+    for(const c of b.items){
+        const transform=instanceTransform(c);
+        let slot=renderer.instanceSlots?.get(transform),previous;
+        while(slot){
+            if(slot.b!==b)previous=slot;
+            else if(previous)previous.next=slot.next;
+            else if(slot.next)renderer.instanceSlots.set(transform,slot.next);
+            else renderer.instanceSlots.delete(transform);
+            slot=slot.next;
+        }
+    }
 }
 function invalidateInstance(renderer,t){
-    const slot=renderer.instanceSlots?.get(t);
-    if(slot&&!slot.b.fullInstanceUpload){slot.b.dirtyIndices.add(slot.i);(renderer.dirtyBatches??=new Set()).add(slot.b);}
+    for(let slot=renderer.instanceSlots?.get(t);slot;slot=slot.next){
+        if(slot.b.fullInstanceUpload)continue;
+        slot.b.dirtyIndices.add(slot.i);
+        (renderer.dirtyBatches??=new Set()).add(slot.b);
+    }
 }
 function meshUV2(geometry){
     if (!geometry.vertices.length || geometry.vertices.length % 8 || !geometry.indices.length || !Number.isFinite(geometry.radius) || geometry.radius < 0)throw Error('Invalid geometry');
@@ -157,6 +173,8 @@ export class Renderer {
         this.cameraData = new ArrayBuffer(CAMERA_BYTES);
         this.cameraF = new Float32Array(this.cameraData);
         this.cameraU = new Uint32Array(this.cameraData);
+        this._eyeScratch = new Float32Array(3);
+        this._upScratch = new Float32Array([0, 1, 0]);
         this.lightData = new Float32Array(INITIAL_LIGHTS * 16);
         this.lightUploadedCount=0;
         this.maxLocalLights = 4096;
@@ -862,7 +880,10 @@ export class Renderer {
             }
             releaseInstanceSlots(this,b);
             b.items = g.items;
-            for(let i=0;i<count;i++)slots.set(b.items[i].actant.transform,{b,i});
+            for(let i=0;i<count;i++){
+                const transform=instanceTransform(b.items[i]);
+                slots.set(transform,{b,i,next:slots.get(transform)});
+            }
             b.retainInstances=reusable;
             b.lightmapped=g.lightmapped;
             if(b.lightmapped&&g.material.instanceAtlas&&!b.atlasBuffer){
@@ -965,7 +986,7 @@ export class Renderer {
                 const i=full?k:order[k];
                 if(last>=0&&i!==last+1)flush(last+1);
                 last=i;checked++;
-                const c = b.items[i], t = c.actant.transform, m = t.update();
+                const c = b.items[i], t = instanceTransform(c), m = t.update();
                 if(t.presenting)presented.add(t);
                 if (b.versions[i] === t.version) {
                     if(lightingChanged)writeLightmapChart(c,m,b.atlasData,i*4);
@@ -1069,7 +1090,7 @@ export class Renderer {
                     return false;
                 } // never use partial demand
                 const j=i*INSTANCE_FLOATS,d=b.data,x=d[j+INSTANCE.x]-eye[16],y=d[j+INSTANCE.y]-eye[17],z=d[j+INSTANCE.z]-eye[18];
-                const r=b.mesh.skinAsset?b.mesh.radius*skinWorldScale(b.items[i].actant.transform.update()):d[j+INSTANCE.radius];
+                const r=b.mesh.skinAsset?b.mesh.radius*skinWorldScale(instanceTransform(b.items[i]).update()):d[j+INSTANCE.radius];
                 // Skinning.prepare has updated the current pose bound.
                 if(!Number.isFinite(r)||r<0||!Number.isFinite(x+y+z+scale)||scale<=0){pixels=Infinity;break;}
                 const depth=-(x*view[2]+y*view[6]+z*view[10]);
@@ -1104,13 +1125,22 @@ export class Renderer {
         this.resources.release(old);
     }
     updateCamera(camera, timing=null, upload=true) {
-        const c = camera.getComponent('camera'), m = camera.transform.update(), eye = [m[12], m[13], m[14]], target = cameraViewTarget(camera,m);
-        lookAt(eye, target, [0, 1, 0], this.view);
+        const c = camera.getComponent('camera');
+        const m = camera.transform.update();
+        const eye = this._eyeScratch;
+        eye[0] = m[12];
+        eye[1] = m[13];
+        eye[2] = m[14];
+        const target = cameraViewTarget(camera, m);
+        lookAt(eye, target, this._upScratch, this.view);
         perspective((c.fov ?? 60) * Math.PI / 180, this.width / this.height, c.near ?? .1, c.far ?? 1000, this.proj);
         multiply(this.proj, this.view, this.vp);
         const f = this.cameraF;
         f.set(this.vp, 0);
-        f.set([...eye, Number(!!this.lod?.debug)], 16);
+        f[16] = eye[0];
+        f[17] = eye[1];
+        f[18] = eye[2];
+        f[19] = Number(!!this.lod?.debug);
         const planes=frustumPlanes(this.vp, f.subarray(20, 44));
         f.fill(0, 44, 60);
         const weather=this.environment.weather?.frame,ambientScale=weather?.ambientScale??1;
@@ -1118,7 +1148,10 @@ export class Renderer {
         const cycle=atmosphere?.enabled&&atmosphere.cycleEnabled
             ?dayNightSun(atmosphere,timing?.time??this.lastGameTime??0,this.cycleSun):null;
         const ambient=this.environment.ambient;
-        f.set(ambient.color.map(x=>x*ambient.intensity*ambientScale),52);
+        const ambientIntensity = ambient.intensity * ambientScale;
+        f[52] = ambient.color[0] * ambientIntensity;
+        f[53] = ambient.color[1] * ambientIntensity;
+        f[54] = ambient.color[2] * ambientIntensity;
         this.shadows.begin(target, c.far ?? 1000,{eye,view:this.view,proj:this.proj,near:c.near??.1,far:c.far??1000});
         const bakeStart=this.directBake?performance.now():0,bake=this.directBake?directBakeState(this,this.directBake):null;
         this.shadows.staticCasters=bake?.staticCasters??null;

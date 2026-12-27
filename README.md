@@ -6,7 +6,7 @@ Build 3D browser games and interactive websites with **JavaScript, WebGPU and WG
 
 [Quick start](#quick-start) · [First scene in JavaScript](#first-scene-in-javascript) · [Editor guide](docs/EDITOR.md) · [API](docs/API.md) · [Performance test](#webgpu-occlusion-test) · [Changelog](CHANGELOG.md)
 
-**0.10.152 · Pre-1.0** · No npm packages to install for the core build.
+**0.10.155 · Pre-1.0** · No npm packages to install for the core build.
 
 **Optional network play.** Script bindings support shared, client and server authority. The [network guide](src/manual.md#network-authority) covers client exports, the headless Node host, binary WebSocket sessions and prediction.
 
@@ -71,6 +71,22 @@ window.addEventListener('pagehide', () => { void game.dispose(); }, { once: true
 ```
 
 Open [your first scene](http://127.0.0.1:8918/lab/hello.html). To change the cube color, edit the cube’s `color` array in `lab/procedural-source.js` and reload the page. See the [programming manual](src/manual.md) for scene documents, components and gameplay scripts.
+
+## Animate an imported GLB
+
+Drop the GLB into the scene. Its bones are Actants, so you can parent a prop to a hand or attach a script to a mesh. Select the root to choose and preview a clip in the `animator` component. The [editor guide](docs/EDITOR.md#glb-import-hierarchy) covers the hierarchy and material links.
+
+For a model with at least two clips, a script on its root can switch to the second clip with a 200 ms crossfade.
+
+```js
+onInitialize() {
+    this.actant.updateComponent('animator', {
+        clip: 1, playing: true, loop: true, speed: 1, fadeDuration: 0.2
+    });
+}
+```
+
+The scene stores a zero-based clip index. At runtime, `this.actant.getComponent('animator').clipIndex` gives that index and `.clip` gives the compiled clip for the active rig. Existing scenes with `node.model` still load.
 
 ## WebGPU occlusion test
 

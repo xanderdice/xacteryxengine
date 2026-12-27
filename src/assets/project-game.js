@@ -141,7 +141,10 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
     }
 
     function needsPoseInterpolation(document){
-        const hasRig=node=>node.model&&resources.assets.get(node.model.asset)?.animators?.length;
+        const hasRig=node=>{
+            const asset=node.model?.asset??node.components?.animator?.asset;
+            return asset&&resources.assets.get(asset)?.animators?.length;
+        };
         if(Object.values(document.entities).some(hasRig))return true;
         if(prefabs.some(([,doc])=>doc.nodes.some(hasRig)))return true;
         for(const doc of deferredDocuments.values()){
@@ -252,7 +255,10 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
             }
         }
         await load(manifest.startScene);
-        return {engine,manifest,load,dispose,play,pause,step,presentation,waitForPresentation,get running(){return isRunning();},
+        return {
+            engine, manifest, load, dispose, play, pause, step, presentation, waitForPresentation,
+            get running() { return isRunning(); },
+            get closed() { return disposed || !!pending || !worker || worker.closed || !!engine.disposed || !!engine.deviceLoss; },
             get inspectorTargets(){return worker&&!worker.closed&&!pending&&!disposed?worker.client.targets.map(({guid,name})=>({guid,name})):[];},
             inspectActant(guid){if(!worker||pending||disposed)throw Error('Worker inspector unavailable');return worker.inspectActant(guid);},
             setScriptAttribute(guid,asset,key,value){return requireWorker().setScriptAttribute(guid,asset,key,value);},

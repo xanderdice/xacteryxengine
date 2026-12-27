@@ -3,7 +3,7 @@ export {rasterDimensions} from './raster.js';
 import {RGBA_BAND_BYTES,rgbaUploadBandBytes} from './texture-transfer.js';
 import {packVertices} from '../gpu/vertex-layout.js';
 import {registerGLBSourceActant} from './glb-identity.js';
-import {parseGLB,readGLBInput,viewRange,viewBytes,glbViewRanges,accessorViews,withGLBViews,accessor,mirrorTrackX,nodeMatrix,prepareGLBSkinsAsync} from './glb-data.js';
+import {parseGLB,readGLBInput,viewRange,viewBytes,glbViewRanges,accessorViews,withGLBViews,accessor,mirrorTrackX,nodeMatrix,prepareGLBSkinsAsync,glbPrimitiveLayout} from './glb-data.js';
 export {parseGLB,viewBytes,accessor,nodeMatrix,prepareGLBSkins,loadGLBAnimationClips} from './glb-data.js';
 import {readGLBLightmapPackage} from './glb-lightmap-package.js';
 import {validateGLBLightmaps,applyGLBLightmaps,installGLBLightmapLayouts,prepareRegionalGLBLightmaps,matchesGLBLightmapPlacement} from './glb-lightmaps.js';
@@ -489,6 +489,7 @@ async function importGLB(engine,input,{
     weatherExposure=0,
     materialOverrides=null,
     prepareImport=null,
+    sceneAnimation=false,
     textureCache=null,
     forceCompression=false,
     maxInputBytes=engine.renderer.resourcePolicy?.streamingSourceBudget()??64*1048576
@@ -514,7 +515,7 @@ async function importGLB(engine,input,{
     await work.checkpoint();
     const scene=j.scenes?.[j.scene??0];
     if(!scene)throw Error('GLB sin escena');
-    const prepared=await prepareGLBSkinsAsync(asset,scene,{strict,releaseRawTracks:true},work);
+    const prepared=await prepareGLBSkinsAsync(asset,scene,{strict,releaseRawTracks:true,sceneAnimation},work);
     const {rigs,order,animations,compatibility,morphNodes}=work.run('rigMetadata',()=>{
         // TRS import arrays were released clip by clip. Morph nodes retain
         // their original tracks; model metadata needs neither list.
@@ -576,7 +577,7 @@ async function importGLB(engine,input,{
     if(compatibility.ignoredNodeChannels)warnings.push(`Canales TRS fuera del esqueleto omitidos: ${compatibility.ignoredNodeChannels}`);
     if(compatibility.frozenRigidMeshes)warnings.push(`Mallas rígidas animadas conservadas en pose base: ${compatibility.frozenRigidMeshes}`);
     if(compatibility.omittedClips)warnings.push(`Clips sin canales esqueléticos compatibles omitidos: ${compatibility.omittedClips}`);
-    if(rigs.size&&!r.skinning)throw Error('GLB skin requiere GPU Skinning');
+    if((skinData.size||morphNodes.size)&&!r.skinning)throw Error('GLB skin requiere GPU Skinning');
     async function texture(info,colorSpace,normal=false){
         if(!info)return undefined;
         const {texture:t,index,image:im}=glbTextureSource(asset,info,{metadataOnly:true}),key=`${index}:${colorSpace}:${normal}`;
@@ -861,6 +862,7 @@ async function importGLB(engine,input,{
             rigs,
             animations,
             morphNodes:morphDescriptors,
+            layout:glbPrimitiveLayout(j,order),
             compatibility,
             warnings,
             materials,
