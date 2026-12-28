@@ -1,4 +1,3 @@
-import {registerGLBSourceActant} from '../../../src/assets/glb-identity.js';
 import {createAnimationRig} from '../../../src/animation/pose.js';
 import {World} from '../../../src/core/world.js';
 import {serializeScene,sceneLimits} from '../../../src/core/scene.js';
@@ -14,11 +13,8 @@ const topologyProbe='asset-00000000-0000-0000-0000-000000000105';
 const visualTopologyProbe='asset-00000000-0000-0000-0000-000000000106';
 const prefabProbe='asset-00000000-0000-0000-0000-000000000107';
 const prefabMotion='asset-00000000-0000-0000-0000-000000000108';
-const nativeSpawnProbe='asset-00000000-0000-0000-0000-000000000112';
-const streamingProbe='asset-00000000-0000-0000-0000-000000000116';
-const streamingPrefab='asset-00000000-0000-0000-0000-000000000117';
-const nativePrefabId='asset-00000000-0000-0000-0000-000000000113';
-const nativeRetirementProbe='asset-00000000-0000-0000-0000-000000000111';
+const animatedSpawnProbe='asset-00000000-0000-0000-0000-000000000112';
+const animatedPrefabId='asset-00000000-0000-0000-0000-000000000113';
 const prefabIds={A:'asset-00000000-0000-0000-0000-000000000109',B:'asset-00000000-0000-0000-0000-000000000110'};
 const binding=(asset,attributes)=>({bindings:[{asset,enabled:true,attributes}]});
 // An authored v2 scene, produced by the production codec, with persistent GUIDs,
@@ -185,44 +181,22 @@ export function registerSimulationScripts(scripts){
             if(clock.fixedFrame===5){this.second.destroy();this.third.destroy();}
         }
     }
-    class NativeRetirementProbe extends Script{
-        onUpdate(){
-            const {world,clock}=this.engine;
-            const id=({1:'worker-glb-a',3:'worker-glb-disabled',5:'worker-glb-b'})[clock.fixedFrame];
-            if(id){const root=world.guids.get(id);if(this.attributes.partial)[...root.children][0].destroy();else root.destroy();}
-        }
-    }
-    class NativeSpawnProbe extends Script{
+    class AnimatedSpawnProbe extends Script{
         onUpdate(){
             const {scenes}=this.engine;
-            if(!scenes.requestPrefab(nativePrefabId))return;
+            if(!scenes.requestPrefab(animatedPrefabId))return;
             this.step=(this.step??0)+1;
-            const spawn=name=>{const a=scenes.instantiatePrefab(nativePrefabId);a.name=name;return a;};
+            const spawn=name=>{const a=scenes.instantiatePrefab(animatedPrefabId);a.name=name;return a;};
             switch(this.step){
-                case 1:this.a=spawn('Native A');break;
-                case 2:this.b=spawn('Native B');this.b.transform.setPosition(4,0,3);break;
+                case 1:this.a=spawn('Animated A');break;
+                case 2:this.b=spawn('Animated B');this.b.transform.setPosition(4,0,3);break;
                 case 3:this.a.destroy();break;
-                case 4:this.a=spawn('Native A');break;
+                case 4:this.a=spawn('Animated A');break;
                 case 5:this.a.destroy();this.b.destroy();break;
             }
         }
     }
-    class StreamingProbe extends Script{
-        onUpdate(){
-            const {scenes,world}=this.engine;
-            if(!scenes.requestPrefab(streamingPrefab))return;
-            const camera=world.guids.get('stream-camera');
-            switch(this.phase=(this.phase??0)+1){
-                case 1:this.instance=scenes.instantiatePrefab(streamingPrefab);break;
-                case 16:camera.transform.setPosition(5000,8,5000);break;
-                case 18:camera.transform.setPosition(16,8,16);break;
-                case 34:this.instance.destroy();break;
-            }
-        }
-    }
-    scripts.register(streamingProbe,StreamingProbe);
-    scripts.register(nativeSpawnProbe,NativeSpawnProbe);
-    scripts.register(nativeRetirementProbe,NativeRetirementProbe);
+    scripts.register(animatedSpawnProbe,AnimatedSpawnProbe);
     scripts.register(prefabMotion,Spawned);scripts.register(prefabProbe,PrefabProbe);
     scripts.register(visualTopologyProbe,VisualTopologyProbe);
     scripts.register(topologyProbe,TopologyProbe);
@@ -284,63 +258,33 @@ export function makeWorkerPrefabScene(catalog=false){
     return scene;
 }
 
-// The same catalog workload beside authored native models. Preserve the GLB
-// scene's group transform so the existing exact pose/morph oracle is reusable.
-export function makeWorkerMixedPrefabScene(){
-    const scene=makeWorkerPrefabScene(true),native=makeWorkerMorphScene();
-    native.entities[native.root].parent=scene.root;
-    scene.entities[scene.root].children.push(native.root);
-    Object.assign(scene.entities,native.entities);
-    return scene;
-}
-
-
-export function makeWorkerNativeRetirementScene(partial=false){
-    const scene=makeWorkerVisualScene(),native=makeWorkerMorphScene();
-    native.entities[native.root].parent=scene.root;
-    scene.entities[scene.root].children.push(native.root);
-    Object.assign(scene.entities,native.entities);
-    scene.entities[scene.root].components.script={enabled:true,...binding(nativeRetirementProbe,{partial})};
-    return scene;
-}
-
-export function makeWorkerNativeSpawnScene(){
+export function makeWorkerAnimatedSpawnScene(){
     const scene=makeWorkerVisualScene();
-    scene.entities[scene.root].components.script={enabled:true,...binding(nativeSpawnProbe,{})};
+    scene.entities[scene.root].components.script={enabled:true,...binding(animatedSpawnProbe,{})};
     return scene;
 }
-export function makeWorkerNativePrefabCatalog(){
-    return [[nativePrefabId,{version:1,coordinates:'LH-Y-up-Z-forward',origin:[0,0,0],nodes:[{parent:-1,name:'Native prefab',enabled:true,transform:{position:[2,0,3],rotation:[0,.15,0],scale:[1,1,1]},components:[],model:{asset:'robot',clip:1}}]}]];
-}
-
-export function makeWorkerStreamingScene(){
-    const world=new World(),root=world.createActant('Streaming scene',true,{guid:'stream-scene'}),camera=world.createActant('Streaming camera',true,{guid:'stream-camera'});
-    root.addChild(camera);camera.transform.setPosition(16,8,16);camera.addComponent('camera',{far:70,fov:60,target:[64,0,64]});root.addComponent('script',binding(streamingProbe,{}));
-    return {scene:serializeScene(root,{format:'entities'}),id:streamingPrefab,document:{version:1,coordinates:'LH-Y-up-Z-forward',origin:[0,0,0],nodes:[{parent:-1,name:'Streamed world',enabled:true,transform:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]},components:[],model:{asset:'stream-world'}}]}};
+export function makeWorkerAnimatedPrefabCatalog(){
+    const transform = {position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1]};
+    return [[animatedPrefabId, {
+        version: 1, coordinates: 'LH-Y-up-Z-forward', origin: [0, 0, 0],
+        nodes: [
+            {parent: -1, name: 'Robot', enabled: true, transform, components: [
+                {type: 'animator', data: {enabled: true, asset: 'robot', clip: 1}}
+            ]},
+            {parent: 0, name: 'Skin', enabled: true, transform, glbNode: 8, components: [
+                {type: 'render', data: robotRender()}
+            ]}
+        ]
+    }]];
 }
 
 // Trusted fixture: initialize one detached GLB rig, then publish poses using
 // the production snapshot layout. No GLB geometry or GPU resources cross.
-export function configureSimulation(engine,{rig,clipIndex,identityModels,modelRootGuid}){
+export function configureSimulation(engine,{rig,clipIndex}){
     const {skeleton,clips}=createAnimationRig(rig),clip=clips[clipIndex];
     if(!clip)throw Error('Missing diagnostic clip');
     const {world,animation,physics,scripts}=engine;
-    if(identityModels){
-        const actants=identityModels.map(({rootGuid,seek})=>{
-            const root=world.createActant('Model',true,{guid:rootGuid});
-            registerGLBSourceActant(root,root,'root');
-            const actor=world.createActant('Rig');root.addChild(actor);
-            registerGLBSourceActant(root,actor,'skin:0');
-            actor.addComponent('animator',{skeleton,clip,loop:false,playing:false,seek});
-            return actor;
-        });
-        return {actants,poseActants:actants};
-    }
     const actor=world.createActant('Imported rig'),hand=world.createActant('Attachment');
-    if(modelRootGuid!==undefined){
-        const root=world.createActant('Model',true,{guid:modelRootGuid});
-        registerGLBSourceActant(root,root,'root');root.addChild(actor);registerGLBSourceActant(root,actor,'skin:0');
-    }
     actor.addChild(hand);hand.addComponent('collider',{type:'sphere',radius:.08,layer:2});
     const attachments=Array(skeleton.jointCount).fill(null);attachments[4]=hand;
     actor.addComponent('animator',{skeleton,clip,loop:false,attachments,updateHz:5});
@@ -356,15 +300,33 @@ export function configureSimulation(engine,{rig,clipIndex,identityModels,modelRo
     return {actants:[actor,hand],poseActants:[actor],metrics:()=>({calls,rayMisses,time:animation.getSampleTime(actor)})};
 }
 
-// Two independent authored instances of the same imported native asset and
-// one disabled instance. No user project, extra codec or executable asset.
-export function makeWorkerAuthoredGLBScene(){
-    const root='worker-glb-scene',ids=['worker-glb-a','worker-glb-b','worker-glb-disabled'];
-    const node=(id,parent,children,position,enabled=true)=>({resource_id:id,name:id,parent,children,enabled,position,rotation:[0,.15,0],scale:[1,1,1],components:{}});
-    return {version:2,coordinates:'LH-Y-up-Z-forward',origin:[0,0,0],root,entities:{
-        [root]:node(root,null,ids,[2,0,3]),
-        ...Object.fromEntries(ids.map((id,i)=>[id,{...node(id,root,[],[i*2,0,0],i!==2),model:{asset:'robot',clip:i===0?0:1}}]))
-    }};
+function robotRender() {
+    return {enabled: true, mesh: 'robot:mesh:0', material: 'robot:material:0', mobility: 'dynamic'};
+}
+
+export function robotAssets(asset) {
+    return new Map([
+        ['robot', asset],
+        ['robot:mesh:0', asset.primitives[0]],
+        ['robot:material:0', asset.materials[0]]
+    ]);
+}
+
+export function makeWorkerAuthoredGLBScene() {
+    const root = 'worker-glb-scene', ids = ['worker-glb-a', 'worker-glb-b', 'worker-glb-disabled'];
+    const node = (id, parent, children, position, enabled = true) => ({
+        resource_id: id, name: id, parent, children, enabled, position, rotation: [0, .15, 0], scale: [1, 1, 1], components: {}
+    });
+    const entities = {[root]: node(root, null, ids, [2, 0, 3])};
+    for (const [i, id] of ids.entries()) {
+        const skin = id + '-skin';
+        const actor = entities[id] = node(id, root, [skin], [i * 2, 0, 0], i !== 2);
+        actor.components.animator = {asset: 'robot', enabled: true, clip: i === 0 ? 0 : 1};
+        const render = entities[skin] = node(skin, id, [], [0, 0, 0]);
+        render.glbNode = 8;
+        render.components.render = robotRender();
+    }
+    return {version: 2, coordinates: 'LH-Y-up-Z-forward', origin: [0, 0, 0], root, entities};
 }
 
 // Real authored player/camera, including a slower script on its descendant.
@@ -378,8 +340,8 @@ export function makeWorkerInputScene(){
 
 export function makeWorkerMorphScene(){
     const scene=makeWorkerAuthoredGLBScene();
-    scene.entities['worker-glb-a'].model.clip=1;
-    scene.entities['worker-glb-b'].model.clip=2;
+    scene.entities['worker-glb-a'].components.animator.clip=1;
+    scene.entities['worker-glb-b'].components.animator.clip=2;
     return scene;
 }
 
@@ -392,12 +354,13 @@ export function makeWorkerSessionScene(){
     return scene;
 }
 
-// Same authored player scene, with a moving native model, a second active
+// Same authored player scene, with a moving animated Actant, a second active
 // instance with independent morph/clip state, and an inactive instance.
 export function makeWorkerAnimatedSessionScene(){
     const scene=makeWorkerSessionScene(),models=makeWorkerMorphScene();
     for(const id of models.entities[models.root].children){
         const parent=id==='worker-glb-a'?'worker-npc':scene.root;
+        for (const child of models.entities[id].children) scene.entities[child] = models.entities[child];
         scene.entities[id]={...models.entities[id],parent};scene.entities[parent].children.push(id);
     }
     return scene;
@@ -457,7 +420,7 @@ export function makeWorkerScalabilityScene(count,variant,{modelNodes=0,joints=0,
     entities[floor]=node(floor,root,[0,-.25,0],[100,.5,100],{render,...(variant==='physics'?{collider:{enabled:true,type:'box',halfExtents:[.5,.5,.5]}}:{})});
     let animated=0;
     if(variant==='animated'){
-        if(![modelNodes,joints,morphWeights,clips].every(Number.isInteger)||modelNodes<1||joints<1||morphWeights<0||clips<2)throw Error('Invalid scalability GLB layout');
+        if(![modelNodes,joints,morphWeights,clips].every(Number.isInteger)||modelNodes<2||joints<1||morphWeights<0||clips<2)throw Error('Invalid scalability GLB layout');
         animated=Math.floor((count-3)/modelNodes);
         // These limits are enforced by the existing Worker deformation layout.
         // Do not reduce the requested count or silently replace an over-budget rig.
@@ -466,10 +429,22 @@ export function makeWorkerScalabilityScene(count,variant,{modelNodes=0,joints=0,
     const rigid=count-3-animated*modelNodes,actors=animated+rigid,side=Math.ceil(Math.sqrt(actors));
     for(let i=0;i<actors;i++){
         const id='scale-'+i,position=[(i%side-(side-1)/2)*1.2,.6, (Math.floor(i/side)-(side-1)/2)*1.2];
-        const native=i<animated;
-        const components=native?{}:{render,...(variant==='physics'?{collider:{enabled:true,type:'box',halfExtents:[.5,.5,.5]},rigidbody:{enabled:true,type:'dynamic',mass:1,allowSleep:false}}:{})};
-        entities[id]=node(id,root,position,native?[1,1,1]:[.45,.45,.45],components);
-        if(native)entities[id].model={asset:'robot',clip:1+i%(clips-1)};
+        const hasRig = i < animated;
+        const components=hasRig?{}:{render,...(variant==='physics'?{collider:{enabled:true,type:'box',halfExtents:[.5,.5,.5]},rigidbody:{enabled:true,type:'dynamic',mass:1,allowSleep:false}}:{})};
+        entities[id]=node(id,root,position,hasRig?[1,1,1]:[.45,.45,.45],components);
+        if (hasRig) {
+            for (let joint = 0; joint < modelNodes - 2; joint++) {
+                const child = id + '-bone-' + joint;
+                entities[id].children.push(child);
+                entities[child] = node(child, id, [0, 0, 0], [1, 1, 1], {});
+                entities[child].glbNode = joint;
+            }
+            const skin = id + '-skin';
+            entities[id].components.animator = {enabled: true, asset: 'robot', clip: 1 + i % (clips - 1)};
+            entities[id].children.push(skin);
+            entities[skin] = node(skin, id, [0, 0, 0], [1, 1, 1], {render: robotRender()});
+            entities[skin].glbNode = 8;
+        }
         children.push(id);
     }
     return {status:'ready',count,variant,animated,rigid,dynamicBodies:variant==='physics'?rigid:0,modelNodes:variant==='animated'?modelNodes:0,joints:animated*joints,morphWeights:animated*morphWeights,

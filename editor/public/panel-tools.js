@@ -27,7 +27,7 @@ export function hierarchyItems(doc,query,fields,collapsed,scriptNames,smart=true
 // The existing primary icon identifies authored effects, even when disabled.
 export function setHierarchyLabel(button,node){
     const c=node.components,fx=Object.hasOwn(c,'particleSystem')||Object.hasOwn(c,'volumeEffect');
-    button.dataset.icon=fx?'fx':(c.animator||node.model)?'mesh':c.camera?'camera':c.light?'light':c.render?'box':'group';
+    button.dataset.icon=fx?'fx':c.animator?'mesh':c.camera?'camera':c.lightProbe?'sphere':c.light?'light':c.render?'box':'group';
     button.textContent=node.name;
     button.title=fx?(Object.hasOwn(c,'particleSystem')?(Object.hasOwn(c,'volumeEffect')?'particleSystem / volumeEffect':'particleSystem'):'volumeEffect'):'';
 }
@@ -57,6 +57,7 @@ export function primitiveRecipe(type){
         const light = {...createSceneComponent('light'), type, intensity:directional ? 3 : 12, castShadows:directional};
         return {name:type + ' light', components:{light}};
     }
+    if(type==='lightProbe')return {name:'Light Probe',components:{lightProbe:createSceneComponent('lightProbe')}};
     if (['camera','audioSource','audioListener'].includes(type)) {
         return {name:type === 'camera' ? 'Camera' : type, components:{[type]:createSceneComponent(type)}};
     }

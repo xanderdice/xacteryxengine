@@ -4,8 +4,8 @@ import {retargetAnimationClip,retargetOptionsKey} from '../animation/retarget.js
 import {createGraphMotionController} from '../animation/graph-motion.js';
 import {BlendTreeController} from '../animation/blend-tree.js';
 import {AnimationController} from '../animation/state-machine.js';
-import {createJointPlan,getAnimationRigDefinition} from '../animation/pose.js';
-import {instantiateGLBNodes,applyGLBClip,registerGLBSimulationDefinition,registerSceneGLB} from './glb-instance-nodes.js';
+import {createJointPlan} from '../animation/pose.js';
+import {instantiateGLBNodes,applyGLBClip,registerSceneGLB} from './glb-instance-nodes.js';
 import {MorphState} from '../animation/morph.js';
 
 export function releaseGLBResources(r, skinAssets, materials, staticMeshes, textureOwner, bakeOwner) {
@@ -23,7 +23,6 @@ export function releaseGLBResources(r, skinAssets, materials, staticMeshes, text
     }
 }
 
-export {getGLBSimulationDefinition} from './glb-instance-nodes.js';
 // One immutable import blueprint, per-instance scene graph and animation state.
 // GPU assets/materials outlive any one instance, including the original.
 export function createGLBInstances(engine, source, shared){
@@ -40,7 +39,12 @@ export function createGLBInstances(engine, source, shared){
  const dependencies=new Map();for(const d of nodes)if(d.render?.asset){const {actor,asset}=d.render;let used=dependencies.get(actor);if(!used)dependencies.set(actor,used=new Set());for(const level of [asset,...(asset.levels??[])])for(const j of level.usedJoints??Array.from({length:nodes[actor].animator.skeleton.jointCount},(_,i)=>i))used.add(j);}
  const jointPlans=new Map([...dependencies].map(([actor,used])=>[actor,createJointPlan(nodes[actor].animator.skeleton,used)]));
  const actorIds=new Map([...source.actors].map(([key,e])=>[key,ids.get(e)]));
- const morphInfo=new Map([...source.morphStates].map(([node,state])=>[node,{defaults:state.defaults,names:state.names,tracks:state.tracks,name:morphNodes.get(node).name}]));
+ const morphInfo = new Map();
+ for (const [node, state] of source.morphStates) {
+     const {name, key} = morphNodes.get(node);
+     const rig = typeof key === 'number' ? 'skin:' + key : key;
+     morphInfo.set(node, {defaults: state.defaults, names: state.names, tracks: state.tracks, name, rig});
+ }
  // Descriptors never point to the template's per-instance skin or weights.
  const sceneRigs=new Map(),sceneMeshes=new Map();
  for(const [key,rig] of rigs)sceneRigs.set(typeof key==='number'?'skin:'+key:key,rig);
@@ -53,29 +57,22 @@ export function createGLBInstances(engine, source, shared){
      return descriptor;
  });
  let sceneUsers=0;
+ // A shared primitive can occupy different atlas rectangles at different nodes.
+ const charts = new Map();
+ for (const [key, actor] of shared.bakeActants ?? []) {
+     const render = actor.getComponent('render');
+     if (!render?.lightmapChart) continue;
+     let receivers = charts.get(render.mesh);
+     if (!receivers) charts.set(render.mesh, receivers = new Map());
+     const node = Number(key.split(':')[0]);
+     receivers.set(node, render.lightmapChart);
+ }
  const sceneData={
+     charts,
      rigs:sceneRigs,meshes:sceneMeshes,morphs:morphInfo,
      acquire(){sceneUsers++;},
      release(){if(--sceneUsers===0&&!roots.size)dispose();}
  };
- function describeRig(rig){
-     const definition=getAnimationRigDefinition(rig.skeleton,rig.clips);
-     if(rig.map)definition.sourceNodes=Array.from(rig.map.keys());
-     return definition;
- }
- function simulationDefinition({morph=false}={}){
-  if(morphInfo.size&&!morph||nodes.some(d=>d.stream?.config.lightmap)||animations.some(a=>!Number.isInteger(a.sourceIndex)))throw Error('GLB simulation does not support morph, regional baked streaming or retargeted clips');
-  const definitions=[],rigByNode=new Map();
-  for(const [key,i] of actorIds){const rig=rigs.get(key);rigByNode.set(i,definitions.length);definitions.push(describeRig(rig));}
-  const morphs=[...morphInfo].map(([node,m])=>{
-   const key=morphNodes.get(node).key,rig=rigs.get(key),actor=actorIds.get(key);
-   return {key:`node:${node}`,actor,defaults:m.defaults.slice(),names:[...m.names],tracks:[...m.tracks].map(([clip,t])=>[rig.clips.indexOf(clip),{width:t.width,interpolation:t.interpolation,times:t.times.slice(),values:t.values.slice()}])};
-  });
-  const motion=rigs.get('motion');
-  const deformations=Array.from(sceneMeshes.values(),({index,node,rig,hasMorphs})=>({index,node,rig,hasMorphs}));
-  return {...(motion?{motion:describeRig(motion)}:{}),
-      ...(deformations.length?{deformations}:{}),nodes:nodes.map(({name,parent,sourceKey,matrix,position,rotation,scale},i)=>({name,parent,sourceKey,matrix:matrix?.slice(),position:position.slice(),rotation:rotation.slice(),scale:scale.slice(),...(rigByNode.has(i)?{rig:rigByNode.get(i)}:{})})),rigs:definitions,animations:metadata.map(a=>({...a})),...(morphs.length?{morphs}:{})};
- }
  let metadata=Object.freeze(animations.map(a=>Object.freeze({name:a.name,duration:a.duration,sourceIndex:a.sourceIndex})));
  const resolve=clip=>{const index=typeof clip==='string'?animations.findIndex(a=>a.name===clip):clip;if(!Number.isInteger(index)||!animations[index]||typeof clip==='string'&&animations.filter(a=>a.name===clip).length!==1)throw Error('Unknown or ambiguous GLB clip: '+clip);return index;};
  let retargetCache=new WeakMap();
@@ -89,7 +86,10 @@ export function createGLBInstances(engine, source, shared){
    // No live instance can use the import blueprint now. Public metadata and
    // mesh/material lists keep their existing post-destroy contract.
    nodes.length=0;needed.clear();jointPlans.clear();actorIds.clear();morphInfo.clear();
-   sceneRigs.clear();sceneMeshes.clear();primitives.length=0;
+   charts.clear();
+   sceneRigs.clear();
+   sceneMeshes.clear();
+   primitives.length = 0;
    rigs.clear();morphNodes.clear();meshCache.clear();skinAssets.clear();materials.clear();retargetCache=null;
   }
  }
@@ -125,7 +125,6 @@ export function createGLBInstances(engine, source, shared){
    },
    destroy(){root.destroy();},
    lodReady:Promise.all(meshes.map(m=>m.lodReady??[]))};
-  registerGLBSimulationDefinition(model,simulationDefinition);
   registerSceneGLB(model,sceneData);
   return model;
  }

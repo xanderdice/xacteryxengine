@@ -294,7 +294,7 @@ export class World {
     toLocal(p) {return Array.from(p,(v,i)=>v-this.origin[i]);}
     toGlobal(p) {return Array.from(p,(v,i)=>v+this.origin[i]);}
     // Preserve the identity parents required by the local physics solver.
-    // Move each spatial branch once, including nested native model roots.
+    // Move each spatial branch once, including nested GLB hierarchies.
     originAnchors(sceneRoot){
         const anchors=new Set();
         const group=a=>a.transform.updateSimulation().every((v,i)=>v===(i%5===0?1:0))&&

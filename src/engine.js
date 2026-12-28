@@ -1,3 +1,4 @@
+import {sameSettingsValue} from './core/scene-manager.js';
 import {applyGeometryLOD} from './renderer/lod-quality.js';
 export {sceneSettings,sceneSettingsSchema,applySceneSettings} from './core/scene-settings.js';
 export {resolveGeometryLODProfile} from './renderer/lod-quality.js';
@@ -15,6 +16,7 @@ export { packMorph } from './renderer/morph.js';
 export { AnimationSystem, animationPresets } from './animation/animator.js';
 export { createSkeleton, createAnimationClip, samplePose, getSkeletonDefinition, getAnimationTracks } from './animation/pose.js';
 export { diffuseSH,bakeCube,cubeSampler } from './renderer/environment.js';
+import {bakeLightProbe as bakeProbeCapture} from './renderer/environment.js';
 export { fogPreset } from './renderer/fog.js';
 import {loadSplat} from './assets/splat-loader.js';
 import { loadGLB } from './assets/glb.js';
@@ -31,7 +33,7 @@ import {isConstrainedHardware} from './gpu/resource-policy.js';
 import { Input } from './core/input.js';
 export { Input } from './core/input.js';
 export { Gizmos } from './renderer/gizmos.js';
-export { serializeScene, instantiateScene, createWorkerScenePresentation, sceneNodeDocument, sceneComponentSchemas, sceneComponentOptions, sceneComponentDefaultValue, createSceneComponent, normalizeSceneComponentDefaults, sceneLimits, validateSceneComponent,validateSceneComponents,captureSceneComponent, sceneModelRoot, sceneActantCount, sceneModelAnimation, setSceneModelClip, controlSceneModelAnimation, seekSceneModelAnimation } from './core/scene.js';
+export { serializeScene, instantiateScene, createWorkerScenePresentation, sceneNodeDocument, sceneComponentSchemas, sceneComponentOptions, sceneComponentDefaultValue, createSceneComponent, normalizeSceneComponentDefaults, sceneLimits, validateSceneComponent,validateSceneComponents,captureSceneComponent, sceneActantCount } from './core/scene.js';
 import { inspectBakeLights, captureBakeDependencies, validateBakeDependencies } from './renderer/mobility.js';
 import { inspectBakeCoverage } from './renderer/material-policy.js';
 import { FrameDiagnostics } from './core/frame-diagnostics.js';
@@ -157,6 +159,7 @@ export class xactoraengine {
     get bakeQuality(){return this._bakeQuality??'balanced';}
     set bakeQuality(value){if(!BAKE_QUALITIES.includes(value))throw Error('Invalid bakeQuality');this._bakeQuality=value;}
     setDirectBake(config){return this.renderer.setDirectBake(config);}
+    bakeLightProbe(actant){return bakeProbeCapture(this.renderer,actant);}
     setEnvironmentProbes(probes,options){return this.renderer.environment.setProbes(probes,options);}
     inspectEnvironmentProbes(){return this.renderer.environment.inspectProbes();}
     inspectBakingLights(){return inspectBakeLights(this.world,this.bakingLights);}
@@ -182,7 +185,10 @@ export class xactoraengine {
         if(!session||session.closed||session.closing||session.systems?.scripts!==false||session.systems?.physics!==false)
             throw Error('Configuración gráfica requiere una sesión de autoría disponible');
         const previous=sceneSettings(before),next=sceneSettings(after),assets=session.settingsAssets;
-        if(JSON.stringify(previous.physics)!==JSON.stringify(next.physics))throw Error('Physics requires scene reload');
+        if (!sameSettingsValue(previous.physics, next.physics)) throw Error('Physics requires scene reload');
+        if (!sameSettingsValue(previous.lightmapping.bakedLightmaps, next.lightmapping.bakedLightmaps)) {
+            throw Error('Changing baked lightmaps requires scene reload');
+        }
         validateSceneSettingsAssets(next,assets);
         try{applyValidatedSceneSettings(this,next,assets);}
         catch(error){

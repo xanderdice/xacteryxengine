@@ -38,9 +38,9 @@ test('new component recipes use the same codec and do not share mutable defaults
 
 test('component menu offers only common valid additions on ordinary and imported Actants',()=>{
  const a={components:{light:{type:'point'}}},b={components:{camera:{}}};
- assert.ok(availableComponents([a]).includes('camera'));assert.ok(!availableComponents([a]).includes('cameraController'));assert.ok(!availableComponents([a,b]).includes('light'));assert.ok(!availableComponents([a,b]).includes('camera'));assert.ok(availableComponents([b]).includes('cameraController'));
- const imported={model:{asset},components:{}};
- assert.deepEqual(availableComponents([a,imported]),availableComponents([a]));
+ assert.ok(availableComponents([a]).includes('camera'));assert.ok(availableComponents([a]).includes('cameraController'));assert.ok(availableComponents([a,b]).includes('light'));assert.ok(availableComponents([a,b]).includes('camera'));assert.ok(availableComponents([b]).includes('cameraController'));
+ const imported = {glbNode: 0, components: {}};
+ assert.ok(availableComponents([a,imported]).includes('light'));
  assert.ok(availableComponents([{components:{animator:{asset}}}]).includes('render'));
  assert.ok(availableComponents([{components:{render:{}}}]).includes('animator'));
 assert.deepEqual(availableComponents([]),[]);
@@ -135,4 +135,15 @@ test('legacy Render migration follows implicit motion on the Actant and its pare
     assert.equal(render.lod, true);
     assert.equal(render.occluder, true);
     assert.equal(Object.hasOwn(render, 'impostor'), false);
+});
+
+test('add component menu exposes the complete engine schema, including uncommon components', () => {
+    const empty = {components: {}};
+    assert.deepEqual(availableComponents([empty]), Object.keys(sceneComponentSchemas));
+    const selected = [{components: {light: {}}}, {components: {}}];
+    assert.ok(availableComponents(selected).includes('light'));
+    assert.ok(availableComponents(selected).includes('cameraController'));
+    assert.ok(availableComponents(selected).includes('npc'));
+    assert.ok(availableComponents(selected).includes('audioListener'));
+    assert.ok(!availableComponents([{components: {light: {}}}]).includes('light'));
 });

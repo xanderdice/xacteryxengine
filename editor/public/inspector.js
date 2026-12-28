@@ -230,12 +230,9 @@ function scriptFields(parent,data,{commit,pick,scriptLabel,scriptSchema,sceneAct
             };
             labelControl(body, key, control);
         }
-        for(const [key,value] of Object.entries(binding.attributes).filter(([key]) => !Object.hasOwn(declared,key))){
+        for (const [key, value] of Object.entries(declared).length ? [] : Object.entries(binding.attributes)) {
             field(body,key,value,v=>change(list=>{list[i].attributes[key]=v;}));button(body,'− '+key,()=>change(list=>{delete list[i].attributes[key];}));
         }
-        const name=body.ownerDocument.createElement('input');name.placeholder='Nombre del atributo';name.maxLength=64;body.append(name);
-        const kind=selectControl(body.ownerDocument,[['number','Number'],['boolean','Boolean'],['string','String']]);body.append(kind);
-        button(body,'Añadir atributo',()=>change(list=>{const key=name.value;if(Object.hasOwn(list[i].attributes,key))throw Error('Atributo duplicado');Object.defineProperty(list[i].attributes,key,{value:kind.value==='number'?0:kind.value==='boolean'?false:'',enumerable:true,writable:true,configurable:true});}));
         if(i)button(body,'↑ Script',()=>change(list=>{[list[i-1],list[i]]=[list[i],list[i-1]];}));
         button(body,'Quitar script',()=>change(list=>{list.splice(i,1);}));
     }
@@ -246,7 +243,7 @@ function componentAction(parent,icon,label,type,run,disabled=false){
     b.onclick=event=>{event.preventDefault();event.stopPropagation();if(!b.disabled)run();};parent.append(b);return b;
 }
 export function availableComponents(nodes){
-    return nodes.length?Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>!Object.hasOwn(n.components,type)&&(type!=='cameraController'||Object.hasOwn(n.components,'camera')))):[];
+    return nodes.length ? Object.keys(sceneComponentSchemas).filter(type => !nodes.every(node => Object.hasOwn(node.components, type))) : [];
 }
 export function renderComponentAdd(parent,nodes,{add,paste,clipboardType}){
     if(!nodes.length)return;
@@ -282,7 +279,7 @@ async function animatorClips(body,component,edit,animatorInfo,previewClip){
     }
 }
 
-export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,scriptLabel,scriptSchema,sceneActants}){
+export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,bakeProbe,clearProbe,scriptLabel,scriptSchema,sceneActants}){
     const common=Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>Object.hasOwn(n.components,type)));
     for(const type of common){
         const components=nodes.map(n=>n.components[type]),body=componentSection(parent,type,true);
@@ -298,7 +295,7 @@ export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pic
             if(interior&&nodes[0].enabled&&components[0].enabled)button(body,t('Vista interior'),interior);
         }
         for(const f of componentFields(type,components)){
-            if(f.key==='enabled')continue;
+            if(f.key==='enabled'||type==='lightProbe'&&f.key==='bakeData')continue;
             const {key,kind,values,effective,hint,options,disabled,required} = f;
             const mixed = values.some(value => !same(value, values[0]));
             const unset = values.every(value => value === undefined);
@@ -314,6 +311,14 @@ export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pic
                 inlineProperty(labelControl(body,key,b),[b],{...state,label:key,clearLabel:'Quitar referencia',unsetLabel:'Sin referencia'});
                 if(reference==='material'&&!mixed&&inspectMaterial&&values[0]?.startsWith('asset-')&&!values[0].includes(':'))button(body,'Inspeccionar material',()=>inspectMaterial(values[0]));
             }else field(body,key,values[0],(v,axis)=>edit(type,key,v,axis),options,state);
+        }
+        if(type==='lightProbe'){
+            const note=body.ownerDocument.createElement('p');note.className='readonly';
+            note.textContent=components.every(c=>c.bakeData)?'Estado: Horneado':'Estado: Sin hornear';body.append(note);
+            if(nodes.length===1){
+                if(bakeProbe)button(body,'Hornear Light Probe',bakeProbe);
+                if(clearProbe)button(body,'Limpiar bake',clearProbe);
+            }
         }
         if(type==='render'&&nodes.length===1&&lodDiagnostic){
             const info=lodDiagnostic(nodes[0]);

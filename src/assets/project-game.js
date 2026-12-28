@@ -90,7 +90,8 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
         const document=structuredClone(source),retained=new Set(resources.loaded.keys());
         const rollback=()=>resources.releaseExcept(retained);
         try{
-            await resources.prepare(document,null,signal);signal.throwIfAborted();
+            await resources.prepare(document, null, signal, {prefab: true});
+            signal.throwIfAborted();
             const renderer=engine.renderer;
             if(renderer.resources?.bytes>renderer.resourcePolicy.plan?.trackedTarget)throw Error('Deferred prefab exceeds tracked GPU resource target');
             return {document,rollback};
@@ -141,15 +142,10 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
     }
 
     function needsPoseInterpolation(document){
-        const hasRig=node=>{
-            const asset=node.model?.asset??node.components?.animator?.asset;
-            return asset&&resources.assets.get(asset)?.animators?.length;
-        };
-        if(Object.values(document.entities).some(hasRig))return true;
-        if(prefabs.some(([,doc])=>doc.nodes.some(hasRig)))return true;
-        for(const doc of deferredDocuments.values()){
-            if(doc.nodes.some(node=>node.model))return true;
-        }
+        if (Object.values(document.entities).some(node => node.components.animator?.asset)) return true;
+        const animated = node => node.components.some(c => c.type === 'animator' && c.data.asset);
+        for (const [, doc] of prefabs) if (doc.nodes.some(animated)) return true;
+        for (const doc of deferredDocuments.values()) if (doc.nodes.some(animated)) return true;
         return false;
     }
 
@@ -159,6 +155,7 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
         if(!manifest.scenes.includes(name))throw Error('Scene not included in package');
         const abort=controller=new AbortController(),signal=abort.signal,previousWorker=worker,wasRunning=isRunning();
         let retained;
+        const replacements = [];
         pending=(async()=>{
             let document;
             try{
@@ -169,17 +166,23 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
                 const lodPolicy=sceneSettings(document.settings).rendering.geometryLOD;
                 resources.lodMode=source||lodProvider?lodPolicy.mode:'baked-only';
                 resources.lodProfile=resolveGeometryLODProfile(lodPolicy,engine.renderer.resourcePolicy?.plan);
-                await resources.prepare(document,previousWorker?{root:engine.root}:null,signal);signal.throwIfAborted();
+                await resources.prepare(document, previousWorker ? {root: engine.root} : null, signal, {replacements});
+                signal.throwIfAborted();
                 validateSimulationDocument(document);
                 const hasRigs=needsPoseInterpolation(document);
                 // The previous Worker must release its projections before a
                 // different scene can acquire the same persistent GUIDs.
-                if(worker){await worker.close();worker=null;}
+                if (worker) {
+                    await worker.close();
+                    worker = null;
+                }
+                resources.finishReplacements(replacements, true);
                 signal.throwIfAborted();
-                worker=await engine.openScene(document,{systems,assets:resources.assets,moduleURL:scriptModule,scriptEntries,remoteInput:true,interpolatePhysics:true,morph:true,interpolatePoses:hasRigs,remoteAudio:true,prefabs,...(deferredDocuments.size?{deferredPrefabs:prefabIds,preparePrefab}:{})});
+                worker=await engine.openScene(document,{systems,assets:resources.assets,moduleURL:scriptModule,scriptEntries,remoteInput:true,interpolatePhysics:true,interpolatePoses:hasRigs,remoteAudio:true,prefabs,...(deferredDocuments.size?{deferredPrefabs:prefabIds,preparePrefab}:{})});
                 if(!worker.camera||signal.aborted){await worker.close();worker=null;signal.throwIfAborted();throw Error('Scene requires an active camera');}
                 resources.releaseUnused(document,[prefabAssets]);return worker;
             }catch(error){
+                resources.finishReplacements(replacements, false);
                 if(retained){if(!worker)resources.releaseUnused({version:1,nodes:[]},[prefabAssets]);else if(worker===previousWorker)resources.releaseExcept(retained);}
                 throw error;
             }

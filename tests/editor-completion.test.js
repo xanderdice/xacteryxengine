@@ -15,7 +15,7 @@ test('preview recipe uses one common source; only KTX2 adds temporary unlit mate
      primitives:[{mesh:0,primitive:0,skinned:true,handle:id+':mesh:0',material:'matte'}]};
  const model=previewSource({id:'Rig.glb',assetId:id,clip:2},source,hierarchy);
  const preview=await model.source.readScene(),root=preview.entities[model.subject];
- assert.equal(root.model,undefined);
+ assert.equal(Object.hasOwn(root, 'model'), false);
  assert.equal(root.components.animator.asset,id);
  assert.equal(root.components.animator.clip,2);
  assert.equal(preview.entities[root.children[0]].components.render.mesh,id+':mesh:0');

@@ -24,7 +24,7 @@ function baselinePlan(previous,next,cursorId=null){
     for(const [guid,node] of Object.entries(a)){
         const candidate=b[guid];
         if(sameJSON(node,candidate))continue;
-        if(node.model||node.matrix||candidate.model||candidate.matrix)return {kind:'reload'};
+        if(node.matrix || candidate.matrix)return {kind:'reload'};
         const other=n=>({...Object.fromEntries(Object.entries(n).filter(([key])=>!poseKeys.includes(key)&&key!=='components')),components:Object.fromEntries(Object.entries(n.components).filter(([type])=>!effectTypes.includes(type)))});
         if(!sameJSON(other(node),other(candidate)))return {kind:'reload'};
         const patch=Object.fromEntries(poseKeys.filter(key=>!sameJSON(node[key],candidate[key])).map(key=>[key,candidate[key]]));

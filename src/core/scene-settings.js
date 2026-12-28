@@ -32,9 +32,27 @@ export const sceneSettingsSchema=freezeSchema({
     shadows:shadowFields,
     globalIllumination:giFields,
     volumetricLighting:volumeFields,
-    lightmapping:lightmappingFields
+    lightmapping: {
+        ...lightmappingFields,
+        bakedLightmaps: {value: {}, hidden: true}
+    }
 });
 const plain=v=>v&&Object.getPrototypeOf(v)===Object.prototype;
+function readBakedLightmaps(input) {
+    if (!plain(input)) throw Error('Invalid bakedLightmaps map');
+    const sources = new Set();
+    const result = {};
+    for (const packageId of Reflect.ownKeys(input)) {
+        const sourceId = input[packageId];
+        if (!assetIdValid(packageId) || !assetIdValid(sourceId) || packageId === sourceId || sources.has(sourceId)) {
+            throw Error('Invalid or duplicate bakedLightmaps association');
+        }
+        sources.add(sourceId);
+        result[packageId] = sourceId;
+    }
+    return result;
+}
+
 function read(schema,input,path){
     if(!plain(input)||Object.keys(input).some(k=>!Object.hasOwn(schema,k)))throw Error('Invalid scene settings '+path);
     if (schema === fogFields && input.processPreset && input.processPreset !== 'global' &&
@@ -48,6 +66,10 @@ function read(schema,input,path){
         const value=input[key]??d.value,name=path+'.'+key;
         if(Object.hasOwn(input,key)&&input[key]===null)throw Error('Invalid scene setting '+name);
         if(!Object.hasOwn(d,'value')){out[key]=read(d,input[key]??{},name);continue;}
+        if (d === sceneSettingsSchema.lightmapping.bakedLightmaps) {
+            out[key] = readBakedLightmaps(Object.hasOwn(input, key) ? input[key] : d.value);
+            continue;
+        }
         if(d.assetKind?value!==''&&!assetIdValid(value):!fieldValid(d,value))throw Error('Invalid scene setting '+name);
         out[key]=Array.isArray(value)?value.slice():value;
     }return out;
@@ -82,7 +104,17 @@ export function sceneSettings(input={}){
     if(l.source!=='asset'&&l.asset)throw Error('Unexpected independent IBL asset');
     return out;
 }
-export function validateSceneSettingsAssets(settings,assets){
+export function validateSceneSettingsAssets(settings, assets, paths = null) {
+    for (const [packageId, sourceId] of Object.entries(settings.lightmapping.bakedLightmaps)) {
+        if (paths) {
+            if (!/\.wglm$/i.test(paths.get(packageId)) || !/\.glb$/i.test(paths.get(sourceId))) {
+                throw Error('Expected a .wglm package and a .glb source');
+            }
+        } else if (assets?.get(sourceId)?.lightmapPackage !== packageId) {
+            throw Error('Missing baked lightmap package for ' + sourceId);
+        }
+    }
+    if (paths) return;
     const id=settings.environment.background.asset;
     if(id&&assets?.get(id)?.kind!=='environmentHDR')throw Error('Missing HDR environment asset '+id);
     if(id&&settings.environment.background.type!=='solid'&&((settings.environment.background.type==='video')!==(assets.get(id).videoSource!==undefined)))throw Error('Environment source type mismatch');

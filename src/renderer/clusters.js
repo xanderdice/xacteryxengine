@@ -73,7 +73,9 @@ export class ClusterManager {
         const grid=this.active?clusterGrid(r.width,r.height,maxBytes,Math.max(16,this.tileSize),Math.max(1,Math.min(32,Math.floor(this.depthSlices)))):[1,1,1];
         this.count=this.active?grid[0]*grid[1]*grid[2]:0;
         const bytes=this.active?this.count*CLUSTER_STRIDE*4:4;
-        if(bytes!==this.listBytes){
+        // Offscreen probe capture may use a smaller grid, but must not shrink
+        // the viewport's persistent GPU allocation (or its accounting).
+        if(bytes!==this.listBytes&&!(r.probeBakeInProgress&&bytes<=this.listBytes)){
             this.resources.release(this.lists);this.lists=this.resources.buffer('cluster light lists',bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
             this.listBytes=bytes;this.renderGroup=null;this.computeGroup=null;this.valid=false;
         }

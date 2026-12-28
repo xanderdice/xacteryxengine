@@ -4,7 +4,7 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {EditorProjects} from '../editor/editor-projects.js';
-import {newDocument,insertGLBHierarchy,insertRigidGLBHierarchy,editableGLBTransform,gestureTarget,meshReferenceChoices} from '../editor/public/authoring.js';
+import {newDocument,insertGLBHierarchy,editableGLBTransform,gestureTarget,meshReferenceChoices,assignMeshReference} from '../editor/public/authoring.js';
 import {nodeMatrix} from '../src/assets/glb-data.js';
 
 function glb(json){
@@ -31,11 +31,11 @@ test('rigid GLB import exposes source mesh and material and expands editable Act
     assert.equal(hierarchy.primitives.length,1);
     assert.equal(hierarchy.primitives[0].handle,`${imported.id}:mesh:0`);
     assert.match(hierarchy.primitives[0].material,/^asset-/);
-    const root=insertRigidGLBHierarchy(document,hierarchy,document.root,'Vehicle.glb',[4,0,0]);
+    const root=insertGLBHierarchy(document,hierarchy,document.root,'Vehicle.glb',[4,0,0]);
     const descendants=Object.values(document.entities).filter(node=>node.parent===root||node.parent===document.entities[root].children[0]);
     assert.ok(descendants.some(node=>node.name==='Wheel'));
     assert.ok(descendants.some(node=>node.name==='Spare'));
-    assert.equal(Object.values(document.entities).filter(node=>node.model).length,0);
+    assert.equal(Object.values(document.entities).filter(node=>Object.hasOwn(node, 'model')).length,0);
     for(const node of descendants.filter(node=>node.components.render)){
         assert.equal(node.components.render.enabled,true);
         assert.equal(node.components.render.mesh,`${imported.id}:mesh:0`);
@@ -64,14 +64,14 @@ test('skin GLB expands into editable Actants with a root animator and per-skin r
     assert.equal(skin.impostor,false);
     assert.equal(skin.mobility,'dynamic');
     assert.equal(document.entities[actor.children[1]].components.render.mesh,imported.id+':mesh:1');
-    assert.ok(Object.values(document.entities).every(node=>!node.model));
+    assert.ok(Object.values(document.entities).every(node=>!Object.hasOwn(node, 'model')));
     assert.equal(hierarchy.nodes.length,3);
 });
 
-test('GLB transforms preserve mirrored coordinates, and native model root supports a detached gizmo target',()=>{
+test('GLB transforms preserve mirrored coordinates, and animated Actant supports a detached gizmo target',()=>{
     const transform=editableGLBTransform(Array.from(nodeMatrix({translation:[3,2,1],scale:[2,3,4]})));
     assert.deepEqual(transform.position,[-3,2,1]);assert.deepEqual(transform.scale,[2,3,4]);
-    const node={model:{asset:'asset-example'},position:[1,2,3],rotation:[0,0,0],scale:[1,1,1]};
+    const node={components:{animator:{asset:'asset-example'}},position:[1,2,3],rotation:[0,0,0],scale:[1,1,1]};
     const mirror={transform:{update:()=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])},parent:null,active:true,destroyed:false};
     const target=gestureTarget(node,mirror);
     assert.ok(target);target.transform.setPosition(5,6,7);
@@ -94,14 +94,14 @@ test('multi-primitive rigid GLB retains both primitives as separate editable chi
     source.meshes[0].primitives.push({attributes:{},material:0});
     const imported=await call('assetImport',{name:'Multiple.glb',base64:glb(source).toString('base64')});
     const hierarchy=await call('modelHierarchy',{id:imported.id});
-    const root=insertRigidGLBHierarchy(document,hierarchy,document.root,'Multiple.glb',[0,0,0]);
+    const root=insertGLBHierarchy(document,hierarchy,document.root,'Multiple.glb',[0,0,0]);
     const wheel=Object.values(document.entities).find(node=>node.name==='Wheel'&&node.parent!==document.root);
     assert.ok(wheel);assert.equal(wheel.components.render,undefined);
     assert.equal(wheel.children.length,2);
     assert.deepEqual(wheel.children.map(id=>document.entities[id].components.render.mesh),[
         `${imported.id}:mesh:0`,`${imported.id}:mesh:1`]);
     assert.ok(document.entities[root].children.length===2);
-    assert.equal(Object.values(document.entities).filter(node=>node.model).length,0);
+    assert.equal(Object.values(document.entities).filter(node=>Object.hasOwn(node, 'model')).length,0);
 });
 
 test('native capsule is a real built-in render mesh, not an unresolved inspector option',async()=>{
@@ -118,7 +118,7 @@ test('single rigid primitive creates exactly one render Actant with insertion tr
     const imported=await call('assetImport',{name:'Single.glb',base64:glb(source).toString('base64')});
     const hierarchy=await call('modelHierarchy',{id:imported.id});
     const before=Object.keys(document.entities).length;
-    const id=insertRigidGLBHierarchy(document,hierarchy,document.root,'Single.glb',[4,0,0]);
+    const id=insertGLBHierarchy(document,hierarchy,document.root,'Single.glb',[4,0,0]);
     assert.equal(Object.keys(document.entities).length,before+1);
     assert.equal(document.entities[id].name,'Single.glb');
     assert.equal(document.entities[id].children.length,0);
@@ -130,7 +130,7 @@ test('multi-piece group has editable TRS and its children retain local transform
     const {call,document}=await setup(t);
     const imported=await call('assetImport',{name:'Group.glb',base64:glb(baseGLB).toString('base64')});
     const hierarchy=await call('modelHierarchy',{id:imported.id});
-    const id=insertRigidGLBHierarchy(document,hierarchy,document.root,'Group.glb',[4,0,0]);
+    const id=insertGLBHierarchy(document,hierarchy,document.root,'Group.glb',[4,0,0]);
     const group=document.entities[id],children=group.children.map(child=>structuredClone(document.entities[child]));
     assert.equal(group.components.render,undefined);
     group.position=[5,1,0];group.rotation=[0,.4,0];group.scale=[2,2,2];
@@ -165,4 +165,53 @@ test('animator alone keeps its GLB in the Play session and the exported game',as
     assert.deepEqual(await readFile(join(result.path,'assets','Robot','Robot.glb')),bytes);
     const exported=JSON.parse(await readFile(join(result.path,'assets','scenes','Main.json'),'utf8'));
     assert.deepEqual(exported.entities[root].components.animator,document.entities[root].components.animator);
+});
+
+test('mesh picker offers skinned and morph primitives and assigns a compatible animator atomically', () => {
+    const asset = 'asset-00000000-0000-4000-8000-000000000001';
+    const hierarchy = {
+        source: asset,
+        nodes: [{index: 7, mesh: 0, name: 'Face'}],
+        primitives: [
+            {handle: `${asset}:mesh:0`, mesh: 0, primitive: 0, node: 7, skinned: true, hasMorphs: true},
+            {handle: `${asset}:mesh:1`, mesh: 0, primitive: 1, node: 7, skinned: false, hasMorphs: false}
+        ]
+    };
+    const scene = {
+        entities: {
+            root: {parent: null, components: {}},
+            face: {parent: 'root', components: {render: {mesh: 'box', material: 'matte'}}},
+            other: {parent: 'root', components: {render: {mesh: 'box', material: 'matte'}}}
+        }
+    };
+    const choices = meshReferenceChoices([{path: 'Face.glb', hierarchy}], scene, new Set());
+    assert.equal(choices.length, 5);
+    assert.equal(choices[3].skinned, true);
+    assert.equal(choices[3].hasMorphs, true);
+    assert.equal(choices[3].nodeIndex, 7);
+    assignMeshReference(scene, ['face'], choices[3]);
+    assert.equal(scene.entities.face.components.render.mesh, `${asset}:mesh:0`);
+    assert.equal(scene.entities.face.components.render.mobility, 'dynamic');
+    assert.equal(scene.entities.face.components.animator.asset, asset);
+    assert.equal(scene.entities.face.components.animator.clip, 0);
+    assert.equal(scene.entities.face.glbNode, 7);
+    assignMeshReference(scene, ['other'], choices[4]);
+    assert.equal(scene.entities.other.components.animator, undefined);
+    assert.equal(scene.entities.other.components.render.mesh, `${asset}:mesh:1`);
+    const previous = scene.entities.face.components.animator;
+    assignMeshReference(scene, ['face'], choices[3]);
+    assert.equal(scene.entities.face.components.animator, previous);
+});
+
+test('mesh picker respects a matching animator on an ancestor', () => {
+    const asset = 'asset-00000000-0000-4000-8000-000000000001';
+    const scene = {
+        entities: {
+            root: {parent: null, components: {animator: {asset}}},
+            child: {parent: 'root', components: {render: {mesh: 'box', material: 'matte'}}}
+        }
+    };
+    assignMeshReference(scene, ['child'], {id: `${asset}:mesh:0`, assetId: asset, skinned: true, nodeIndex: 2});
+    assert.equal(scene.entities.child.components.animator, undefined);
+    assert.equal(scene.entities.child.glbNode, 2);
 });

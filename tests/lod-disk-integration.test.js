@@ -64,7 +64,7 @@ test('LOD disk cache writes atomically, reuses bytes, invalidates by source and 
 
 test('published build includes only validated LODs and declares missing bakes',async t=>{
     const {p,call,document,model,bytes,upload}=await setup(t);
-    document.entities[document.root].model={asset:model.id};
+    document.entities[document.root].components.render = {enabled: true, mesh: model.id + ':mesh:0', material: 'matte'};
     await call('sceneSave',{name:'Main.json',document});
     const first=await call('projectBuild',{trustedScripts:true});
     assert.equal(first.lodCached,0);
@@ -86,7 +86,7 @@ test('published build includes only validated LODs and declares missing bakes',a
 
 test('Play session reads and writes LOD cache only through scoped HTTP session',async t=>{
     const {p,call,document,model,bytes}=await setup(t);
-    document.entities[document.root].model={asset:model.id};
+    document.entities[document.root].components.render = {enabled: true, mesh: model.id + ':mesh:0', material: 'matte'};
     await call('sceneSave',{name:'Main.json',document});
     const {createServer}=await import('node:http');
     const {once}=await import('node:events');
@@ -136,7 +136,7 @@ test('second ProjectResources load installs disk artifact without a simplificati
     const provider={read:async({id,meshIndex,identity})=>(await call('lodCacheRead',{id,meshIndex,profile:identity.profile})).bytes};
     const resources=new ProjectResources(engine,new Map(),async()=>({path:model.path,bytes:glb}),async()=>[],
         {lodProvider:provider,lodMode:'baked-only',lodProfile:'balanced'});
-    await resources.load(model.id,{forScene:true});
+    await resources.load(model.id);
     assert.equal(installs,1);
     assert.equal(simplifications,0);
 });

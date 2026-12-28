@@ -501,13 +501,16 @@ async function importGLB(engine,input,{
     // Trusted authoring callers resolve borrowed materials from the admitted JSON.
     // Keep the source reservation and cancellation alive across this preparation.
     if(prepareImport!==null){
-        if(typeof prepareImport!=='function'||materialOverrides!==null||bakedLightmaps||autoImpostor)throw Error('Invalid GLB import preparation');
+        if(typeof prepareImport!=='function'||materialOverrides!==null||autoImpostor)throw Error('Invalid GLB import preparation');
         await work.checkpoint();
         const prepared=await prepareImport(j,work.signal);work.check();
         if(!prepared||typeof prepared.autoLOD!=='boolean'||!(prepared.materialOverrides===null||prepared.materialOverrides instanceof Map))throw Error('Invalid GLB import preparation result');
         ({materialOverrides,autoLOD}=prepared);
     }
-    if(materialOverrides&&(!(materialOverrides instanceof Map)||bakedLightmaps||autoImpostor))throw Error('Material overrides require an unbaked import without automatic impostors');
+    if (materialOverrides && (!(materialOverrides instanceof Map) || autoImpostor ||
+        bakedLightmaps && (!prepareImport || streaming !== false || autoLOD))) {
+        throw Error('Invalid GLB material overrides or lightmap options');
+    }
     if(animatedLOD===undefined)animatedLOD=autoLOD;
     const borrowed=materialOverrides?new Set(materialOverrides.values()):null;
     const ownedMaterials=()=>borrowed?[...materials.values()].filter(m=>!borrowed.has(m)):materials.values();
@@ -863,6 +866,7 @@ async function importGLB(engine,input,{
             animations,
             morphNodes:morphDescriptors,
             layout:glbPrimitiveLayout(j,order),
+            bakeActants,
             compatibility,
             warnings,
             materials,

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { orthographic, frustumPlanes, sphereVisible, lookAt, perspective } from '../src/core/math.js';
-import { shadowViews, pointFace, ShadowManager, directionalCascades, directionalSoftShadow, shadowBatchBounds, shadowBatchOutside, shadowBatchRelation } from '../src/renderer/shadows.js';
+import { shadowViews, pointFace, ShadowManager, MAX_SHADOW_VIEWS, SHADOW_PROFILES, directionalCascades, directionalSoftShadow, shadowBatchBounds, shadowBatchOutside, shadowBatchRelation } from '../src/renderer/shadows.js';
 import { Resources } from '../src/gpu/resources.js';
 import { Renderer } from '../src/renderer/renderer.js';
 import { World } from '../src/core/world.js';
@@ -33,7 +33,7 @@ test('shadow manager allocates on demand, caches, invalidates and releases maps;
     globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4,INDIRECT:8};globalThis.GPUTextureUsage={RENDER_ATTACHMENT:1,TEXTURE_BINDING:2};
     const resource=()=>({destroy(){this.dead=true;},createView(){return {};}});
     const device={limits:{maxTextureDimension2D:4096,maxTextureArrayLayers:256},createBuffer:resource,createTexture:resource,createSampler:()=>({}),createBindGroup:()=>({}),queue:{writeBuffer(){}}};
-    const pipeline={getBindGroupLayout:()=>({})};const r={device,resources:new Resources(device),batches:new Map(),pipeline,shadowPipeline:pipeline,compute:pipeline};const sh=new ShadowManager(r);sh.resolution=512;
+    const pipeline={getBindGroupLayout:()=>({})};const r={device,resources:new Resources(device),batches:new Map(),pipeline,shadowPipeline:pipeline,compute:pipeline};const sh=new ShadowManager(r);sh.resolution=512;sh.maxViews=8;
     const sun={actant:{id:1},type:'directional',castShadows:true};const point={actant:{id:2},type:'point',range:8,castShadows:true};const spot={actant:{id:3},type:'spot',range:10,castShadows:true};
     function plan(rev){sh.begin([0,0,0],100);assert.equal(sh.register(sun,[0,0,0],[0,-1,0]),1);assert.equal(sh.register(point,[0,2,0],[0,-1,0]),2);assert.equal(sh.register(spot,[0,5,0],[0,-1,0]),8);assert.equal(sh.register(spot,[0,5,0],[0,-1,0]),0);sh.prepare(rev);}
     plan(1);assert.equal(sh.views.length,8);assert.equal(sh.stats().shadowMapBytes,8*512*512*4);assert.equal(sh.dropped,1);assert.equal(sh.cached,0);
@@ -84,8 +84,8 @@ test('cascade manager respects layer budget and packs split metadata; single-map
  const device={limits:{maxTextureDimension2D:4096,maxTextureArrayLayers:256},createBuffer:resource,createTexture:resource,createSampler:()=>({}),createBindGroup:g=>g,queue:{writeBuffer(){}}};
  const r={device,resources:new Resources(device),batches:new Map(),pipeline},sh=new ShadowManager(r),light={actant:{id:1},type:'directional',castShadows:true,shadowCascades:3,shadowDistance:60};
  const camera={eye:[0,0,0],view:lookAt([0,0,0],[0,0,-1]),proj:perspective(Math.PI/3,1,.1,100),near:.1,far:100};
- sh.maxViews=2;sh.begin([0,0,-10],100,camera);assert.equal(sh.register(light,[0,0,0],[0,-1,0]),1);sh.prepare(1);assert.equal(sh.views.length,2);assert.equal(sh.data[163],2);assert.equal(sh.data[161],60);
- sh.maxViews=1;sh.begin([0,0,-10],100,camera);sh.register(light,[0,0,0],[0,-1,0]);sh.prepare(1);assert.equal(sh.views.length,1);assert.equal(sh.data[163],0);assert.equal(sh.stats().shadowCascades,1);r.resources.dispose();assert.equal(r.resources.bytes,0);
+ sh.maxViews=2;sh.begin([0,0,-10],100,camera);assert.equal(sh.register(light,[0,0,0],[0,-1,0]),1);sh.prepare(1);assert.equal(sh.views.length,2);assert.equal(sh.data[MAX_SHADOW_VIEWS*20+3],2);assert.equal(sh.data[MAX_SHADOW_VIEWS*20+1],60);
+ sh.maxViews=1;sh.begin([0,0,-10],100,camera);sh.register(light,[0,0,0],[0,-1,0]);sh.prepare(1);assert.equal(sh.views.length,1);assert.equal(sh.data[MAX_SHADOW_VIEWS*20+3],0);assert.equal(sh.stats().shadowCascades,1);r.resources.dispose();assert.equal(r.resources.bytes,0);
 });
 
 test('City initial shadow fixture uses one spot plus selected 1/2/3 solar cascades',()=>{
@@ -126,10 +126,10 @@ test('PCSS parameter changes preserve cached depth maps and existing split offse
  const camera={eye:[0,0,0],view:lookAt([0,0,0],[0,0,-1]),proj:perspective(Math.PI/3,1,.1,100),near:.1,far:100};
  const enc={beginRenderPass:()=>({setPipeline(){},end(){}})};
  function frame(){sh.begin([0,0,-10],100,camera);sh.register(light,[0,0,0],[0,-1,0]);sh.register(spot,[0,3,0],[0,-1,0]);sh.prepare(1);sh.render(enc);sh.submitted();}
- frame();assert.equal(sh.data.byteLength,784);assert.equal(sh.stats().shadowPCSSViews,0);const tex=sh.texture,bytes=r.resources.bytes,split=Array.from(sh.data.slice(160,164));
- light.shadowFilter='pcss';light.shadowAngularRadius=3;frame();assert.equal(sh.texture,tex);assert.equal(r.resources.bytes,bytes);assert.equal(sh.cached,3);assert.equal(sh.stats().shadowPCSSViews,2);assert.deepEqual(Array.from(sh.data.slice(160,164)),split);assert.ok(sh.data[164]>sh.data[168]);assert.equal(sh.data[165],12);assert.equal(sh.data[172],0);
- light.shadowAngularRadius=6;const oldScale=sh.data[164];frame();assert.equal(sh.cached,3);assert.ok(sh.data[164]>oldScale);
- light.shadowFilter='pcf';frame();assert.equal(sh.cached,3);assert.equal(sh.stats().shadowPCSSViews,0);assert.ok(sh.data.slice(164).every(v=>v===0));r.resources.dispose();assert.equal(r.resources.bytes,0);
+ frame();assert.equal(sh.data.byteLength,(MAX_SHADOW_VIEWS*24+4)*4);assert.equal(sh.stats().shadowPCSSViews,0);const tex=sh.texture,bytes=r.resources.bytes,split=Array.from(sh.data.slice(MAX_SHADOW_VIEWS*20,MAX_SHADOW_VIEWS*20+4));
+ light.shadowFilter='pcss';light.shadowAngularRadius=3;frame();assert.equal(sh.texture,tex);assert.equal(r.resources.bytes,bytes);assert.equal(sh.cached,3);assert.equal(sh.stats().shadowPCSSViews,2);assert.deepEqual(Array.from(sh.data.slice(MAX_SHADOW_VIEWS*20,MAX_SHADOW_VIEWS*20+4)),split);assert.ok(sh.data[MAX_SHADOW_VIEWS*20+4]>sh.data[MAX_SHADOW_VIEWS*20+8]);assert.equal(sh.data[MAX_SHADOW_VIEWS*20+5],12);assert.equal(sh.data[MAX_SHADOW_VIEWS*20+12],0);
+ light.shadowAngularRadius=6;const oldScale=sh.data[MAX_SHADOW_VIEWS*20+4];frame();assert.equal(sh.cached,3);assert.ok(sh.data[MAX_SHADOW_VIEWS*20+4]>oldScale);
+ light.shadowFilter='pcf';frame();assert.equal(sh.cached,3);assert.equal(sh.stats().shadowPCSSViews,0);assert.ok(sh.data.slice(MAX_SHADOW_VIEWS*20+4).every(v=>v===0));r.resources.dispose();assert.equal(r.resources.bytes,0);
 });
 
 test('coarse shadow rejection is conservative across sun, spot and point views',()=>{
@@ -229,8 +229,98 @@ test('shadow sampling uploads are bit exact, skip unchanged frames and retry fai
     const sun={actant:{id:1},type:'directional',castShadows:true},plan=()=>{sh.begin([0,0,0],100);sh.register(sun,[0,0,0],[0,-1,0]);sh.prepare(1);};
     plan();assert.equal(sh.uniformUploads,1);assert.deepEqual(writes[0],sh.dataWords);
     for(let i=1;i<120;i++){plan();assert.equal(sh.uniformUploads,0);}
-    assert.equal(writes.length,1);assert.equal(sh.data.byteLength,784);
+    assert.equal(writes.length,1);assert.equal(sh.data.byteLength,(MAX_SHADOW_VIEWS*24+4)*4);
     sun.shadowStrength=.5;fail=true;assert.throws(plan,/write failed/);fail=false;plan();assert.equal(writes.length,2);assert.deepEqual(writes[1],sh.dataWords);
     sh.enabled=false;plan();assert.equal(sh.uniformUploads,0);sh.enabled=true;plan();assert.equal(sh.uniformUploads,0);assert.equal(writes.length,2);
     r.resources.dispose();assert.equal(r.resources.bytes,0);
+});
+
+
+test('balanced and realistic shadows reserve directional cascades and two point lights simultaneously', () => {
+    globalThis.GPUBufferUsage = {UNIFORM:1,COPY_DST:2,STORAGE:4,INDIRECT:8};
+    globalThis.GPUTextureUsage = {RENDER_ATTACHMENT:1,TEXTURE_BINDING:2};
+    const resource = () => ({destroy(){},createView(){return {};}});
+    const pipeline = {getBindGroupLayout(){return {};}};
+    const device = {
+        limits:{maxTextureDimension2D:4096,maxTextureArrayLayers:256},
+        createBuffer:resource,createTexture:resource,createSampler:()=>({}),
+        createBindGroup:()=>({}),queue:{writeBuffer(){}}
+    };
+    const renderer = {device,resources:new Resources(device),batches:new Map(),pipeline};
+    const manager = new ShadowManager(renderer);
+    const camera = {
+        eye:[0,3,10],view:lookAt([0,3,10],[0,0,0]),
+        proj:perspective(Math.PI/3,1,.1,100),near:.1,far:100
+    };
+    const sun = {actant:{id:'sun'},type:'directional',castShadows:true,shadowCascades:2,shadowDistance:50};
+    const pointA = {actant:{id:'pointA'},type:'point',castShadows:true,range:15};
+    const pointB = {actant:{id:'pointB'},type:'point',castShadows:true,range:20};
+    const spot = {actant:{id:'spot'},type:'spot',castShadows:true,range:20};
+    assert.ok(SHADOW_PROFILES.balanced.maxViews>=14);
+    for (const profile of ['balanced','realistic']) {
+        manager.maxViews=SHADOW_PROFILES[profile].maxViews;
+        manager.begin([0,0,0],100,camera);
+        const slots = [
+            manager.register(sun,[0,0,0],[0,-1,0]),
+            manager.register(pointA,[3,2,0],[0,0,0]),
+            manager.register(pointB,[-3,2,0],[0,0,0]),
+            manager.register(spot,[0,5,0],[0,-1,0])
+        ];
+        assert.deepEqual(slots,[1,3,9,15]);
+        assert.equal(new Set(slots).size,4);
+        assert.equal(manager.pending.length,15);
+        assert.equal(manager.dropped,0);
+        manager.prepare(1);
+        assert.equal(manager.views.length,15);
+        assert.equal(manager.data[MAX_SHADOW_VIEWS*20+3],2);
+        for (let index=0;index<15;index++) {
+            const offset=index*20;
+            assert.ok(manager.data.slice(offset,offset+16).every(Number.isFinite));
+            assert.ok(manager.views[index].depth);
+        }
+        // Renderer packs each local light's returned slot into float 14 of
+        // its 16-float storage record, which WGSL reads as params.z.
+        const packed=new Float32Array(3*16);
+        for (let i=0;i<3;i++)packed[i*16+14]=slots[i+1];
+        assert.deepEqual([packed[14],packed[30],packed[46]],[3,9,15]);
+    }
+    renderer.resources.dispose();
+    assert.equal(renderer.resources.bytes,0);
+});
+
+test('manual low-end shadow budget drops whole point lights, not partial cube faces', () => {
+    globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4,INDIRECT:8};
+    const resource=()=>({destroy(){}});
+    const device={limits:{maxTextureDimension2D:2048,maxTextureArrayLayers:256},createBuffer:resource,createSampler:()=>({}),queue:{writeBuffer(){}}};
+    const manager=new ShadowManager({device,resources:new Resources(device)});
+    manager.maxViews=8;
+    manager.begin([0,0,0],100);
+    const sun={actant:{id:1},type:'directional',castShadows:true};
+    const point={actant:{id:2},type:'point',castShadows:true};
+    assert.equal(manager.register(sun,[0,0,0],[0,-1,0]),1);
+    assert.equal(manager.register(point,[0,0,0],[0,0,0]),2);
+    assert.equal(manager.register({...point,actant:{id:3}},[1,0,0],[0,0,0]),0);
+    assert.equal(manager.pending.length,7);
+    assert.equal(manager.dropped,1);
+    manager.resources.dispose();
+});
+
+test('static light shadow views cache while dynamic mobility refreshes depth',()=>{
+    globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4,INDIRECT:8};
+    globalThis.GPUTextureUsage={RENDER_ATTACHMENT:1,TEXTURE_BINDING:2};
+    const resource=()=>({destroy(){},createView(){return {};}});
+    const device={limits:{maxTextureDimension2D:4096,maxTextureArrayLayers:256},createBuffer:resource,createTexture:resource,createSampler:()=>({}),createBindGroup:()=>({}),queue:{writeBuffer(){}}};
+    const r={device,resources:new Resources(device),batches:new Map(),pipeline:{getBindGroupLayout:()=>({})}};
+    const manager=new ShadowManager(r);
+    const light={actant:{id:'light'},type:'spot',range:12,outerAngle:35,castShadows:true,mobility:'static'};
+    const frame=()=>{manager.begin([0,0,0],40);manager.register(light,[0,4,0],[0,-1,0]);manager.prepare(1);manager.submitted();return manager.stats();};
+    assert.equal(frame().shadowCachedViews,0);
+    assert.equal(frame().shadowCachedViews,1);
+    light.mobility='dynamic';
+    assert.equal(frame().shadowCachedViews,0);
+    assert.equal(frame().shadowCachedViews,0);
+    light.mobility='static';
+    assert.equal(frame().shadowCachedViews,1);
+    r.resources.dispose();
+    assert.equal(r.resources.bytes,0);
 });

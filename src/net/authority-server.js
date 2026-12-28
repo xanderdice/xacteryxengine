@@ -47,7 +47,7 @@ export class AuthorityServer {
     static async open(scene, {
         fixedHz = 60, snapshotHz = 20, maxClients = 16, bytesPerSecond = 512 * 1024,
         speed = 4, movement = movePlayer, constrain = null, collision = null, playerRender = null,
-        models = [], registerScripts = null
+        animationAssets = [], registerScripts = null
     } = {}) {
         if (scene?.version !== 2 || !Number.isInteger(fixedHz) || fixedHz < 1 || fixedHz > 240 ||
             !Number.isInteger(snapshotHz) || snapshotHz < 1 || !Number.isInteger(maxClients) || maxClients < 1 || maxClients > 64 ||
@@ -67,7 +67,7 @@ export class AuthorityServer {
         const endpoint = createSimulationEndpoint(result => { initial = result; response = result; }, {registerScripts});
         try {
             await endpoint.receive({type:'init', scene:simulation, startPaused:true, clock:{fixedHz},
-                options:{runtimeRole:'server', floatingOrigin:false, remoteInput:true, remoteAudio:true, renderAssets, models}});
+                options:{runtimeRole:'server', floatingOrigin:false, remoteInput:true, remoteAudio:true, renderAssets, animationAssets}});
             if (!initial?.ok) throw Error(initial?.error ?? 'Server initialization failed');
             // Player state and snapshots share world coordinates.
             const root = endpoint.engine.scenes.current;

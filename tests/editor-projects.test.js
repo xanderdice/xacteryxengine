@@ -425,11 +425,12 @@ test('scene assets are derived from actual references, with material values and 
     assert.ok(await request('assetRead',{id}));
 });
 
-test('native model dependencies appear in scene assets and unused model packages do not',async t=>{
+test('GLB component dependencies appear in scene assets and unused model packages do not',async t=>{
     const {service,base,document}=await fixture(t),p=await service.run('create',{base,name:'Models',document}),request=(op,data={})=>service.run(op,{project:p.path,...data});
     const importModel=async name=>request('assetImport',{name,base64:(await readFile(new URL('../editor/public/audits/assets/'+name,import.meta.url))).toString('base64')});
     const model=await importModel('animated-robot.glb'),unused=await importModel('material-emissive.glb');
-    const doc=structuredClone(document);doc.entities[doc.root].model={asset:model.id,clip:0};
+    const doc=structuredClone(document);doc.entities[doc.root].components.animator = {enabled: true, asset: model.id, clip: 0};
+    doc.entities[doc.root].components.render = {enabled: true, mesh: model.id + ':mesh:0', material: 'matte'};
     await request('sceneSave',{name:'Main.json',document:doc});
     const assets=(await request('sceneOpen',{name:'Main.json'})).document.assets;
     const linked=new Set((await request('modelLinks',{id:model.id})).flatMap(m=>m.primitives.map(p=>p.material)).filter(Boolean));

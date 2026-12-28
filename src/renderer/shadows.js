@@ -7,8 +7,8 @@ import { buf, makeGroup } from '../gpu/bindings.js';
 import { lookAt, normalize, multiply, perspective, orthographic, frustumPlanes, cross, dot, add3 as add } from '../core/math.js';
 
 // One shared depth array, one reusable visibility scratch set per caster batch.
-export const MAX_SHADOW_VIEWS = 8;
-export const SHADOW_PROFILES=Object.freeze({performance:Object.freeze({resolution:512,maxCascades:1,maxViews:2,filter:'pcf'}),balanced:Object.freeze({resolution:1024,maxCascades:2,maxViews:6,filter:'pcf'}),realistic:Object.freeze({resolution:2048,maxCascades:3,maxViews:8,filter:'pcss'})});
+export const MAX_SHADOW_VIEWS = 24;
+export const SHADOW_PROFILES=Object.freeze({performance:Object.freeze({resolution:512,maxCascades:1,maxViews:2,filter:'pcf'}),balanced:Object.freeze({resolution:1024,maxCascades:2,maxViews:16,filter:'pcf'}),realistic:Object.freeze({resolution:2048,maxCascades:3,maxViews:24,filter:'pcss'})});
 export const SHADOW_DATA_TYPE=`struct ShadowView { vp:mat4x4f, params:vec4f }
 struct ShadowData { views:array<ShadowView,${MAX_SHADOW_VIEWS}>, splits:vec4f, soft:array<vec4f,${MAX_SHADOW_VIEWS}> }`;
 const FACE_DIR = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
@@ -155,13 +155,15 @@ export class ShadowManager {
         let cascades=[];
         if(light.type==='directional'&&this.camera){
             const requested=Math.min(this.maxCascades??3,Math.floor(finite(light.shadowCascades,1,1,3)));
-            cascades=directionalCascades(light,direction,this.camera,this.requestedSize,Math.min(requested,Math.floor(limit-this.pending.length)),this.distanceScale??1);
+            cascades=directionalCascades(light,direction,this.camera,this.requestedSize,Math.min(requested,limit-this.pending.length),this.distanceScale??1);
             if(cascades.length)this.cascades=cascades;
         }
         const matrices=cascades.length?cascades.map(c=>c.vp):shadowViews(light,position,direction,this.center,this.requestedSize,this.far,this.distanceScale??1);
         if(!matrices.length)return 0;
+        // Reserve the entire light atomically, including all directional cascades.
+        if(this.pending.length+matrices.length>limit){this.dropped++;return 0;}
         const slot=this.pending.length+1;
-        for(let i=0;i<matrices.length;i++) this.pending.push({maskBake,directional:light.type==='directional',soft:directionalSoftShadow(light,matrices[i],this.requestedSize,this.filter&&this.filter!=='light'?this.filter:light.shadowFilter),key:`${light.actant.id}:${i}`,vp:matrices[i],bias:finite(light.shadowBias,this.bias,0,.05)*(cascades[i]?.biasScale??1),normalBias:finite(light.shadowNormalBias,this.normalBias,0,10),softness:finite(light.shadowSoftness,this.softness,0,4),strength:finite(light.shadowStrength,this.strength,0,1)});
+        for(let i=0;i<matrices.length;i++) this.pending.push({maskBake,mobility:light.mobility??'static',directional:light.type==='directional',soft:directionalSoftShadow(light,matrices[i],this.requestedSize,this.filter&&this.filter!=='light'?this.filter:light.shadowFilter),key:`${light.actant.id}:${i}`,vp:matrices[i],bias:finite(light.shadowBias,this.bias,0,.05)*(cascades[i]?.biasScale??1),normalBias:finite(light.shadowNormalBias,this.normalBias,0,10),softness:finite(light.shadowSoftness,this.softness,0,4),strength:finite(light.shadowStrength,this.strength,0,1)});
         return slot;
     }
     allocate() {
@@ -191,7 +193,7 @@ export class ShadowManager {
             // A single transform-only revision can reuse an unchanged view if
             // BOTH previous and new caster bounds are outside its frustum.
             // Any structural, material, skinning or wind revision fails open.
-            const unchanged=this.cache&&v.valid&&v.key===p.key&&v.maskBake===p.maskBake&&equal(v.vp,p.vp);
+            const unchanged=this.cache&&p.mobility!=='dynamic'&&v.valid&&v.key===p.key&&v.maskBake===p.maskBake&&equal(v.vp,p.vp);
             const spatial=unchanged&&this.coarseCulling&&v.casterRevision+1===casterRevision&&r.shadowTransformRevision===casterRevision&&v.planes&&shadowBatchOutside(r.shadowTransformBounds,v.planes);
             v.dirty=!unchanged||(v.casterRevision!==casterRevision&&!spatial);
             if(spatial)this.spatiallyCached++;

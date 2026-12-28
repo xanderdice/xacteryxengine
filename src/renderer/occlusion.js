@@ -198,6 +198,15 @@ export class OcclusionManager {
         return !t.result||t.result.savedPercent>=0;
     }
     prepare(target){
+        // An offscreen view must not retire the viewport's depth pyramid.
+        // Its depth attachment and dimensions belong to the presentation view.
+        if(target||this.r.probeBakeInProgress){
+            this.active=false;
+            this.dirty=false;
+            this.probe=false;
+            this.drawCalls=this.dispatches=this.skippedDraws=this.rejected=0;
+            return;
+        }
         const r=this.r;
         this.drawCalls=this.dispatches=this.occluderCount=this.skippedDraws=0;
         this.probe=false;this.rejected=0;

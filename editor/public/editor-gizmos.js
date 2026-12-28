@@ -110,6 +110,19 @@ export class EditorGizmos extends Overlay {
         const color=[1,.74,.25,.9];
         for(let i=0;i<8;i++)for(let j=0;j<3;j++)if(!(i&(1<<j)))this.worldLine(vertices[i],vertices[i|(1<<j)],color,1.25);
     }
+    drawProbeBox(e){
+        const probe=e.getComponent('lightProbe');
+        if(!probe?.enabled)return;
+        const m=e.transform.update(),extent=probe.halfExtent??[4,3,4];
+        const corners=[];
+        for(let i=0;i<8;i++){
+            const x=(i&1?1:-1)*extent[0],y=(i&2?1:-1)*extent[1],z=(i&4?1:-1)*extent[2];
+            corners.push([m[12]+m[0]*x+m[4]*y+m[8]*z,m[13]+m[1]*x+m[5]*y+m[9]*z,m[14]+m[2]*x+m[6]*y+m[10]*z]);
+        }
+        for(let i=0;i<8;i++)for(let j=0;j<3;j++)if(!(i&(1<<j)))this.worldLine(corners[i],corners[i|(1<<j)],yellow,1.5);
+        const center=this.projectPoint(origin(m),this.w,this.h);
+        if(center)this.screenCircle(center,7,yellow,1.5,20);
+    }
     drawHandles(e,bounds){
         const group=this.selectionGroup,t=e.transform;
         if(group?group.some(node=>node.destroyed||node.transform.matrixOverride):t.matrixOverride||e.destroyed||!e.active)return;
@@ -180,7 +193,7 @@ export class EditorGizmos extends Overlay {
             if(this.count+2400>=MAX_VERTICES)break;
             const m=e.transform.update(),p=this.projectPoint(origin(m),this.w,this.h);if(p&&this.drawIcon(e,p))this.targets.push({actant:e,p,radius:15});
         }
-        if(this.selected&&!this.selected.destroyed&&(this.selected!==this.cursor||cursorVisible)){const bounds=this.selectionGroup?this.selectionBounds(this.selectionGroup):null;this.drawSelection(this.selected,bounds);this.drawHandles(this.editTarget??this.selected,bounds);}
+        if(this.selected&&!this.selected.destroyed&&(this.selected!==this.cursor||cursorVisible)){const bounds=this.selectionGroup?this.selectionBounds(this.selectionGroup):null;this.drawSelection(this.selected,bounds);this.drawProbeBox(this.selected);this.drawHandles(this.editTarget??this.selected,bounds);}
     }
     hit(x,y){
         if(!this.enabled||this.selected===this.cursor&&(!this.icons||!this.cursorVisible))return null;let best=null,distance=8;

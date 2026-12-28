@@ -31,7 +31,7 @@ export function planSceneEdit(previous,next,cursorId=null){
     for(const [guid,node] of Object.entries(a)){
         const candidate=b[guid];if(node===candidate||same(node,candidate))continue;
         // Changing rigs or playback rebuilds the Worker layout. Ordinary TRS edits stay incremental.
-        if(node.matrix||candidate.matrix||node.model||candidate.model||
+        if(node.matrix||candidate.matrix||
             !same(node.components.animator,candidate.components.animator))return {kind:'reload'};
         const effectTypes=['particleSystem','volumeEffect'];
         const other=n=>({...Object.fromEntries(Object.entries(n).filter(([key])=>!poseKeys.includes(key)&&key!=='components')),components:Object.fromEntries(Object.entries(n.components).filter(([type])=>!effectTypes.includes(type)))});
@@ -46,7 +46,7 @@ export function planSceneEdit(previous,next,cursorId=null){
     if(!same(cursorPosition(previous),cursorPosition(next))){if(!cursorId)return {kind:'reload'};entries.push({guid:cursorId,patch:{position:cursorPosition(next)}});}
     if(settingsChanged){
         // Physics belongs to the Worker. Asset changes require ProjectResources.
-        const references=s=>[s.environment.background.asset,s.environment.lighting.asset];
+        const references = s => [s.environment.background.asset, s.environment.lighting.asset, s.lightmapping.bakedLightmaps];
         if(entries.length||!same(before.physics,after.physics)||!same(references(before),references(after)))return {kind:'reload'};
         return {kind:'graphics',before,after};
     }
@@ -58,6 +58,6 @@ export function hierarchyChanged(previous,next){
     if(previous.root!==next.root||!same(Object.keys(a),Object.keys(b)))return true;
     for(const [id,node] of Object.entries(a)){const other=b[id];
         if(node===other)continue;
-        if(['name','enabled','parent','children','tags','model'].some(key=>!same(node[key],other[key]))||!same(Object.keys(node.components),Object.keys(other.components))||!same(node.components.script,other.components.script))return true;
+        if(['name','enabled','parent','children','tags'].some(key=>!same(node[key],other[key]))||!same(Object.keys(node.components),Object.keys(other.components))||!same(node.components.script,other.components.script))return true;
     }return false;
 }

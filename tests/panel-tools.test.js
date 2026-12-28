@@ -24,9 +24,18 @@ test('hierarchy search fields and smart mode can be toggled independently',()=>{
 
 test('hierarchy uses a single primary FX icon, even for disabled effects, and restores the ordinary type',()=>{
  const button={dataset:{}};
- const cases=[ [{},null,'group'],[{render:{}},null,'box'],[{camera:{}},null,'camera'],[{light:{}},null,'light'],[{},'model','mesh'],[{particleSystem:{enabled:false}},null,'fx'],[{volumeEffect:{enabled:true}},null,'fx'],[{render:{},particleSystem:{},volumeEffect:{}},'model','fx'] ];
- for(const [components,model,icon] of cases){
-  setHierarchyLabel(button,{name:'Actor',components,model});
+ const cases = [
+     [{}, 'group'],
+     [{render: {}}, 'box'],
+     [{camera: {}}, 'camera'],
+     [{light: {}}, 'light'],
+     [{animator: {}}, 'mesh'],
+     [{particleSystem: {enabled: false}}, 'fx'],
+     [{volumeEffect: {enabled: true}}, 'fx'],
+     [{animator: {}, render: {}, particleSystem: {}, volumeEffect: {}}, 'fx']
+ ];
+ for (const [components, icon] of cases) {
+  setHierarchyLabel(button, {name: 'Actor', components});
   assert.equal(button.dataset.icon,icon);assert.equal(button.textContent,'Actor');
   assert.equal(button.title,['particleSystem','volumeEffect'].filter(type=>Object.hasOwn(components,type)).join(' / '));
  }

@@ -7,7 +7,7 @@ import {splatDocuments,animatorDocuments} from '../src/core/scene-references.js'
 import {serveFile,mediaType} from './media-stream.js';
 import {environmentCubeDocument,isEnvironmentAsset,isEnvironmentFaceAsset,isEnvironmentCubeAsset,isEnvironmentVideoAsset} from '../src/assets/environment-document.js';
 import {pipeline} from 'node:stream/promises';
-import {sceneSettings} from '../src/core/scene-settings.js';
+import {sceneSettings, validateSceneSettingsAssets} from '../src/core/scene-settings.js';
 import {resolveGeometryLODProfile} from '../src/renderer/lod-quality.js';
 import {sanitizeSceneForClient} from '../src/core/scene-authority.js';
 import {scriptBindings} from '../src/core/scripts.js';
@@ -23,7 +23,7 @@ import { promisify } from 'node:util';
 import { auditProduct } from '../tools/product-audit.js';
 import { ASSET_LIMIT, LEGACY_ASSET_LIMIT, assetIdValid, PREVIEW_SIZE, JSON_LIMIT, SCENE_LIMIT, sceneWriteOperation } from './public/projects.js';
 import { newMaterialDocument, materialDocument, materialSnapshot, mergeMaterialDocument, textureMime, isMaterialAsset, materialTextureSlots } from './public/material.js';
-import { sceneLimits, normalizeSceneComponentDefaults, runtimePrefabSelection, runtimePrefabDocument, runtimePrefabBudget } from '../src/core/scene.js';
+import { sceneLimits, validateSceneNodeFields, normalizeSceneComponentDefaults, runtimePrefabSelection, runtimePrefabDocument, runtimePrefabBudget } from '../src/core/scene.js';
 import { sceneCount, referencedAssets, renderDocuments, audioDocuments, scriptDocuments, isPrefabAsset, prefabDocument } from './public/scenes.js';
 import { isAudioAsset } from '../src/audio/audio.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -140,6 +140,8 @@ function checkScene(scene){
     if(!scene||![1,2].includes(scene.version)||scene.coordinates!=='LH-Y-up-Z-forward'||(scene.version===2?!scene.entities?.[scene.root]:!Array.isArray(scene.nodes)))throw Error('Invalid scene document');
     const count=sceneCount(scene);
     if(count<1||count>sceneLimits.maxActants)throw Error('Scene node limit');
+    const nodes = scene.version === 2 ? Object.values(scene.entities) : scene.nodes;
+    for (const node of nodes) validateSceneNodeFields(node, scene.version);
     if(scene.metadata?.editorViewport!==undefined)validateEditorViewport(scene.metadata.editorViewport);
     if(Object.hasOwn(scene,'settings'))sceneSettings(scene.settings);
     return scene;
@@ -382,18 +384,14 @@ export class EditorProjects {
         for(const script of scriptDocuments(document))for(const binding of scriptBindings(script))if(!/\.js$/i.test(registeredPath(registry,binding.asset)))throw Error('Expected a script asset');
         for(const splat of splatDocuments(document))if(splat?.asset&&!isGaussianSplatAsset(registeredPath(registry,splat.asset)))throw Error('Expected Gaussian splat asset');
         for(const source of audioDocuments(document))if(source?.clip&&!isAudioAsset(registeredPath(registry,source.clip)))throw Error('Expected an audio asset');
-        const bakes=new Map();
-        for(const {model} of document.version===2?Object.values(document.entities):document.nodes)if(model?.asset){
-            const path=registeredPath(registry,model.asset);
-            if(Object.hasOwn(model,'bakeSource')){
-                if(!/\.wglm$/i.test(path)||model.asset===model.bakeSource||Object.hasOwn(model,'clip')||!/\.glb$/i.test(registeredPath(registry,model.bakeSource)))throw Error('Invalid baked model reference');
-                if(bakes.has(model.asset)&&bakes.get(model.asset)!==model.bakeSource)throw Error('Conflicting baked model sources');
-                bakes.set(model.asset,model.bakeSource);models.add(model.bakeSource);
-            }else{if(/\.wglm$/i.test(path))throw Error('WGLM requires a source GLB');models.add(model.asset);}
-        }
-        if(verifyBakes)for(const [id,source] of bakes){
+        const settings = sceneSettings(document.settings);
+        validateSceneSettingsAssets(settings, null, registry);
+        const bakes = Object.entries(settings.lightmapping.bakedLightmaps);
+        if (verifyBakes) for (const [id, source] of bakes) {
             const plan=await decodeGLBLightmapPackage(await readBinaryAsset(await inside(p.assets,registeredPath(registry,id),false),48*1048576));
-            const hash=createHash('sha256');for await(const chunk of createReadStream(await inside(p.assets,registeredPath(registry,source),false)))hash.update(chunk);
+            const hash = createHash('sha256');
+            const path = await inside(p.assets, registeredPath(registry, source), false);
+            for await (const chunk of createReadStream(path)) hash.update(chunk);
             if(hash.digest('hex')!==plan.sourceHash)throw Error('Invalid or stale GLB lightmap package');
         }
         for(const animator of animatorDocuments(document))if(animator?.asset){

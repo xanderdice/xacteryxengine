@@ -9,8 +9,8 @@ import { materialSnapshot, createAuthoredMaterial, textureMime, isMaterialAsset,
 import { CooperativeWork } from '../core/cooperative-work.js';
 import { materialUsesTexture } from '../gpu/resources.js';
 import { isAudioAsset } from '../audio/audio.js';
-import { assetIdValid, LEGACY_ASSET_LIMIT, ASSET_LIMIT } from './asset-input.js';
-import {serializeScene} from '../core/scene.js';
+import { LEGACY_ASSET_LIMIT, ASSET_LIMIT } from './asset-input.js';
+import {sceneSettings, validateSceneSettingsAssets} from '../core/scene-settings.js';
 import {boxGeometry,sphereGeometry,capsuleGeometry} from '../renderer/geometry.js';
 
 export function createBuiltinAssets(renderer){
@@ -38,7 +38,27 @@ export class ProjectResources {
         try{for(const id of new Set([settings.environment.background.asset,settings.environment.lighting.asset]))if(id)await this.load(id,{...environmentLoadOptions(settings,id),signal});}
         catch(error){this.releaseExcept(retained);throw error;}
     }
-    async prepare(document,session=null,signal){
+    // A paused scene can still own the old atlas while the next scene loads.
+    // Detach its handles transactionally and retire it only after the GPU fence.
+    finishReplacements(replaced, commit) {
+        for (const {item, entries} of replaced) {
+            if (commit) {
+                item.model.destroy();
+                continue;
+            }
+            const next = this.loaded.get(item.id);
+            if (next) {
+                next.model.destroy();
+                for (const key of next.keys) this.assets.delete(key);
+            }
+            this.loaded.set(item.id, item);
+            for (const [key, value] of entries) this.assets.set(key, value);
+        }
+        replaced.length = 0;
+    }
+
+    async prepare(document, session = null, signal, {replacements = null, prefab = false} = {}) {
+        const replaced = replacements ?? [];
         const retained=new Set(this.loaded.keys()),staged=[];
         try{
             if(session)for(const {id,document:recipe} of document.assets??[]){
@@ -47,18 +67,36 @@ export class ProjectResources {
                 if(JSON.stringify(next)!==JSON.stringify(recipe))throw Error('Material changed during scene load; reopen scene');
                 staged.push([id,item,await this.buildMaterial(next,item,key=>this.read(key,Infinity,signal),signal)]);
             }
-            const nodes=document.version===2?Object.values(document.entities??{}):document.nodes??[];
-            const models=new Set(nodes.filter(n=>n.model).map(n=>n.model.asset)),bakes=new Map();
-            for(const {model} of nodes)if(model&&Object.hasOwn(model,'bakeSource')){
-                if(bakes.has(model.asset)&&bakes.get(model.asset)!==model.bakeSource)throw Error('Conflicting baked model sources');
-                bakes.set(model.asset,model.bakeSource);
+            const settings = sceneSettings(document.settings);
+            const packages = new Map();
+            for (const [packageId, sourceId] of Object.entries(settings.lightmapping.bakedLightmaps)) {
+                packages.set(sourceId, packageId);
             }
-            const flat=new Set(renderDocuments(document).flatMap(r=>[r?.mesh,r?.material]).filter(id=>typeof id==='string').map(id=>id.split(':')[0]));
-            for(const id of referencedAssets(document,{includeAudio:false,includeScripts:false,includeBakeSources:false})){
-                if(flat?.has(id)&&this.loaded.get(id)?.model?.streaming?.primitives)throw Error('Streamed GLB cannot also resolve flattened subresources: '+id);
-                await this.load(id,{signal,forScene:models.has(id),bakeSource:bakes.get(id),nativeStreaming:models.has(id)&&!flat.has(id),...environmentLoadOptions(document.settings,id)});
+            const ids = referencedAssets(document, {includeAudio: false, includeScripts: false, includeBakeSources: false});
+            for (const sourceId of packages.keys()) ids.add(sourceId);
+            for (const id of ids) {
+                const item = this.loaded.get(id);
+                // A prefab borrows the active scene's mesh handles. Only a scene
+                // transition may change the atlas while renderers still use it.
+                if (prefab && item?.kind === 'model') continue;
+                const packageId = packages.get(id);
+                if (item?.kind === 'model' && item.model.lightmapPackage !== packageId) {
+                    const entries = item.keys.map(key => [key, this.assets.get(key)]);
+                    replaced.push({item, entries});
+                    for (const key of item.keys) this.assets.delete(key);
+                    this.loaded.delete(id);
+                }
+                await this.load(id, {signal, packageId, ...environmentLoadOptions(settings, id)});
             }
-        }catch(error){for(const [,item,next] of staged)releaseGLBResources(this.engine.renderer,[],[next.material],[],next.owner===item.owner?null:next.owner);this.releaseExcept(retained);throw error;}
+        } catch (error) {
+            for (const [, item, next] of staged) {
+                releaseGLBResources(this.engine.renderer, [], [next.material], [], next.owner === item.owner ? null : next.owner);
+            }
+            this.finishReplacements(replaced, false);
+            this.releaseExcept(retained);
+            throw error;
+        }
+        if (!replacements) this.finishReplacements(replaced, true);
         for(const [id,item,next] of staged)this.commitMaterial(id,item,next,session);
         for(const render of renderDocuments(document))if(render?.material){const item=this.loaded.get(render.material.split(':')[0]);if(item?.aliases?.has(render.material))render.material=item.aliases.get(render.material);}
         return staged.length;
@@ -138,35 +176,33 @@ export class ProjectResources {
         const environment=await prepareEnvironmentImages(read,size,{projection:cube?'cube':'panorama',renderer,work,signal,includeSky,includeIBL,profileSize});
         if(faces)environment.sourceAssets=Object.values(faces);return environment;
     }
-    async load(id,{signal,forPreview=false,forScene=false,nativeStreaming=false,bakeSource,includeSky=true,lighting}={}){
+    async load(id, {signal, forPreview = false, packageId, includeSky = true, lighting} = {}) {
         signal?.throwIfAborted();
-        if(this.loaded.has(id)){
-            const item=this.loaded.get(id);
-            if(item.bakeSource!==bakeSource)throw Error('Baked model source mismatch');
-            if(item.model?.streaming?.primitives&&!forPreview&&!forScene)throw Error('Streamed GLB requires a native model instance');
+        const item = this.loaded.get(id);
+        if (item) {
+            if (item.model?.lightmapPackage !== packageId) throw Error('Lightmap package mismatch for ' + id);
             return item;
         }
-        if(bakeSource!==undefined){
-            if(!forScene||!assetIdValid(id)||!assetIdValid(bakeSource)||id===bakeSource)throw Error('Invalid baked model reference');
-            const budget=this.engine.renderer.resourcePolicy.streamingSourceBudget();
-            const sidecar=await this.read(id,Math.min(budget,48*1048576),signal),bakedLightmaps=assetBytes(sidecar);
-            if(!/\.wglm$/i.test(sidecar.path)||!bakedLightmaps.byteLength||bakedLightmaps.byteLength>=budget)throw Error('Invalid baked model package or source budget');
-            const source=await this.read(bakeSource,budget-bakedLightmaps.byteLength,signal,{seekableGLB:true}),input=source.assetURL??source.blob??assetBytes(source);
-            if(!/\.glb$/i.test(source.path)||(input.byteLength??input.size??0)+bakedLightmaps.byteLength>budget)throw Error('Invalid baked model source or combined budget');
-            signal?.throwIfAborted();
-            const model=await this.engine.loadGLB(input,{signal,maxInputBytes:budget-bakedLightmaps.byteLength,name:source.path.split('/').pop(),bakedLightmaps,streaming:false,autoLOD:false,autoImpostor:false,textureCache:index=>this.textureCache?.(bakeSource,'image'+index)});
-            try{
-                const fallback=model.warnings.find(w=>w.includes('GLB lightmap fallback'));
-                if(fallback)throw Error(fallback);
-                if(model.animations.length||model.morphs.length)throw Error('Baked model requires rigid static content');
-                model.bakeSource=bakeSource;model.root.setEnabled(false);
-                const item={kind:'model',id,model,keys:[id],aliases:new Map(),nativeInstance:true,bakeSource};
-                this.assets.set(id,model);this.loaded.set(id,item);return item;
-            }catch(error){model.destroy();throw error;}
+        const renderer = this.engine.renderer;
+        let bakedLightmaps, maxInputBytes, packagePath;
+        if (packageId !== undefined) {
+            const budget = renderer.resourcePolicy.streamingSourceBudget();
+            const sidecar = await this.read(packageId, Math.min(budget, 48 * 1048576), signal);
+            packagePath = sidecar.path;
+            bakedLightmaps = assetBytes(sidecar);
+            maxInputBytes = budget - bakedLightmaps.byteLength;
+            if (!bakedLightmaps.byteLength || maxInputBytes <= 0) throw Error('Invalid lightmap package or source budget');
         }
-        const renderer=this.engine.renderer;
         const profileSize=renderer.device&&lighting?iblSize(lighting.processPreset??lightingFields.processPreset.value,renderer.resourcePolicy,lighting.cubeSize??lightingFields.cubeSize.value):IBL_SIZES.at(-1);
-        let file=await this.read(id,Infinity,signal,{streamHDR:true,seekableGLB:true,seekableSplat:true});
+        let file = await this.read(id, maxInputBytes ?? Infinity, signal, {
+            streamHDR: !bakedLightmaps, seekableGLB: !bakedLightmaps, seekableSplat: !bakedLightmaps
+        });
+        if (bakedLightmaps) {
+            const settings = sceneSettings({lightmapping: {bakedLightmaps: {[packageId]: id}}});
+            const paths = new Map([[packageId, packagePath], [id, file.path]]);
+            validateSceneSettingsAssets(settings, null, paths);
+            signal?.throwIfAborted();
+        }
         if(isEnvironmentVideoAsset(file.path)){
             if(!file.videoURL)throw Error('Expected seekable video URL, not asset bytes');
             const environment=await renderer.environment.prepareVideo(file.videoURL,{size:IBL_SIZES.at(-1),signal,dynamic:false});
@@ -198,11 +234,13 @@ export class ProjectResources {
             this.assets.set(id,item.material);this.loaded.set(id,item);return item;
         }
         if(!/\.glb$/i.test(file.path))throw Error('Expected GLB or material asset');
-        let animated;
         const canonical=new Map();
         let glbInput=file.assetURL??file.blob??assetBytes(file);
         let lodCache=null;
-        if (this.lodProvider && this.lodMode !== 'off' && !forPreview && !nativeStreaming) {
+        if (bakedLightmaps && (glbInput.byteLength ?? glbInput.size) > maxInputBytes) {
+            throw Error('GLB and lightmap exceed source budget');
+        }
+        if (this.lodProvider && this.lodMode !== 'off' && !forPreview && !bakedLightmaps) {
             // Hash the actual source bytes, not a filename, mtime or untrusted manifest field.
             const bytes=glbInput instanceof Uint8Array ? glbInput :
                 glbInput instanceof Blob ? new Uint8Array(await glbInput.arrayBuffer()) :
@@ -220,54 +258,90 @@ export class ProjectResources {
                 encode:levels=>serializeLODArtifact(levels,identity),
                 decode:bytes=>deserializeLODArtifact(bytes,identity)};
         }
-        const model=await this.engine.loadGLB(glbInput,{lodCache,sceneAnimation:true,
-            lodOptions:lodCache?{...lodCache.identity?.parameters}:undefined,signal,name:file.path.split('/').pop(),streaming:nativeStreaming?'auto':false,autoImpostor:false,textureCache:index=>this.textureCache?.(id,'image'+index),forceCompression:file.reimport===true,
-            prepareImport:async(json,signal)=>{
-                animated=!!(json.animations?.length||json.skins?.length||json.meshes?.some(m=>m.primitives?.some(p=>p.targets?.length)));
-                const links=new Map();
-                for(const descriptor of await this.modelLinks(id,signal)){
-                    const primitives=json.meshes?.[descriptor.index]?.primitives;
-                    if(!primitives||primitives.length!==descriptor.primitives.length)throw Error('GLB mesh descriptor mismatch');
-                    for(const [i,p] of primitives.entries()){
-                        const materialId=descriptor.primitives[i].material;if(!materialId)continue;
-                        if(p.material!==undefined&&!Number.isInteger(p.material)||links.has(p.material)&&links.get(p.material)!==materialId)throw Error('Conflicting GLB material link');
-                        links.set(p.material,materialId);
+        const model = await this.engine.loadGLB(glbInput, {
+            lodCache,
+            sceneAnimation: true,
+            lodOptions: lodCache ? {...lodCache.identity?.parameters} : undefined,
+            signal,
+            name: file.path.split('/').pop(),
+            streaming: false,
+            autoImpostor: false,
+            textureCache: index => this.textureCache?.(id, 'image' + index),
+            forceCompression: file.reimport === true,
+            bakedLightmaps,
+            maxInputBytes,
+            prepareImport: async (json, signal) => {
+                const animated = json.animations?.length || json.skins?.length ||
+                    json.meshes?.some(mesh => mesh.primitives?.some(p => p.targets?.length));
+                if (animated && bakedLightmaps) throw Error('Baked GLB requires rigid static content');
+                const links = new Map();
+                for (const descriptor of await this.modelLinks(id, signal)) {
+                    const primitives = json.meshes?.[descriptor.index]?.primitives;
+                    if (!primitives || primitives.length !== descriptor.primitives.length) throw Error('GLB mesh descriptor mismatch');
+                    for (const [i, p] of primitives.entries()) {
+                        const materialId = descriptor.primitives[i].material;
+                        if (!materialId) continue;
+                        if (p.material !== undefined && !Number.isInteger(p.material) ||
+                            links.has(p.material) && links.get(p.material) !== materialId) {
+                            throw Error('Conflicting GLB material link');
+                        }
+                        links.set(p.material, materialId);
                     }
                 }
-                const overrides=new Map();
-                for(const [index,materialId] of links){const item=await this.load(materialId,{signal});if(item.kind!=='material')throw Error('Expected linked material');overrides.set(index,item.material);canonical.set(item.material,materialId);}
-                return {materialOverrides:overrides.size?overrides:null,autoLOD:!animated&&!forPreview&&this.lodMode!=='off'&&(this.lodMode!=='baked-only'||!!lodCache)};
-            }});
-        const keys=[],aliases=new Map();
-        try{
-            model.root.setEnabled(false);
-            const item={kind:'model',id,model,keys,aliases};
-            const register=(key,resource)=>{
-                if(!resource||this.assets.has(key))throw Error('Invalid or duplicate imported resource '+key);
-                this.assets.set(key,resource);
-                keys.push(key);
-            };
-            register(id,model);
-            if(!model.streaming?.primitives){
-                const meshes=model.primitives??model.meshes;
-                for(const [index,mesh] of meshes.entries())register(id+':mesh:'+index,mesh);
-                for(const [index,material] of model.materials.entries()){
-                    const key=id+':material:'+index;
-                    if(canonical.has(material))aliases.set(key,canonical.get(material));
-                    else register(key,material);
+                const overrides = new Map();
+                for (const [index, materialId] of links) {
+                    const item = await this.load(materialId, {signal});
+                    if (item.kind !== 'material') throw Error('Expected linked material');
+                    overrides.set(index, item.material);
+                    canonical.set(item.material, materialId);
                 }
-                if(!animated){
-                    item.document=serializeScene(model.root,{assets:this.assets});
-                    item.document.nodes[0].enabled=true;
-                }
-            }else item.nativeInstance=true;
-            this.loaded.set(id,item);
-            return item;
-        }catch(error){for(const key of keys)this.assets.delete(key);model.destroy();throw error;}
+                const autoLOD = !bakedLightmaps && !animated && !forPreview && this.lodMode !== 'off' &&
+                    (this.lodMode !== 'baked-only' || !!lodCache);
+                return {materialOverrides: overrides.size ? overrides : null, autoLOD};
+            }
+        });
+        return this.registerGLB(id, model, canonical, packageId);
     }
+
+    registerGLB(id, model, canonical, packageId) {
+        const keys = [], aliases = new Map();
+        const register = (key, resource) => {
+            if (!resource || this.assets.has(key)) throw Error('Invalid or duplicate imported resource ' + key);
+            this.assets.set(key, resource);
+            keys.push(key);
+        };
+        try {
+            if (packageId) {
+                const fallback = model.warnings.find(w => w.includes('GLB lightmap fallback'));
+                if (fallback) throw Error(fallback);
+                if (model.animations.length || model.morphs.length || model.animators?.length) {
+                    throw Error('Baked GLB requires rigid static content');
+                }
+                model.lightmapPackage = packageId;
+            }
+            model.root.setEnabled(false);
+            register(id, model);
+            const meshes = model.primitives ?? model.meshes;
+            for (const [index, mesh] of meshes.entries()) register(id + ':mesh:' + index, mesh);
+            for (const [index, material] of model.materials.entries()) {
+                if (material.lightmap) continue;
+                const key = id + ':material:' + index;
+                if (canonical.has(material)) aliases.set(key, canonical.get(material));
+                else register(key, material);
+            }
+            const item = {kind: 'model', id, model, keys, aliases};
+            this.loaded.set(id, item);
+            return item;
+        } catch (error) {
+            for (const key of keys) this.assets.delete(key);
+            model.destroy();
+            throw error;
+        }
+    }
+
     commitMaterial(id,item,replacement,session){
         const r=this.engine.renderer,old=item.material,{material}=replacement;
-        // Native GLB instances and future clones share the updated import recipe.
+        // GLB resources and future clones share the updated import recipe.
         for(const model of this.loaded.values())if(model.kind==='model')model.model.replaceBorrowedMaterial(old,material);
         // The session owns ordinary renders, including skin/morph primitives and flat mirrors.
         const queue=[session.root];
@@ -283,7 +357,7 @@ export class ProjectResources {
     releaseUnused(document,history=[]){
         const before=this.loaded.size;
         if(!before)return {before,after:0,released:0};
-        const active=referencedAssets(document,{includeBakeSources:false}),retained=new Set(active),borrowed=new Set();
+        const active=referencedAssets(document),retained=new Set(active),borrowed=new Set();
         for(const ids of history)for(const id of ids)retained.add(id);
         for(const id of retained){
             const item=this.loaded.get(id);

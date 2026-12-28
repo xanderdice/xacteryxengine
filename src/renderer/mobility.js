@@ -61,7 +61,7 @@ export function inspectRenderPolicy(component) {
 export function lightBakeMode(light){
     const mode=light.bakeMode??'auto';
     if(!['auto','static','mixed','dynamic'].includes(mode))throw Error('Invalid light bakeMode');
-    if(mode==='dynamic'||renderMobility(light,true)!=='static')return 'dynamic';
+    if(mode==='dynamic'||light.mobility==='dynamic'||renderMobility(light,true)!=='static')return 'dynamic';
     return mode==='auto'?'static':mode;
 }
 // Preparation/audit only. Exact dependency values, including direct component

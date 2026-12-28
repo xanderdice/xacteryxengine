@@ -62,7 +62,7 @@ test('ProjectResources supplies a validated artifact to GLB loader with no simpl
     }};
     const provider={read:async args=>{reads.push(args);return artifact;},write:async args=>writes.push(args)};
     const resources=new ProjectResources(engine,new Map(),async()=>({path:'model.glb',bytes:source}),async()=>[],{lodProvider:provider,lodMode:'baked-only'});
-    await resources.load('model',{forScene:true});
+    await resources.load('model');
     assert.equal(reads.length,1);
     assert.equal(reads[0].identity.sourceHash,key.sourceHash);
     assert.equal(writes.length,0);
@@ -77,7 +77,7 @@ test('ProjectResources baked-only cache miss leaves LOD0 and never requests cook
         return {streaming:{primitives:[{}]},root:{setEnabled(){}},meshes:[],materials:[],animations:[],morphs:[],destroy(){}};
     }};
     const resources=new ProjectResources(engine,new Map(),async()=>({path:'model.glb',bytes:source}),async()=>[],{lodProvider:{read:async()=>null},lodMode:'baked-only'});
-    await resources.load('model',{forScene:true});
+    await resources.load('model');
     assert.equal(cooked,0);
 });
 

@@ -31,6 +31,7 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
         const itemsById=new Map();
         const sectionPath=path.join('.'),isLighting=sectionPath==='environment.lighting',isAtmosphere=sectionPath==='environment.atmosphere';
         for(const [key,d] of Object.entries(schema)){
+            if (d.hidden) continue;
             const next=[...path,key],value=data[key];
             if(!Object.hasOwn(d,'value')){
                 const body=componentSection(parent,key,true),heading=body.previousElementSibling,icon=doc.createElement('span');

@@ -10,7 +10,7 @@ A single rigid primitive on a single node becomes one Actant. For a hierarchy, t
 
 Animated models expose their bones as Actants. Attach a prop to a bone by parenting it in the hierarchy. The source node index in `glbNode` keeps the binding stable across renames. The root's `animator` references the GLB, with a zero-based clip index, playback and looping switches, speed multiplier and fade duration in seconds. Select a clip by name and use the preview button to play it in an isolated view. Opening the preview again restarts it. Scripts can call `actant.updateComponent('animator', {clip: 1, fadeDuration: 0.2})` on a model with a second clip.
 
-Saved legacy GLB model references remain readable. Adding a component or child to such a root expands it while preserving its identity. New imports use the editable hierarchy. Existing scene limits and normal prefab and scene validation apply.
+Scene and prefab documents require explicit Actants. Reimport any closed GLB instances in the previous editor before upgrading. Preserve the source node index when duplicating a branch so that bones and lightmap receivers remain identifiable.
 
 ## Project Browser
 
@@ -52,7 +52,6 @@ The Cursor 3D toolbar button selects the numeric cursor position. The current en
 
 ## Remaining parity work and API boundaries
 
-- Legacy GLB model references retain their generated descendants until expanded. New imports expose ordinary Actants immediately.
 - Clip preview runs in a separate game instance. The scene Inspector does not provide a timeline or per-weight animation editor.
 - General structural edits and component changes remain validated scene reloads; renderer-only settings and ordinary pose-only history edits now have in-place routes. Full incremental topology and hot resource replacement are not supported by the current editor-facing API. Raw scene/prefab editing now uses the actual common loader with session restoration; it is not an incremental edit. External scene JSON accepts v2 only, not the legacy local v1 path.
 - Asset thumbnails use still captures. Orbit, timeline scrubbing and exact KTX2 texel inspection are unavailable. Full localization and some advanced visual panel preferences remain incomplete. Audio preview uses browser playback, not the spatial game audio pipeline.

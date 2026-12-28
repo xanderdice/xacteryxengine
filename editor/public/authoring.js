@@ -122,7 +122,7 @@ export function branchPrefab(document,id){
     for(let i=0;i<queue.length;i++){
         const [key,parent]=queue[i],node=document.entities[key];indices.set(key,i);
         const transform=node.matrix?{matrix:node.matrix}:Object.fromEntries(transformKeys.map(k=>[k,node[k]]));
-        nodes.push(structuredClone({parent,name:node.name,enabled:node.enabled,transform,components:Object.entries(node.components).map(([type,data])=>({type,data})),...(node.glbNode!==undefined?{glbNode:node.glbNode}:{}),...(node.model?{model:node.model}:{}),...(node.tags?{tags:node.tags}:{})}));
+        nodes.push(structuredClone({parent,name:node.name,enabled:node.enabled,transform,components:Object.entries(node.components).map(([type,data])=>({type,data})),...(node.glbNode!==undefined?{glbNode:node.glbNode}:{}),...(node.tags?{tags:node.tags}:{})}));
         for(const child of node.children)queue.push([child,i]);
     }
     for(const node of nodes)for(const {type,data} of node.components)if(type==='cameraController'&&indices.has(data.target))data.target=indices.get(data.target);
@@ -130,7 +130,7 @@ export function branchPrefab(document,id){
 }
 export function insertPrefab(document,recipe,parent){
     const {nodes}=prefabDocument(recipe);
-    if(!document.entities[parent]||document.entities[parent].model?.bakeSource)throw Error('Padre de prefab inválido');
+    if(!document.entities[parent])throw Error('Padre de prefab inválido');
     if(Object.keys(document.entities).length+nodes.length>sceneLimits.maxActants)throw Error('Límite de Actantes');
     const ids=nodes.map(()=>crypto.randomUUID()),staged=[];
     for(const [i,node] of nodes.entries()){
@@ -139,7 +139,7 @@ export function insertPrefab(document,recipe,parent){
         const controller=components.cameraController;if(typeof controller?.target==='number'){if(!Number.isInteger(controller.target)||!ids[controller.target])throw Error('Referencia de prefab inválida');controller.target=ids[controller.target];}
         const transform=structuredClone(node.transform);
         if(Object.keys(transform).some(k=>!['matrix',...transformKeys].includes(k)))throw Error('Transform de prefab inválido');
-        const entry={resource_id:ids[i],name:node.name,enabled:node.enabled,parent:i===0?parent:ids[node.parent],children:[],...transform,components,...(node.glbNode!==undefined?{glbNode:node.glbNode}:{}),...(node.model?{model:structuredClone(node.model)}:{}),...(node.tags?{tags:structuredClone(node.tags)}:{})};
+        const entry={resource_id:ids[i],name:node.name,enabled:node.enabled,parent:i===0?parent:ids[node.parent],children:[],...transform,components,...(node.glbNode!==undefined?{glbNode:node.glbNode}:{}),...(node.tags?{tags:structuredClone(node.tags)}:{})};
         staged.push(entry);if(i)staged[node.parent].children.push(ids[i]);
     }
     // Full component/asset validation remains in the common scene loader.
@@ -206,7 +206,11 @@ export function editableGLBTransform(matrix){
     const rotation=Math.abs(Math.cos(y))>1e-6
         ?[Math.atan2(matrix[6]/scale[1],matrix[10]/scale[2]),y,Math.atan2(matrix[1]/scale[0],matrix[0]/scale[0])]
         :[0,y,Math.atan2(-matrix[4]/scale[1],matrix[5]/scale[1])];
-    const reconstructed=compose(position,rotation,scale);
+    // JSON writes negative zero as zero. Keep the imported angles stable across saves.
+    for (let axis = 0; axis < 3; axis++) {
+        if (rotation[axis] === 0) rotation[axis] = 0;
+    }
+    const reconstructed = compose(position, rotation, scale);
     if(matrix.some((value,index)=>Math.abs(value-reconstructed[index])>1e-4*Math.max(1,Math.abs(value))))return {matrix:matrix.slice()};
     return {position,rotation,scale};
 }
@@ -216,7 +220,7 @@ function primitiveRender(primitive) {
         mobility:primitive.skinned?'dynamic':'static',lod:true,impostor:!primitive.skinned};
 }
 
-export function insertGLBHierarchy(document,hierarchy,parent,name,position,existing=null){
+export function insertGLBHierarchy(document,hierarchy,parent,name,position){
     if(!Array.isArray(hierarchy?.nodes)||!Array.isArray(hierarchy.primitives))throw Error('Expected GLB hierarchy');
     const animated=hierarchy.animated||hierarchy.animations?.length||hierarchy.skins?.length||
         hierarchy.primitives.some(p=>p.skinned);
@@ -228,32 +232,33 @@ export function insertGLBHierarchy(document,hierarchy,parent,name,position,exist
         byMesh.set(id,group);
     }
     const node=hierarchy.nodes[0];
-    if(!existing&&!animated&&hierarchy.nodes.length===1&&byMesh.get(key(node))?.length===1){
+    if(!animated&&hierarchy.nodes.length===1&&byMesh.get(key(node))?.length===1){
         const [primitive]=byMesh.get(key(node));
         const local=multiply(compose(position,[0,0,0],[1,1,1]),node.matrix);
         const transform=editableGLBTransform(Array.from(local));
         const render=primitiveRender(primitive);
-        return insertNode(document,nodeDocument(name,parent,{render},transform));
+        const actor = nodeDocument(name, parent, {render}, transform);
+        actor.glbNode = node.index;
+        return insertNode(document, actor);
     }
     // Count once for the complete import. Recounting the scene for every joint is quadratic.
-    let count=Object.keys(document.entities).length+(existing?0:1);
+    let count=Object.keys(document.entities).length + 1;
     for(const source of hierarchy.nodes){
         const length=byMesh.get(key(source))?.length??0;
         count+=1+(length>1?length:0);
     }
     if(count>sceneLimits.maxActants)throw Error('GLB exceeds Actant limit');
-    const root=existing??nodeDocument(name,parent,{},{position});
-    if(animated&&!root.components.animator?.asset){
-        root.components.animator={...createSceneComponent('animator'),asset:hierarchy.source,clip:existing?.model?.clip??0};
+    const root = nodeDocument(name,parent,{},{position});
+    if (animated) {
+        root.components.animator={...createSceneComponent('animator'),asset:hierarchy.source};
     }
-    if(existing)delete root.model;
-    else appendNode(document,root);
+    appendNode(document, root);
     const ids=new Map();
     for(const source of hierarchy.nodes){
         const owner=source.parent===-1?root.resource_id:ids.get(source.parent);
         if(!owner)throw Error('Invalid GLB node order');
         const node=nodeDocument(source.name,owner,{},editableGLBTransform(source.matrix));
-        if(animated)node.glbNode=source.index;
+        node.glbNode = source.index;
         appendNode(document,node);
         ids.set(source.index,node.resource_id);
         const primitives=byMesh.get(key(source))??[];
@@ -266,26 +271,72 @@ export function insertGLBHierarchy(document,hierarchy,parent,name,position,exist
     return root.resource_id;
 }
 
-export const insertRigidGLBHierarchy=insertGLBHierarchy;
 
 // Mesh references use the engine's canonical flat resource handles, not
 // GLB descriptor filenames or an editor-only geometry namespace.
-export function meshReferenceChoices(models,scene,compatibleAssets=null){
-    const choices=[{id:'box',path:'Box'},{id:'sphere',path:'Sphere'},{id:'capsule',path:'Capsule'}],known=new Set(choices.map(item=>item.id));
-    for(const {path,hierarchy} of models){
-        const compatible=!compatibleAssets||compatibleAssets.has(hierarchy.source);
-        const names=new Map();
-        for(const node of hierarchy.nodes)if(node.mesh!==null&&!names.has(node.mesh))names.set(node.mesh,node.name);
-        for(const primitive of hierarchy.primitives){
-            if(known.has(primitive.handle))continue;
-            if(primitive.skinned&&!compatible){known.add(primitive.handle);continue;}
+export function meshReferenceChoices(models, scene) {
+    const choices = [
+        {id: 'box', path: 'Box'},
+        {id: 'sphere', path: 'Sphere'},
+        {id: 'capsule', path: 'Capsule'}
+    ];
+    const known = new Set(choices.map(choice => choice.id));
+    for (const {path, hierarchy} of models) {
+        const names = new Map();
+        for (const node of hierarchy.nodes) {
+            if (node.mesh !== null && !names.has(node.mesh)) names.set(node.mesh, node.name);
+        }
+        for (const primitive of hierarchy.primitives) {
+            if (known.has(primitive.handle)) continue;
             known.add(primitive.handle);
-            choices.push({id:primitive.handle,path:`${path} / ${names.get(primitive.mesh)??'Mesh '+primitive.mesh} / Primitive ${primitive.primitive}`});
+            choices.push({
+                id: primitive.handle,
+                path: `${path} / ${names.get(primitive.mesh) ?? 'Mesh ' + primitive.mesh} / Primitive ${primitive.primitive}`,
+                assetId: hierarchy.source,
+                skinned: !!primitive.skinned,
+                hasMorphs: !!primitive.hasMorphs,
+                nodeIndex: primitive.node
+            });
         }
     }
-    for(const node of Object.values(scene.entities)){
-        const id=node.components.render?.mesh;
-        if(id&&!known.has(id)){known.add(id);choices.push({id,path:id});}
+    for (const node of Object.values(scene.entities)) {
+        const id = node.components.render?.mesh;
+        if (id && !known.has(id)) {
+            known.add(id);
+            choices.push({id, path: id});
+        }
     }
     return choices;
+}
+
+// A picked skinned/morph primitive needs its owning GLB animator. Keep the
+// mesh edit and the required animator in one authored scene transaction.
+export function assignMeshReference(document, ids, choice) {
+    for (const id of ids) {
+        const node = document.entities[id];
+        if (!node?.components.render) throw Error('Componente render inexistente');
+        node.components.render.mesh = choice.id;
+        if (!choice.skinned && !choice.hasMorphs) continue;
+
+        let compatible = false;
+        for (let ancestor = node; ancestor; ancestor = document.entities[ancestor.parent]) {
+            if (ancestor.components.animator?.asset === choice.assetId) {
+                compatible = true;
+                break;
+            }
+        }
+        if (!compatible) {
+            node.components.animator = {
+                ...createSceneComponent('animator'),
+                asset: choice.assetId,
+                clip: 0
+            };
+        }
+        if (node.glbNode === undefined && Number.isInteger(choice.nodeIndex)) {
+            node.glbNode = choice.nodeIndex;
+        }
+        if (choice.skinned) {
+            node.components.render.mobility = 'dynamic';
+        }
+    }
 }

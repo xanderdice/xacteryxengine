@@ -100,7 +100,7 @@ test('range GLB preserves interleaved indexed sample and overlapping view union 
 });
 
 test('local animated and morph GLB ranges preserve simulation definitions, geometry and influences with or without Worker',async()=>{
- const {readFile}=await import('node:fs/promises'),{loadGLB}=await import('../src/assets/glb.js'),{getGLBSimulationDefinition}=await import('../src/assets/glb-instance-nodes.js'),{BrowserWorkerAdapter}=await import('./helpers/browser-worker.js');
+ const {readFile}=await import('node:fs/promises'),{loadGLB}=await import('../src/assets/glb.js'),{describeSceneAnimation}=await import('../src/assets/glb-instance-nodes.js'),{BrowserWorkerAdapter}=await import('./helpers/browser-worker.js');
  const old=globalThis.Worker;
  class NoWholeRead extends Blob{arrayBuffer(){throw Error('unexpected whole-file read');}}
  const setup=async input=>{
@@ -118,7 +118,7 @@ test('local animated and morph GLB ranges preserve simulation definitions, geome
     const full=await setup(bytes),ranged=await setup(new NoWholeRead([bytes]));
     try{
      const a=full.model,b=ranged.model;
-     assert.deepEqual(getGLBSimulationDefinition(b,{morph:true}),getGLBSimulationDefinition(a,{morph:true}));
+     assert.deepEqual(describeSceneAnimation(b),describeSceneAnimation(a));
      assert.deepEqual(b.compatibility,a.compatibility);assert.deepEqual(b.animations,a.animations);
      for(let i=0;i<a.meshes.length;i++)for(const key of ['g','j','w','m'])assert.deepEqual(b.meshes[i].skinAsset[key],a.meshes[i].skinAsset[key]);
      const before=a.importPerformance,after=b.importPerformance;
@@ -163,7 +163,7 @@ test('animated local range cancellation during inverse bind read leaves no publi
 });
 
 test('GLB final owner clears private blueprint registries even when destroyed handles remain reachable',async()=>{
- const {createGLBInstances,getGLBSimulationDefinition}=await import('../src/assets/glb-instances.js'),{World}=await import('../src/core/world.js');
+ const {describeSceneAnimation}=await import('../src/assets/glb-instance-nodes.js'),{createGLBInstances}=await import('../src/assets/glb-instances.js'),{World}=await import('../src/core/world.js');
  const {createSkeleton,createAnimationClip}=await import('../src/animation/pose.js');
  const world=new World(),root=world.createActant('source'),actor=world.createActant('actor');root.addChild(actor);
  const skeleton=createSkeleton([{}]),clip=createAnimationClip(skeleton,{name:'Idle',duration:1,tracks:[]});actor.addComponent('animator',{skeleton,clip});
@@ -171,10 +171,10 @@ test('GLB final owner clears private blueprint registries even when destroyed ha
  const shared={rigs:new Map([[0,{skeleton,clips:[clip]}]]),animations:[{name:'Idle',duration:1,sourceIndex:0}],morphNodes:new Map(),compatibility:{},warnings:[],materials:new Map(),meshCache:new Map(),skinAssets:new Map(),sharePose:true};
  const model=createGLBInstances(engine,{root,actors:new Map([[0,actor]]),morphStates:new Map(),skinMeshes:new Set()},shared),clone=model.instantiate();
  const metadata=model.animations,meshes=model.meshes,materials=model.materials;
- model.destroy();assert.equal(shared.rigs.size,1);assert.equal(clone.getAnimationClip(0),clip);assert.equal(getGLBSimulationDefinition(clone).rigs.length,1);
+ model.destroy();assert.equal(shared.rigs.size,1);assert.equal(clone.getAnimationClip(0),clip);assert.equal(describeSceneAnimation(clone).rigs.length,1);
  clone.destroy();assert.equal(shared.rigs.size,0);assert.equal(shared.morphNodes.size,0);assert.equal(shared.meshCache.size,0);assert.equal(shared.skinAssets.size,0);
  assert.equal(model.animations,metadata);assert.equal(model.meshes,meshes);assert.equal(model.materials,materials);assert.equal(model.animators[0],actor);
- assert.throws(()=>model.instantiate(),/destroyed/);assert.throws(()=>clone.getAnimationClip(0),/destroyed/);assert.throws(()=>getGLBSimulationDefinition(model),/Invalid GLB simulation model/);assert.equal(world.actants.size,1);
+ assert.throws(()=>model.instantiate(),/destroyed/);assert.throws(()=>clone.getAnimationClip(0),/destroyed/);assert.throws(()=>describeSceneAnimation(model),/Invalid scene animation asset/);assert.equal(world.actants.size,1);
 });
 
 

@@ -36,7 +36,10 @@ export class SceneManager {
         this.#requireIdle();const root=this.current;if(!root)throw Error('No managed scene');
         const next=sceneSettings(input),previous=this.#settings.get(root);
         if(!this.engine.renderer?.environment&&['background','lighting'].some(key=>next.environment[key].asset&&next.environment[key].asset!==previous.environment[key].asset))throw Error('Worker cannot load a new HDR asset');
-        if(sameSettingsValue(next,previous))return this.settings;
+        if (sameSettingsValue(next, previous)) return this.settings;
+        if (!sameSettingsValue(next.lightmapping.bakedLightmaps, previous.lightmapping.bakedLightmaps)) {
+            throw Error('Changing baked lightmaps requires scene reload');
+        }
         applyValidatedSceneSettings(this.engine,next,this.#assets.get(root));this.#settings.set(root,next);this.#settingsRevision++;return this.settings;
     }
     get loaded(){
@@ -110,7 +113,7 @@ export class SceneManager {
         // World size is an upper bound on managed actors. Only count the
         // subtrees when detached asset templates could prevent a valid spawn.
         const available=sceneLimits.maxActants-(this.engine.world.actants.size-1);
-        const maxActants=Array.isArray(document?.nodes)&&document.nodes.length<=available&&!document.nodes.some(n=>n.model)
+        const maxActants=Array.isArray(document?.nodes)&&document.nodes.length<=available
             ?available:sceneLimits.maxActants-this.loaded.reduce((n,a)=>n+sceneActantCount(a),0);
         if(maxActants<1)throw Error('Managed scene actant budget exhausted');
         this.#busy=true;

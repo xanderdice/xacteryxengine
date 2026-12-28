@@ -12,10 +12,14 @@ export function referencedAssets(document,{includeAudio=true,includeScripts=true
     // Preserve discovery order (models, renders, audio, scripts) without allocating
     // a full component array per kind during each history capture.
     const ids=new Set(),renderIds=new Set(),audioIds=new Set(),scriptIds=new Set();
+    if (includeBakeSources) {
+        for (const [packageId, sourceId] of Object.entries(document.settings?.lightmapping?.bakedLightmaps ?? {})) {
+            ids.add(packageId);
+            ids.add(sourceId);
+        }
+    }
     const flat=document.version===2;
     for(const node of flat?Object.values(document.entities??{}):document.nodes??[]){
-        if(typeof node.model?.asset==='string')ids.add(node.model.asset);
-        if(includeBakeSources&&typeof node.model?.bakeSource==='string')ids.add(node.model.bakeSource);
         const components=node.components;
         const animator=flat?components?.animator:components?.find(c=>c.type==='animator')?.data;
         if(animator?.asset)ids.add(animator.asset);

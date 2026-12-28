@@ -22,7 +22,7 @@ function addRig(scene){
     return {actor,child};
 }
 
-test('one resident GLB supports both legacy model and ordinary render in either loading order',async()=>{
+test('one resident GLB supplies two independent Actant hierarchies in either clip order',async()=>{
     const bytes=await readFile(new URL('./fixtures/animated-robot.glb',import.meta.url));
     const world=new World(),meshes=new Set(),materials=new Set(),assets=new Set();
     const renderer={world,meshes,materials,createMaterial(data){materials.add(data);return data;},
@@ -34,18 +34,19 @@ test('one resident GLB supports both legacy model and ordinary render in either 
         }};
     const engine={world,root:world.root,renderer,createActant:name=>world.createActant(name),
         loadGLB:(input,options)=>loadGLB(engine,input,options)};
-    for(const legacyFirst of [true,false]){
+    for (const firstClip of [0, 1]){
         let reads=0;
         const resources=new ProjectResources(engine,[],async()=>{reads++;return {bytes,path:'Animated.glb'};});
         const scene=document();
-        const legacy=()=>insertNode(scene,{...nodeDocument('Legacy',scene.root),model:{asset:id,clip:0}});
-        if(legacyFirst)legacy();else addRig(scene);
+        const firstActor = addRig(scene).actor;
+        scene.entities[firstActor].components.animator.clip = firstClip;
         await resources.prepare(scene);
         const first=await resources.load(id);
         assert.equal(resources.assets.get(id),first.model);
         assert.ok(assets.has(resources.assets.get(mesh).skinAsset));
         assert.ok(materials.has(resources.assets.get(material)));
-        if(legacyFirst)addRig(scene);else legacy();
+        const secondActor = addRig(scene).actor;
+        scene.entities[secondActor].components.animator.clip = 1 - firstClip;
         await resources.prepare(scene);
         assert.equal(reads,1);
         const root=instantiateScene(engine,scene,{assets:resources.assets});
@@ -56,7 +57,7 @@ test('one resident GLB supports both legacy model and ordinary render in either 
         const capture=serializeScene(root,{assets:resources.assets,format:'entities'});
         for(const node of Object.values(scene.entities)){
             assert.deepEqual(capture.entities[node.resource_id].components,node.components);
-            assert.deepEqual(capture.entities[node.resource_id].model,node.model);
+            assert.deepEqual(capture.entities[node.resource_id].children, node.children);
         }
         root.destroy();
         assert.equal(meshes.size,1);

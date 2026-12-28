@@ -226,6 +226,135 @@ async function compressIBLProfiles(cube,work,check,profileSize){
     }
     return {profiles,bytes};
 }
+// Reflection mip faces retain the renderer's native binary16 representation.
+// Base64 is only a JSON transport; no additional asset format is introduced.
+export function encodeProbeBake(sh, reflection=null){
+    const baked={};
+    if(sh)baked.sh=Array.from(sh);
+    if(reflection)baked.reflection={size:reflection[0].size,levels:reflection.map(level=>level.faces.map(face=>{
+        const bytes=new Uint8Array(face.buffer,face.byteOffset,face.byteLength);
+        let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+        return btoa(binary);
+    }))};
+    const json=JSON.stringify(baked);
+    if(json.length>=256*1024)throw Error('Light Probe bake exceeds scene budget');
+    return json;
+}
+export function decodeProbeBake(json){
+    if(!json)return {sh:null,reflection:null};
+    if(json.length>=256*1024)throw Error('Light Probe bake exceeds scene budget');
+    const data=JSON.parse(json),sh=data.sh?new Float32Array(data.sh):null;
+    if(sh&&(sh.length!==36||!sh.every(Number.isFinite)))throw Error('Invalid Light Probe SH');
+    const cube=data.reflection;
+    const reflection=cube?.levels.map((faces,mip)=>{
+        const size=cube.size>>mip;
+        return {size,faces:faces.map(value=>{
+            const binary=atob(value),bytes=new Uint8Array(binary.length);
+            for(let i=0;i<bytes.length;i++)bytes[i]=binary.charCodeAt(i);
+            return new Uint16Array(bytes.buffer);
+        })};
+    })??null;
+    if(reflection)prepareLocalProbes([{center:[0,0,0],halfExtent:[1,1,1],blendDistance:1,sh,reflection}]);
+    return {sh,reflection};
+}
+// An explicit user action, never part of the frame loop. The temporary
+// camera is render-only and never registered in the authoritative World.
+export async function bakeLightProbe(renderer,actant){
+    const probe=actant?.getComponent?.('lightProbe');
+    if(!probe?.enabled||!actant.active||actant.destroyed)throw Error('An active Light Probe Actant is required');
+    if(renderer.probeBakeInProgress)throw Error('Light Probe bake already running');
+    const size=32,mat=actant.transform.update(),center=[mat[12],mat[13],mat[14]];
+    const directions=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+    const up=[[0,-1,0],[0,-1,0],[0,0,1],[0,0,-1],[0,-1,0],[0,-1,0]];
+    const previous={width:renderer.width,height:renderer.height,hdr:renderer.hdr,hdrView:renderer.hdrView,depth:renderer.depth,depthView:renderer.depthView,enabled:probe.enabled,gizmos:renderer.gizmos?.enabled,background:renderer.environment?.background,backgroundOnly:renderer.environment?.backgroundOnly,probes:renderer.environment?.probes,occlusionActive:renderer.occlusion?.active,occlusionDirty:renderer.occlusion?.dirty,occlusionEnabled:renderer.occlusion?.enabled};
+    const usage=GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC;
+    const post=renderer.postprocessing;
+    const postState=post?{targets:post.targets,resourceKey:post.resourceKey,postBytes:post.postBytes,
+        groupCache:post.groupCache,groups:post.groups,active:post.temporal?.active}:null;
+    let output,temporaryHDR,temporaryDepth;
+    const faces=[];
+    renderer.probeBakeInProgress=true;
+    try{
+        probe.enabled=false;
+        if(post){
+            // Isolate post targets: a 32x32 capture must never release the
+            // viewport's AO/bloom/volume allocations or temporal history.
+            post.targets=new Map();post.resourceKey=null;post.postBytes=0;
+            post.groupCache=new Map();
+        }
+        if(!probe.captureSky&&renderer.environment){renderer.environment.background=false;renderer.environment.backgroundOnly=false;}
+        if(renderer.gizmos)renderer.gizmos.enabled=false;
+        // Swap renderer-owned targets without releasing the original resources.
+        // readHDR always reads renderer.hdr, not the presentation target.
+        if(renderer.resources&&previous.hdr&&previous.depth){
+            temporaryHDR=renderer.resources.texture('Light Probe HDR',{size:[size,size],format:'rgba16float',usage:usage|GPUTextureUsage.TEXTURE_BINDING},size*size*8);
+            temporaryDepth=renderer.resources.texture('Light Probe depth',{size:[size,size],format:'depth32float',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING},size*size*4);
+            renderer.hdr=temporaryHDR;renderer.hdrView=temporaryHDR.createView();
+            renderer.depth=temporaryDepth;renderer.depthView=temporaryDepth.createView();
+            renderer.width=size;renderer.height=size;
+        }
+        output=renderer.resources.texture('Light Probe temporary output',{size:[size,size],format:renderer.format,usage},size*size*4);
+        const view=output.createView();
+        for(let face=0;face<6;face++){
+            const direction=directions[face],basis=up[face],forward=[direction[0],direction[1],direction[2]];
+            const camera={world:renderer.world,active:true,getComponent:type=>type==='camera'?{enabled:true,fov:90,near:.1,far:1000,target:center.map((v,i)=>v+direction[i])}:null,
+                transform:{update:()=>{
+                    const right=[basis[1]*forward[2]-basis[2]*forward[1],basis[2]*forward[0]-basis[0]*forward[2],basis[0]*forward[1]-basis[1]*forward[0]];
+                    return new Float32Array([right[0],right[1],right[2],0,basis[0],basis[1],basis[2],0,forward[0],forward[1],forward[2],0,...center,1]);
+                }}};
+            renderer.render(camera,null,{view,width:size,height:size});
+            const hdr=await renderer.readHDR();
+            const rgb=new Float32Array(size*size*3);
+            for(let i=0;i<size*size;i++)for(let c=0;c<3;c++)rgb[i*3+c]=fromHalf(hdr[i*4+c]);
+            faces.push(rgb);
+        }
+        const sampler=cubeSampler(size,faces);
+        const sh=probe.mode==='reflection'?null:diffuseSH(sampler);
+        const reflection=probe.mode==='diffuse'||probe.reflectionAsset?null:bakeCube(sampler,32);
+        return encodeProbeBake(sh,reflection);
+    }finally{
+        probe.enabled=previous.enabled;
+        if(renderer.environment){
+            if(previous.background!==undefined)renderer.environment.background=previous.background;
+            if(previous.backgroundOnly!==undefined)renderer.environment.backgroundOnly=previous.backgroundOnly;
+        }
+        if(renderer.gizmos)renderer.gizmos.enabled=previous.gizmos;
+        if(output)renderer.resources.release(output);
+        if(post&&postState){
+            for(const target of post.targets.values())renderer.resources.release(target.texture);
+            post.targets=postState.targets;post.resourceKey=postState.resourceKey;
+            post.postBytes=postState.postBytes;post.groupCache=postState.groupCache;
+            post.groups=postState.groups;post.dirty=true;
+            if(post.temporal)post.temporal.active=postState.active;
+        }
+        if(temporaryHDR||temporaryDepth){
+            renderer.hdr=previous.hdr;renderer.hdrView=previous.hdrView;
+            renderer.depth=previous.depth;renderer.depthView=previous.depthView;
+            renderer.width=previous.width;renderer.height=previous.height;
+            if(temporaryHDR)renderer.resources.release(temporaryHDR);
+            if(temporaryDepth)renderer.resources.release(temporaryDepth);
+        }else if(renderer.width!==previous.width||renderer.height!==previous.height){
+            renderer.resize({view:renderer.hdrView,width:previous.width,height:previous.height});
+        }
+        // Authored probes own the next scene sync. Restoring the temporary list here
+        // would upload an obsolete cube array, only to replace it next frame.
+        if(previous.probes&&renderer.environment?.probes!==previous.probes){
+            const authored=renderer.world?.query?.('lightProbe');
+            let hasActiveAuthoredProbe=false;
+            if(authored)for(const component of authored){
+                if(component.enabled&&component.actant?.active&&!component.actant.destroyed){hasActiveAuthoredProbe=true;break;}
+            }
+            if(!hasActiveAuthoredProbe)renderer.environment.setProbes(previous.probes);
+        }
+        if(renderer.occlusion){
+            renderer.occlusion.active=previous.occlusionActive;
+            renderer.occlusion.dirty=previous.occlusionDirty;
+            renderer.occlusion.enabled=previous.occlusionEnabled;
+        }
+        renderer.probeBakeInProgress=false;
+        renderer.probeSelectedCount=-1;
+    }
+}
 // Up to four authored regional volumes. No per-object buffers or new passes.
 export const MAX_LOCAL_PROBES=4;
 const PROBE_WORDS=48,ENV_WORDS=44+MAX_LOCAL_PROBES*PROBE_WORDS;
@@ -992,7 +1121,7 @@ export class EnvironmentManager {
         const samples=sample===this.proceduralSource&&this.atmosphereSettings?.enabled?atmosphereProcessing(this.atmosphereSettings,this.r.resourcePolicy).samples:64;
         const precompressed=prepared?.compressedCubes?.[size],baked=precompressed??(prepared?selectIBLCube(prepared.cube,size):bakeCube(sample,size,samples)),compressed=!!prepared&&supportsBC6H(this.device,size,size),cubeBytes=baked.reduce((n,l)=>n+6*(compressed?bc6hBytes(l.size,l.size):l.size*l.size*8),0),cubes=[baked],layers=[];
         const limit=this.device.limits?.maxTextureArrayLayers??256,target=this.r.resourcePolicy?.plan.trackedTarget??Infinity,constrained=!!prepared?.reopenIBL||!includeProbes,pending=constrained?(this.r.resourcePolicy?.pendingLODBytes??0):0;
-        const probes=includeProbes&&this.enabled?this.probes:[];
+        const probes=includeProbes&&(this.enabled||this.probes.some(p=>p.reflection))?this.probes:[];
         for(const p of probes){
             if(p.reflection?.[0].size===size&&(cubes.length+1)*6<=limit&&this.resources.bytes+pending+(cubes.length+1)*cubeBytes<=target){layers.push(cubes.length);cubes.push(p.reflection);}else layers.push(0);
         }
@@ -1094,7 +1223,11 @@ export class EnvironmentManager {
             }else if(this.residentSize!==1||this.residentReloadable){this.video?.releaseScratch();this.allocate(()=>[0,0,0],1);}
             this.dirty=false;
         }
-        const needsCube=this.enabled||this.skyVisible&&this.backgroundPrepared===undefined&&!this.preparedHDR?.skyView;
+        const probesActive=(this.probes?.length??0)>0&&this.bakedProbesValid!==false;
+        // A previously enabled IBL may leave SH coefficients in the uniform.
+        // With no IBL and no active probes they must not survive the transition.
+        if(!this.enabled&&!probesActive&&this.data[0]!==0)this.data.fill(0,0,36);
+        const needsCube=this.enabled||probesActive&&this.probes.some(p=>p.reflection)||this.skyVisible&&this.backgroundPrepared===undefined&&!this.preparedHDR?.skyView;
         const prepared=this.preparedHDR;
         if(prepared?.reopenIBL&&this.iblAttempt&&(this.iblAttempt.prepared!==prepared||this.iblAttempt.size!==this.size)){
             this.iblRequest?.abort();this.iblAttempt=null;
@@ -1123,12 +1256,21 @@ export class EnvironmentManager {
         this.data[31] = this.weather.processing?.cloudOctaves ?? 2;
         // Periodic water waves are world-anchored across Floating Origin changes.
         const origin=this.r?.world?.origin;this.data[23]=(origin?.[0]??0)%16;this.data[27]=(origin?.[2]??0)%16;
-        this.data[36]=this.enabled&&(!dynamic||!!this.video)?Math.max(0,this.intensity)*(this.weather.frame?.environmentScale??1):0;
+        this.data[36]=this.enabled&&(!dynamic||!!this.video)?Math.max(0,this.intensity)*(this.weather.frame?.environmentScale??1):probesActive?1:0;
         this.data[37]=this.levels-1;
         this.data[38]=this.skyVisible?(this.backgroundIntensity??this.intensity)*(this.weather.frame?.environmentScale??1):0;
-        this.data[39]=Number(this.enabled);
+        this.data[39]=Number(this.enabled||probesActive);
+        if(!this.enabled&&probesActive){
+            // Constant ambient irradiance as the fallback outside local volumes.
+            for(let coefficient=0;coefficient<9;coefficient++){
+                const offset=coefficient*4;
+                this.data[offset]=0;this.data[offset+1]=0;this.data[offset+2]=0;
+            }
+            const scale=this.ambient.intensity/0.2820947918;
+            for(let channel=0;channel<3;channel++)this.data[channel]=this.ambient.color[channel]*scale;
+        }
         // Original environment parameters remain the only recurring upload when static.
-        if(this.probes){const origin=this.r.world.origin;if(this.probeOrigin!==origin||this.probesEnabled!==this.enabled){this.data.fill(0,40);const probes=this.enabled&&this.bakedProbesValid!==false?this.probes:[];this.data[40]=probes.length;
+        if(this.probes){const origin=this.r.world.origin;if(this.probeOrigin!==origin||this.probesEnabled!==probesActive){this.data.fill(0,40,ENV_WORDS);const probes=probesActive?this.probes:[];this.data[40]=probes.length;
             for(let i=0;i<probes.length;i++){
                 const p=probes[i],j=44+i*PROBE_WORDS;
                 const local=p.center.map((v,k)=>v-origin[k]);
@@ -1140,10 +1282,10 @@ export class EnvironmentManager {
                 this.data[j+44]=Number(!!p.sh);
                 this.data[j+45]=this.probeLayers[i]??0;
             }
-            this.device.queue.writeBuffer(this.uniform,160,this.data.subarray(40));this.probeOrigin=origin;this.probesEnabled=this.enabled;}}
+            this.device.queue.writeBuffer(this.uniform,160,this.data.subarray(40));this.probeOrigin=origin;this.probesEnabled=probesActive;}}
         this.device.queue.writeBuffer(this.uniform,0,this.data.subarray(0,40));return lighting;}
     inspectProbes(){
-        return {configured:this.probes.length,diffuse:this.enabled&&this.bakedProbesValid!==false?this.probes.filter(p=>p.sh).length:0,...(this.bakedProbeLighting?{bakedValid:this.bakedProbesValid}:{}),reflections:this.enabled?this.probeLayers.filter(Boolean).length:0,reflectionFallback:this.enabled?this.probes.filter(p=>p.reflection).length-this.probeLayers.filter(Boolean).length:0,reflectionBytes:this.enabled?this.bytes*this.probeLayers.filter(Boolean).length/(1+this.probeLayers.filter(Boolean).length):0};
+        return {configured:this.probes.length,diffuse:this.probes.length&&this.bakedProbesValid!==false?this.probes.filter(p=>p.sh).length:0,...(this.bakedProbeLighting?{bakedValid:this.bakedProbesValid}:{}),reflections:this.probes.length&&this.bakedProbesValid!==false?this.probeLayers.filter(Boolean).length:0,reflectionFallback:this.probes.length&&this.bakedProbesValid!==false?this.probes.filter(p=>p.reflection).length-this.probeLayers.filter(Boolean).length:0,reflectionBytes:this.probes.length&&this.bakedProbesValid!==false?this.bytes*this.probeLayers.filter(Boolean).length/(1+this.probeLayers.filter(Boolean).length):0};
     }
     bindings(sky=false){return [buf(this.uniform),sky?this.skyCubeView:this.view,this.sampler];}
 }

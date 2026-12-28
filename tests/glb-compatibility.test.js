@@ -79,7 +79,7 @@ test('geometry cancellation during worker construction rolls back the leased idl
 });
 
 test('project GLB publishes first-use handles and animates rigid channels beside a skin and morph',async()=>{
-    const {getGLBSimulationDefinition}=await import('../src/assets/glb-instances.js');
+    const {describeSceneAnimation}=await import('../src/assets/glb-instance-nodes.js');
     const {openTestWorker}=await import('./fixtures/simulation-worker-node.js');
     const {insertGLBHierarchy,nodeDocument}=await import('../editor/public/authoring.js');
     const {nodeMatrix,glbPrimitiveLayout}=await import('../src/assets/glb-data.js');
@@ -119,9 +119,9 @@ test('project GLB publishes first-use handles and animates rigid channels beside
             assert.ok(resources.assets.get(id+':mesh:0').skinAsset);
             assert.equal(resources.assets.get(id+':mesh:1'),model.getStaticMesh(1,0));
             assert.equal(model.primitives.length,2);
-            const definition=getGLBSimulationDefinition(model,{morph:true});
+            const definition=describeSceneAnimation(model);
             const renderAssets=[['matte','material'],...primitives.map(p=>[p.handle,'mesh'])];
-            const ready=await client.request('init',{scene,startPaused:true,options:{models:[[id,definition]],renderAssets}});
+            const ready=await client.request('init',{scene,startPaused:true,options:{animationAssets:[[id,definition]],renderAssets}});
             assert.equal(ready.poses.length,morphOnly?2:1);
             assert.equal(ready.morphs.length,morphOnly?2:1);
             for(let i=0;i<30;i++)await client.step();

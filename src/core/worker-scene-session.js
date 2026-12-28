@@ -8,13 +8,13 @@ import {preparePresentation,submitPresentation,updateUnscaledSystems,needsPresen
 // Gameplay execution of a compatible scene. The Worker is the only simulation
 // owner; rAF schedules input/presentation, never advances a simulation Clock.
 export class WorkerSceneSession {
-    static async open(engine,scene,{assets,moduleURL,scriptEntries,runtimeRole='standalone',remoteInput=false,interpolatePhysics=false,morph=false,interpolatePoses=false,remoteAudio=false,prefabs=[],deferredPrefabs=[],preparePrefab=null,systems:systemOptions,runtimePolicy=engine.simulationConfig.runtimePolicy}={}){
+    static async open(engine,scene,{assets,moduleURL,scriptEntries,runtimeRole='standalone',remoteInput=false,interpolatePhysics=false,interpolatePoses=false,remoteAudio=false,prefabs=[],deferredPrefabs=[],preparePrefab=null,systems:systemOptions,runtimePolicy=engine.simulationConfig.runtimePolicy}={}){
         const systems=simulationSystems(systemOptions);
         let projection,client,session,physicsAdmission;
         const settings=sceneSettings(scene.settings);if(engine.renderer?.environment)validateSceneSettingsAssets(settings,assets);
         try{
             if(deferredPrefabs.length&&typeof preparePrefab!=='function')throw Error('Deferred prefab loader required');
-            projection=createWorkerScenePresentation(engine.renderer,scene,{assets,remoteInput,interpolatePhysics,morph,interpolatePoses,remoteAudio,prefabs,deferredPrefabs});
+            projection=createWorkerScenePresentation(engine.renderer,scene,{assets,remoteInput,interpolatePhysics,interpolatePoses,remoteAudio,prefabs,deferredPrefabs});
             const clock=engine.simulationConfig,renderer=engine.renderer;
             if(renderer.world.components.get('particleSystem')?.size||renderer.world.components.get('volumeEffect')?.size)await renderer.particles.init();
             physicsAdmission=systems.physics?renderer.resourcePolicy?.openPhysicsAdmission?.(globalThis.navigator?.hardwareConcurrency,(renderer.assetJobs?.active??0)+(renderer.lodJobs?.active??0)):undefined;
@@ -125,7 +125,7 @@ export class WorkerSceneSession {
             if(job.error)throw job.error;
             const {document,rollback}=job.prepared;
             const staged=this.projection.stagePrefab(document);
-            await this.client.request('registerPrefab',{prefab:job.id,document,renderAssets:staged.renderAssets,models:staged.models});
+            await this.client.request('registerPrefab',{prefab:job.id,document,renderAssets:staged.renderAssets,animationAssets:staged.animationAssets});
             staged.commit();this.deferredPrefabs.delete(job.id);
         }catch(error){
             await job.prepared?.rollback?.();

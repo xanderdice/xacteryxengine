@@ -1,3 +1,93 @@
+## 0.10.168 — Probe Bake Resource Ownership & SH Hygiene
+
+- Track and release the six-face bake output through the existing GPU Resources owner, including error paths.
+- Restore both sky background flags after captures without sky, and avoid restoring stale environment probes when active authored Light Probes own scene synchronization.
+- Clear stale global SH coefficients when both IBL and local probes are inactive; retain the existing low-end diffuse-only policy.
+- Extend regression coverage for tracked bake output, state restoration, scene ownership and SH cleanup.
+
+## 0.10.167 — Offscreen Hi-Z Resource Preservation
+
+- Skip viewport occlusion preparation for offscreen Light Probe captures without releasing the persistent depth pyramid or its uniform buffer.
+- Restore the occlusion runtime flags after baking, including on errors; retain the existing cluster capacity and isolated postprocessing targets.
+- Keep the physical Light Probe GPU accounting assertion immediately after baking, before installing the baked data or rendering another viewport frame.
+- Add regression coverage for tracked GPU bytes and preservation of preallocated viewport occlusion resources.
+
+## 0.10.166 — Local Probe Activation & Hybrid Lighting Stability
+
+- Evaluate local diffuse SH and reflection probes even when global lighting uses ambient mode, retaining ambient irradiance outside their volumes.
+- Keep manual environment probes installed when the scene has no authored Light Probe components.
+- Preserve clustered-light GPU list capacity during offscreen probe capture; do not shrink viewport buffers for 32×32 faces.
+- Keep the low-end performance profile SH-only, with no local reflection cubemap uploads.
+- Correct the local-probe uniform upload range so updating probes never clears the global SH/lighting parameters.
+- Extend probe regression tests for ambient/IBL activation and explicit probe ownership.
+
+## 0.10.165 — Light Probe fallback and sky capture regression fixes
+
+- Reuse prepared HDR spherical harmonics for unbaked probes; never pass a non-callable source to `diffuseSH`.
+- Invalidate the fallback when the environment revision changes, without per-frame decoding or allocations on unchanged frames.
+- Toggle the writable background state during sky-excluded captures and restore it in `finally`; never assign to the read-only `skyVisible` getter.
+- Add regression tests for both reported runtime exceptions.
+
+## 0.10.164 — Light Probe capture isolation and scene probe hot path
+
+- Isolate offscreen HDR and depth targets during Light Probe baking and restore renderer-owned resources in `finally`.
+- Reuse candidate records and fixed-size selection state to avoid temporary allocations in unchanged probe frames.
+- Add a physical Light Probe audit to the Unified Update Lab.
+
+## 0.10.163 — Authored Light Probes (development)
+
+- Add validated `lightProbe` scene components and Worker presentation support.
+- Select up to four local probes by camera proximity and cache decoded SH/cubemap bake data.
+- Add explicit six-face HDR capture API, compact binary16/base64 mip persistence and low-end SH-only selection.
+- Add Editor creation, hierarchy icon, selected-volume wireframe, bake/clear controls and regression tests.
+- Keep `AGENTS.md` unchanged.
+
+## 0.10.162 — Multi-shadow directional caster placement
+
+- Move the directional shadow caster away from the right point-light caster in screen space and update its expected floor-shadow and control anchors.
+- Preserve the existing HDR contrast, 14-view construction, cache reuse, GPU cleanup, and quality-budget assertions without changes to engine or Editor.
+
+## 0.10.161 — Physical multi-shadow region separation
+
+- Move only the directional-light shadow caster farther along the floor and update its expected HDR shadow/control anchors to separate the three physical sampling regions.
+- Preserve the existing 14-view build, static-cache reuse, HDR contrast, GPU release assertions and quality budgets.
+- No engine, Editor or AGENTS.md changes.
+
+## 0.10.160 — Deterministic physical multi-shadow certification
+
+- Measure the forced initial 14-view shadow-map build separately from the following unchanged cached frame in Unified Update Lab.
+- Replace global HDR maxima with bounded, world-projected floor-shadow regions and per-light differential 3×3 luminance samples.
+- Require distinct projected regions, complete GPU cleanup and the unchanged balanced/performance quality budgets.
+- Leave the engine renderer, Editor and AGENTS.md untouched.
+
+## 0.10.159 — Light mobility and physical multi-light shadow audit
+
+- Add validated `light.mobility` (`static` by default, `dynamic` opt-out of automatic static bake), with automatic Inspector field and configured/effective diagnostics.
+- Preserve static shadow-depth caching while dynamic lights refresh their depth views.
+- Add a Unified Update Lab physical HDR multi-light shadow scenario to the standard JSON report.
+- Preserve low-end performance shadow limits and native dependencies.
+
+## 0.10.158 — Multiple simultaneous shadow-casting lights
+
+- Increase shadow array capacity from 8 to 24 layers; balanced quality now allocates up to 16 views, enough for a two-cascade directional light and two six-face point lights, plus two spot lights.
+- Keep the low-end performance profile at two views; honor manual limits and GPU texture-layer limits, with the existing GPU budget-based resolution cap.
+- Reserve complete shadow-view ranges per light and prevent cascades from overflowing the layer budget.
+- Add regression tests for directional + two point + spot lights, distinct GPU sampling slots and low-budget atomic rejection.
+
+## 0.10.157 — Editor component and GLB mesh authoring
+
+- Offer every `sceneComponentSchemas` component in the add-component menu; when editing multiple Actantes, only omit types already present on all of them and never overwrite existing instances.
+- Show every GLB primitive in the render mesh picker, including skinned and morph primitives. Apply the mesh and its required animator in one authored scene transaction, reusing a compatible ancestor animator.
+- Shorten viewport statistic labels to DrawCalls and Triángulos, including English translations.
+- Remove manual script attribute creation; use declared static attributes and preserve existing values for scripts without declarations.
+- Preserve the prefab system and the engine/Worker boundary unchanged.
+
+## 0.10.156 — Component-only GLB scenes
+
+- Store every mesh on an Actant with a render component. Animated hierarchies use an animator and explicit children. Closed model nodes are no longer accepted.
+- Transfer only animation data and logical handles to the simulation Worker. Use Actant GUIDs for poses, morphs and presentation topology.
+- Bind static GLB lightmaps through settings.lightmapping.bakedLightmaps. Validate IDs, resource types, receiver mobility and the source digest.
+
 ## 0.10.155 — Presentation resource and editor lifecycle audit
 
 - Reuse camera and lighting scratch values in hot presentation paths.

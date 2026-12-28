@@ -1,6 +1,5 @@
 import {deltaEligible,encodeSnapshotDelta} from './snapshot-delta.js';
-import {createHeadlessGLBTemplate,getHeadlessGLBMorphs,headlessGLBMembers} from '../assets/glb-instance-nodes.js';
-import {getGLBSourceIdentity} from '../assets/glb-identity.js';
+import {readSceneAnimation, getSceneMorphs} from '../assets/glb-instance-nodes.js';
 import {chunkSizeField,resolveChunkSize} from '../streaming/world-grid.js';
 import {World,validGuid} from './world.js';
 import {Clock} from './clock.js';
@@ -15,23 +14,18 @@ import {cameraViewTarget,updateCameraController} from './camera.js';
 import {SimulationInput,cameraRelativeMove,readPlayerControls} from './input.js';
 import {PhysicsPresentation} from './physics-presentation.js';
 import {AudioClipCommands} from '../audio/audio.js';
-import {sceneModelAsset,captureWorkerAudioComponents,workerAudioTypes,sceneLimits,captureSceneComponent,captureWorkerRender,captureWorkerLight,captureWorkerEffect,workerEffectTypes,validateWorkerControlComponent,workerDynamicComponentTypes,sceneComponentSchemas,validateSceneComponent,runtimePrefabSelection} from './scene.js';
+import {captureWorkerAudioComponents,workerAudioTypes,sceneLimits,captureSceneComponent,captureWorkerRender,captureWorkerLight,captureWorkerEffect,workerEffectTypes,validateWorkerControlComponent,workerDynamicComponentTypes,sceneComponentSchemas,validateSceneComponent,runtimePrefabSelection} from './scene.js';
 
 const WORKER_STEP_BUDGET_RATIO=.75;
 const STEP_TIMING_WINDOW=120;
 const STEP_P95_REFRESH_STEPS=15;
 const STEP_P95_QUANTILE=.95;
 const dynamicComponentTypes=new Set(workerDynamicComponentTypes);
-function usesLocalMatrix(a){
-    const source=getGLBSourceIdentity(a);
-    return !!source&&source.key!=='root';
-}
-
 // The Worker owns authoritative data. The consumer pulls complete matrices
 // for a declared layout; authored scenes publish a new revision when their layout changes.
 // No GPU objects, DOM or editor privileges cross it.
 export function createSimulationEndpoint(post,{createContactWorker=null,registerScripts=null}={}) {
-    let engine,targets,metrics,poseTargets=[],morphTargets=[],snapshotFloats=0,sceneShape,sceneRevision,sceneDataRevision,localMatrices,timer=null,paused=true,closed=false,initializing=false,fault=null,interpolatePoses=false,combinedInterpolation=false,poseEpoch=0,visualMatrixOffset=0,audioActors=[],audioByActor=new Map(),audioSequence=0,sceneRoot,topologyRevision=0,topologyDirty=false,prefabRequest=null,workerRenderCount=0,workerModelNodes=0;
+    let engine,targets,metrics,poseTargets=[],morphTargets=[],snapshotFloats=0,sceneShape,sceneRevision,sceneDataRevision,timer=null,paused=true,closed=false,initializing=false,fault=null,interpolatePoses=false,combinedInterpolation=false,poseEpoch=0,visualMatrixOffset=0,audioActors=[],audioByActor=new Map(),audioSequence=0,sceneRoot,topologyRevision=0,topologyDirty=false,prefabRequest=null,workerRenderCount=0,workerAnimationAssets=0;
     let recoveryChannel=null,settingsRevision=-1;
     // Fixed-size rolling timing window; no per-step allocations or sorts.
     const stepSamples=new Float64Array(STEP_TIMING_WINDOW),stepScratch=new Float64Array(STEP_TIMING_WINDOW);
@@ -55,42 +49,51 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
     let deltaBase=null,deltaScratch=null,deltaId=null,deltaTopology=-1,deltaCooldown=0;
     // Shared admission for initial definitions and subsequently prepared assets.
     // A failed prefab registration never publishes a partial logical registry.
-    function stageAssets(assets,renders,models){
-        if(!Array.isArray(renders)||!Array.isArray(models)||workerRenderCount+renders.length>3*sceneLimits.maxActants||models.length>sceneLimits.maxActants)throw Error('Invalid worker asset definitions');
-        const staged=new Map();let nodes=0;
+    function stageAssets(assets,renders,animationAssets){
+        if(!Array.isArray(renders)||!Array.isArray(animationAssets)||workerRenderCount+renders.length>3*sceneLimits.maxActants||workerAnimationAssets + animationAssets.length > sceneLimits.maxActants)throw Error('Invalid worker asset definitions');
+        const staged = new Map();
         for(const definition of renders){
             if(!Array.isArray(definition)||definition.length!==2)throw Error('Invalid worker render asset definition');
             const [id,kind]=definition;
             if(typeof id!=='string'||!id||assets.has(id)||staged.has(id)||!['mesh','material','gaussianSplat'].includes(kind))throw Error('Invalid worker render asset definition');
             staged.set(id,Object.freeze({id,kind}));
         }
-        for(const entry of models){
-            if(!Array.isArray(entry)||entry.length!==2)throw Error('Invalid worker model definitions');
-            const [key,definition]=entry;
-            if(typeof key!=='string'||!key||assets.has(key)||staged.has(key)||workerModelNodes+(nodes+=definition?.nodes?.length??10001)>sceneLimits.maxActants)throw Error('Invalid worker model definitions');
-            staged.set(key,createHeadlessGLBTemplate(engine,definition));
+        for (const entry of animationAssets) {
+            if (!Array.isArray(entry) || entry.length !== 2) throw Error('Invalid worker animation asset');
+            const [key, definition] = entry;
+            if (typeof key !== 'string' || !key || assets.has(key) || staged.has(key)) {
+                throw Error('Invalid worker animation asset identity');
+            }
+            staged.set(key, readSceneAnimation(definition));
         }
-        return {staged,nodes,renderCount:renders.length};
+        return {staged, animationCount: animationAssets.length, renderCount: renders.length};
     }
-    function installAssets(assets,{staged,nodes,renderCount},validate){
+    function installAssets(assets, {staged, animationCount, renderCount}, validate) {
         for(const [id,asset] of staged)assets.set(id,asset);
         try{validate?.();}catch(error){for(const id of staged.keys())assets.delete(id);throw error;}
-        workerModelNodes+=nodes;workerRenderCount+=renderCount;
+        workerAnimationAssets += animationCount;
+        workerRenderCount += renderCount;
     }
     function takePrefabRequest(){if(prefabRequest===null)return {};const id=prefabRequest;prefabRequest=null;return {prefabRequest:id};}
-    function describeTargets(){return targets.map((a,i)=>{
-        const source=getGLBSourceIdentity(a),shape=sceneShape?.get(a);
-        return {
-                guid:a.guid,
-                name:a.name,
-                ...(source?{source,...(sceneShape&&source.key==='root'?{modelAsset:sceneModelAsset(a)}:{})}:{}),
-                ...(localMatrices?.[i]?{localMatrix:true}:{}),
+    function describeTargets() {
+        return targets.map(a => {
+            const shape = sceneShape?.get(a);
+            const animator = a.getComponent('animator');
+            return {
+                guid: a.guid,
+                name: a.name,
+                ...(topologyDirty ? {
+                    parent: a.parent?.guid,
+                    glbNode: a.glbNode,
+                    animator: animator?.asset && !animator._scenePrimary ? captureSceneComponent('animator', animator, new Map()) : undefined
+                } : {}),
                 ...(shape?.render?{render:shape.render}:{}),
                 ...(shape?.light?{light:shape.light,lightOrder:shape.lightOrder}:{}),
                 ...Object.fromEntries(workerEffectTypes.filter(type=>shape?.[type]).map(type=>[type,shape[type]])),
                 ...(shape?.camera?{camera:true}:{})
             };
-    });}
+        });
+    }
     const describePoses=()=>poseTargets.length?{poses:poseTargets.map(({guid,offset,joints,localOffset})=>({guid,offset,joints,...(interpolatePoses?{localOffset}:{})}))}:{};
     const describeMorphs=()=>morphTargets.length?{morphs:morphTargets.map(({rootGuid,key,actor,offset,count})=>({rootGuid,key,actorGuid:actor.guid,offset,count}))}:{};
     function topologyState(){
@@ -111,42 +114,17 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         // Validate the complete hierarchy and component ownership before publishing
         // a new layout. Rigid render components refer only to registered logical handles.
         const dataChanged=sceneDataRevision!==world.componentDataRevision;
-        const stack=[[sceneRoot,0]],next=new Map(),newNative=new Map();let changed=false,rosterChanged=false,visualChanged=false,audioChanged=false;
+        const stack=[[sceneRoot,0]],next=new Map();let changed=false,rosterChanged=false,visualChanged=false,audioChanged=false;
         const lightOrders=new Map([...(world.components.get('light')??[])].map((c,i)=>[c,i]));
         while(stack.length){
             const [a,depth]=stack.pop(),old=sceneShape.get(a);
             if(depth>=sceneLimits.maxDepth||a.destroyed||next.has(a)||world.guids.get(a.guid)!==a)throw Error('Invalid worker dynamic hierarchy');
-            const source=getGLBSourceIdentity(a);
-            if(source){
-                const nativeRoot=world.guids.get(source.rootGuid);
-                if(old){
-                    if(!old.native||old.nativeRoot!==nativeRoot||old.parent!==a.parent||a.components.size!==old.components.length||old.components.some(([type,c])=>a.getComponent(type)!==c))throw Error('Worker scene topology changes not supported for native models');
-                    next.set(a,old);
-                }else{
-                    // New source groups must originate from the same resident
-                    // model codec, with every generated member intact.
-                    if(sceneShape.has(nativeRoot))throw Error('Worker scene topology changes not supported for native models');
-                    let group=newNative.get(nativeRoot);
-                    if(!group){
-                        const members=headlessGLBMembers(engine.workerRenderAssets.get(sceneModelAsset(nativeRoot)),world);
-                        if(!members)throw Error('Unregistered worker native model');
-                        newNative.set(nativeRoot,group={members,seen:new Set()});
-                    }
-                    const expected=group.members.get(source.key),parent=getGLBSourceIdentity(a.parent),animator=a.getComponent('animator');
-                    if(!expected||group.seen.has(source.key)||source.key==='root'&&parent||source.key!=='root'&&(parent?.rootGuid!==source.rootGuid||parent.key!==expected.parent)||a.components.size!==Number(!!expected.skeleton)||animator?.skeleton!==expected.skeleton)throw Error('Invalid new worker native model topology');
-                    group.seen.add(source.key);next.set(a,{parent:a.parent,native:true,nativeRoot,components:[...a.components]});
-                    rosterChanged=changed=true;
-                }
-                for(const child of a.children){if(child.parent!==a)throw Error('Invalid worker dynamic hierarchy');stack.push([child,depth+1]);}
-                continue;
-            }
-            if(old?.native||old?.parent!==a.parent&&getGLBSourceIdentity(a.parent))throw Error('Worker scene topology changes not supported for native models');
             if(!old){rosterChanged=true;changed=true;}
             if(old&&old.parent!==a.parent)changed=true;
             const components=[...a.components],previous=old?.components??[];
             let renderReplaced=false,lightReplaced=false;const effectsReplaced=new Set();
             for(const [type,c] of previous)if(a.getComponent(type)!==c){
-                if(!dynamicComponentTypes.has(type)||workerAudioTypes.includes(type)&&!engine.remoteAudio)throw Error('Worker dynamic visual/audio component changes not supported');
+                if(type==='animator'||!dynamicComponentTypes.has(type)||workerAudioTypes.includes(type)&&!engine.remoteAudio)throw Error('Worker dynamic visual/audio component changes not supported');
                 if(workerAudioTypes.includes(type))audioChanged=true;
                 changed=true;
             }
@@ -156,7 +134,9 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                 // ScriptSystem.add is the existing programmatic registration API.
                 if(type==='script'){
                     if(!Array.isArray(c.scripts)||!c.scripts.length||c.scripts.some(entry=>typeof entry.type!=='function'))throw Error('Use ScriptSystem.add for dynamic scripts');
-                }else if(type==='render')renderReplaced=true;
+                } else if (type === 'animator') {
+                    if (old || c._scenePose === undefined) throw Error('Expected a scene animator on a new Actant');
+                } else if (type === 'render') renderReplaced = true;
                 else if(type==='light')lightReplaced=true;
                 else if(workerEffectTypes.includes(type))effectsReplaced.add(type);
                 else {
@@ -176,19 +156,17 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             next.set(a,{parent:a.parent,components,render:description,light:lightDescription,lightOrder,...effects,camera});
             for(const child of a.children){if(child.parent!==a)throw Error('Invalid worker dynamic hierarchy');stack.push([child,depth+1]);}
         }
-        for(const {members,seen} of newNative.values())if(members.size!==seen.size)throw Error('Incomplete new worker native model');
         if(next.size!==world.actants.size-1)throw Error('Worker dynamic actors must belong to managed scene');
         if(next.size!==targets.length)rosterChanged=true;
         const deformationChanged=visualChanged&&poseTargets.some(p=>p.animator._sceneRenders);
         if(rosterChanged||deformationChanged){
-            for(const a of targets)if(!next.has(a)&&(!a.destroyed||sceneShape.get(a).nativeRoot&&!sceneShape.get(a).nativeRoot.destroyed))throw Error('Worker dynamic actor ownership changed or partial native model removed');
+            for(const a of targets)if (!next.has(a) && !a.destroyed) throw Error('Worker dynamic actor ownership changed');
             engine.physics.validateGameplay(sceneRoot);
             // Preserve stable order for survivors; new members follow World insertion order.
             targets=[...world.actants.values()].filter(a=>a!==world.root);
             // Repack the deformation suffix for the live roster only.
             const oldPoses=new Map(poseTargets.map(p=>[p.a,p]));
             buildDeformationLayout(targets.filter(hasPoseTarget),true,oldPoses);
-            if(localMatrices)localMatrices=targets.map(usesLocalMatrix);
             changed=true;
         }else if(changed)engine.physics.validateGameplay(sceneRoot);
         if(engine.remoteAudio&&(rosterChanged||audioChanged))refreshAudioActors();
@@ -217,8 +195,8 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         });
         if(engine.physicsPresentation&&poseTargets.length&&!combinedInterpolation)throw Error('Visual interpolation of skinned scenes requires consumer poses');
         const targetSet=new Set(targets);let morphTotal=0;morphTargets=[];
-        if(authored)for(const root of targets)for(const {key,actor,state,renders} of getHeadlessGLBMorphs(root)??[]){
-            if(renders&&!renders.some(liveRender))continue;
+        if(authored)for(const root of targets)for(const {key,actor,state,renders} of getSceneMorphs(root)??[]){
+            if (!renders.some(liveRender))continue;
             const count=state.defaults.length;
             if((morphTotal+=count)>10000||!targetSet.has(actor))throw Error('Invalid worker morph budget or owner');
             morphTargets.push({rootGuid:root.guid,key,actor,state,offset:snapshotFloats,count});snapshotFloats+=count;
@@ -242,7 +220,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
     }
     // Paused debug edits do not bypass physics, animation or script contracts.
     function editableActant(a){
-        return !!a&&!a.destroyed&&a!==engine.scenes.current&&a!==engine.world.root&&!getGLBSourceIdentity(a)&&!a.transform.matrixOverride&&
+        return !!a&&!a.destroyed&&a!==engine.scenes.current&&a!==engine.world.root&&!a.transform.matrixOverride&&
             (engine.systems?.scripts===false&&engine.systems?.physics===false||!a.children.size&&[...a.components.keys()].every(type=>['npc','render','light','audioSource','audioListener','camera','cameraController',...workerEffectTypes].includes(type)));
     }
     function validateActantPatch(a,patch){
@@ -318,7 +296,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
     }
     function inspection(a){
         if(!a||a===engine.world.root||a.destroyed)return null;
-        const {world}=engine,t=a.transform,source=getGLBSourceIdentity(a),components=[];
+        const {world}=engine,t=a.transform,components=[];
         for(const [type,c] of a.components){
             const entry={type,enabled:c.enabled};
             if(type==='render')entry.data=captureWorkerRender(c,engine.workerRenderAssets,sceneShape.get(a)?.render);
@@ -326,7 +304,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             else if(type!=='render'&&type!=='script'&&Object.hasOwn(sceneComponentSchemas,type))entry.data=captureSceneComponent(type,c,new Map());
             components.push(entry);
         }
-        return {guid:a.guid,name:a.name,parent:a.parent===world.root?null:a.parent?.guid??null,enabled:a.enabled,active:a.active,editable:editableActant(a),transform:t.matrixOverride?{matrix:Array.from(t.matrixOverride)}:{position:Array.from(t.position),rotation:Array.from(t.rotation),scale:Array.from(t.scale)},worldMatrix:Array.from(t.updateSimulation()),components,scripts:scriptInspection(a),...(source?{source}:{})};
+        return {guid:a.guid,name:a.name,parent:a.parent===world.root?null:a.parent?.guid??null,enabled:a.enabled,active:a.active,editable:editableActant(a),transform:t.matrixOverride?{matrix:Array.from(t.matrixOverride)}:{position:Array.from(t.position),rotation:Array.from(t.rotation),scale:Array.from(t.scale)},worldMatrix:Array.from(t.updateSimulation()),components,scripts:scriptInspection(a)};
     }
     // Coalesce voice invalidations, not playback requests. A disable/re-enable
     // or clip change between polls must not resurrect the previous voice.
@@ -555,9 +533,9 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                 await registerModuleScripts(engine.scripts, entries.map(([id,path])=>[id,new URL(path,self.location.href)]));
             }
             if(closed)return;
-            const assets=new Map(),models=message.options?.models??[];
+            const assets=new Map(),animationAssets=message.options?.animationAssets??[];
             engine.workerRenderAssets=assets;
-            installAssets(assets,stageAssets(assets,message.options?.renderAssets??[],models));
+            installAssets(assets,stageAssets(assets,message.options?.renderAssets??[],animationAssets));
             const deferred=runtimePrefabSelection(message.options?.deferredPrefabs);
             if(message.options?.prefabs?.length||deferred.length){
                 engine.scenes.setPrefabCatalog(message.options?.prefabs??[],assets,{deferred,request:id=>{
@@ -575,18 +553,15 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             }
             const lightOrders=new Map([...(world.components.get('light')??[])].map((c,i)=>[c,i]));
             sceneShape=new Map(targets.map(a=>{
-                const render=!getGLBSourceIdentity(a)&&a.getComponent('render')?captureWorkerRender(a.getComponent('render'),engine.workerRenderAssets):undefined;
-                const source=getGLBSourceIdentity(a);
-                const light=!source?a.getComponent('light'):undefined;
+                const render=a.getComponent('render')?captureWorkerRender(a.getComponent('render'),engine.workerRenderAssets):undefined;
+                const light = a.getComponent('light');
                 return [a,{
                     parent:a.parent,
-                    native:!!source,
-                    nativeRoot:source?world.guids.get(source.rootGuid):null,
                     components:[...a.components],
                     ...(render?{render}:{}),
                     ...(light?{light:captureWorkerLight(light),lightOrder:lightOrders.get(light)}:{}),
-                    ...(!source?Object.fromEntries(workerEffectTypes.filter(type=>a.getComponent(type)).map(type=>[type,captureWorkerEffect(type,a.getComponent(type))])):{}),
-                    camera:!source&&!!a.getComponent('camera')
+                    ...Object.fromEntries(workerEffectTypes.filter(type=>a.getComponent(type)).map(type=>[type,captureWorkerEffect(type,a.getComponent(type))])),
+                    camera:!!a.getComponent('camera')
                 }];
             }));
             sceneRoot=engine.scenes.current;sceneRevision=world.revision;sceneDataRevision=world.componentDataRevision;
@@ -600,10 +575,6 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
         if(targetSet.size!==targets.length)throw Error('Invalid worker presentation targets');
         // Optional fixed, explicit rig layout. Keep ordinary matrix-only snapshots unchanged.
         if(!Array.isArray(poseActors)||new Set(poseActors).size!==poseActors.length||poseActors.some(a=>!targetSet.has(a)))throw Error('Invalid worker pose targets');
-        // Native descendants keep their original hierarchy on the visual side.
-        // Local matrices avoid an inverse (and work with zero scale).
-        localMatrices=authored
-            ?targets.map(usesLocalMatrix):null;
         if(engine.physicsPresentation&&poseActors.length&&!combinedInterpolation)throw Error('Visual interpolation of skinned scenes requires consumer poses');
         buildDeformationLayout(poseActors,authored);
         engine.animation.update(0,engine.camera,{simulationHz:1/clock.step,deferRenderPoses:authored});
@@ -663,12 +634,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                 const active=!a.destroyed&&a.enabled&&parentActive;values[o]=active?1:0;
                 if(active){
                     const t=a.transform,presenting=visual&&t.presenting;
-                    if(localMatrices?.[i]){
-                        // Native descendants publish local TRS. Their world
-                        // presentation matrix is only needed by a world consumer.
-                        if(t.dirty)t.updateSimulation();
-                        values.set(presenting?t.presentationLocal??t.local:t.local,o+1);
-                    }else values.set(presenting?t.update():t.dirty?t.updateSimulation():t.world,o+1);
+                    values.set(presenting?t.update():t.dirty?t.updateSimulation():t.world,o+1);
                 }
                 else if(sceneShape)values.fill(0,o+1,o+17);
             }
@@ -803,7 +769,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                     post({id,ok:true,inspection:{fixedFrame:engine.clock.fixedFrame,actant:inspection(actant)}});
                 }else if(type==='registerPrefab'){
                     if(!sceneShape)throw Error('Deferred worker prefab unavailable');
-                    const assets=engine.workerRenderAssets,stage=stageAssets(assets,message.renderAssets,message.models);
+                    const assets=engine.workerRenderAssets,stage=stageAssets(assets,message.renderAssets,message.animationAssets);
                     installAssets(assets,stage,()=>engine.scenes.registerPreparedPrefab(message.prefab,message.document,assets));
                     post({id,ok:true});
                 }else if(type==='prefabFailed'){
@@ -849,7 +815,6 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                 audioByActor.clear();
                 sceneShape=null;
                 sceneRoot=null;
-                localMatrices=null;
             }
         }
     }

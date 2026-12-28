@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {EditorProjects} from '../editor/editor-projects.js';
 import {ProjectSession} from '../editor/public/projects.js';
-import {insertNode, newDocument, nodeDocument} from '../editor/public/authoring.js';
+import {insertGLBHierarchy, insertNode, newDocument, nodeDocument} from '../editor/public/authoring.js';
 import {componentDefaults, componentFields, patchComponents} from '../editor/public/inspector.js';
 import {snapshotJSON} from '../editor/public/scenes.js';
 import {createSceneComponent, instantiateScene, sceneComponentSchemas, serializeScene} from '../src/core/scene.js';
@@ -102,9 +102,10 @@ test('every authored field survives edits, serialization, project reload and run
             mode:'thirdPerson', target, sensitivity:.01, distance:4, height:3, lookHeight:2,
             collision:true, collisionRadius:.3, speed:7
         },
+        lightProbe:{mode:'both',halfExtent:[4,3,4],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''},
         light:{
             type:'spot', color:[1,.6,0], direction:[0,-1,0], intensity:0, range:12,
-            innerAngle:10, outerAngle:25, bakeMode:'mixed', castShadows:true, shadowCascades:2,
+            innerAngle:10, outerAngle:25, bakeMode:'mixed', mobility:'dynamic', castShadows:true, shadowCascades:2,
             shadowDistance:30, shadowCasterDistance:15, shadowSplitLambda:.25, shadowBias:.002,
             shadowNormalBias:.02, shadowSoftness:0, shadowStrength:.7, shadowNear:.2,
             volumetric:true, volumetricIntensity:0, shadowFilter:'pcss', shadowAngularRadius:.3, shadowMaxPenumbra:8
@@ -180,4 +181,44 @@ test('legacy scenes agree after opening, viewport-only autosave and ordinary sav
     assert.deepEqual(await disk(), {...opened.document, metadata:{...opened.document.metadata,editorViewport}});
     await session.save(document);
     assert.deepEqual(await disk(), opened.document);
+});
+
+test('an imported rig reopens as explicit Actants with the selected clip and mesh handles', async t => {
+    const {session, document, disk} = await project(t);
+    const bytes = await readFile(new URL('../editor/public/audits/assets/morph-robot.glb', import.meta.url));
+    const {id} = await session.call('assetImport', {name: 'Robot.glb', base64: bytes.toString('base64')});
+    const hierarchy = await session.call('modelHierarchy', {id});
+    const root = insertGLBHierarchy(document, hierarchy, document.root, 'Robot', [1, 2, 3]);
+    document.entities[root].components.animator.clip = 1;
+    const saved = await roundTrip(session, document, disk);
+    const animator = saved.entities[root].components.animator;
+    assert.equal(animator.asset, id);
+    assert.equal(animator.clip, 1);
+    const actors = Object.values(saved.entities);
+    assert.equal(actors.filter(a => Number.isInteger(a.glbNode)).length, hierarchy.nodes.length);
+    const mesh = actors.find(a => a.components.render?.mesh === id + ':mesh:0');
+    assert.equal(mesh.components.render.mobility, 'dynamic');
+    assert.ok(actors.every(a => !Object.hasOwn(a, 'model')));
+    const invalid = structuredClone(saved);
+    invalid.entities[root]['model'] = {asset: id};
+    await assert.rejects(session.save(snapshotJSON(invalid), {serialized: true}), /unsupported fields/);
+    assert.deepEqual(await disk(), saved);
+});
+
+test('light mobility defaults to static, survives scene roundtrip and rejects invalid choices', async t => {
+    const {session, document, disk} = await project(t);
+    const defaults=createSceneComponent('light');
+    assert.equal(defaults.mobility,'static');
+    assert.deepEqual(sceneComponentSchemas.light.mobility,'string');
+    const id=insertNode(document,nodeDocument('Moving light',document.root,{
+        light:{...defaults,mobility:'dynamic',castShadows:true}
+    }));
+    const saved=await roundTrip(session,document,disk);
+    assert.equal(saved.entities[id].components.light.mobility,'dynamic');
+    checkRuntime(saved,[['box','mesh'],['matte','material']]);
+    const invalid=structuredClone(saved);
+    invalid.entities[id].components.light.mobility='stationary';
+    assert.throws(()=>checkRuntime(invalid,[['box','mesh'],['matte','material']]),/invalid light mobility/);
+    delete invalid.entities[id].components.light.mobility;
+    assert.doesNotThrow(()=>checkRuntime(invalid,[['box','mesh'],['matte','material']]));
 });

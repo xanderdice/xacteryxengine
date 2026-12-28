@@ -20,7 +20,7 @@ test('headless codec refuses unsupported capabilities before changing World',()=
     const scene=makeWorkerScene(),world=new World(),engine={world,root:world.root};
     const cases=[
         [s=>s.version=1,/v2 identities/], [s=>s.assets=[{}],/resource manifest/],
-        [s=>s.entities['worker-floor'].model={asset:'x'},/native models/],
+        [s=>s.entities['worker-floor']['model']={},/unsupported fields/],
         [s=>s.entities['worker-floor'].components.render={enabled:true,mesh:'box',material:'mat'},/unsupported headless component render/],
         [s=>s.entities['worker-floor'].components.audioSource={enabled:false},/unsupported headless component audioSource/],
         [s=>s.entities['worker-npc'].components.character.playerInput=true,/input not supported/],
@@ -110,7 +110,7 @@ test('visual projection validates ownership and unsupported capabilities before 
     const cases=[
         [s=>s.entities['worker-tip'].components.render.mesh='absent',/missing render asset/],
         [s=>s.entities['worker-tip'].components.render.mesh='mat',/wrong kind/],
-        [s=>s.entities['worker-floor'].model={asset:'box'},/native models/],
+        [s=>s.entities['worker-floor']['model']={},/unsupported fields/],
         [s=>s.entities['worker-tip'].components.audioSource={enabled:false},/unsupported headless component/],
         [s=>s.entities['worker-npc'].components.character.playerInput=true,/input not supported/],
         [s=>s.assets=[{}],/resource manifest/],

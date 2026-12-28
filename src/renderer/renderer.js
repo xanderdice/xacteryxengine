@@ -17,7 +17,7 @@ import { ImpostorManager } from './impostors.js';
 import { LODJobs } from '../assets/lod-jobs.js';
 import { LODManager } from './lod.js';
 import { TextureManager, textureFormat, packLightmapRGB9E5, parseKTX2 } from '../gpu/textures.js';
-import { EnvironmentManager, skyWGSL, videoSkyWGSL, half, backgroundFields } from './environment.js';
+import { EnvironmentManager, skyWGSL, videoSkyWGSL, half, backgroundFields, MAX_LOCAL_PROBES, diffuseSH, decodeProbeBake } from './environment.js';
 import { GPUProfiler, CPUFrameProfiler } from '../gpu/profiler.js';
 import { ClusterManager } from './clusters.js';
 import { buf, makeGroup } from '../gpu/bindings.js';
@@ -257,6 +257,23 @@ export class Renderer {
         await checkpoint();
         await this.skinning.init(module);
         this.environment = new EnvironmentManager(this);
+        this.probeBakeCache=new WeakMap();
+        this.probeSelection=[];
+        this.probeCandidates=[];
+        this.probeCandidatePool=[];
+        this.probeSelectedIds=[null,null,null,null];
+        this.probeSelectedMatrices=new Float32Array(MAX_LOCAL_PROBES*16);
+        this.probeSelectedExtents=new Float32Array(MAX_LOCAL_PROBES*3);
+        this.probeSelectedData=[null,null,null,null];
+        this.probeSelectedModes=[null,null,null,null];
+        this.probeSelectedAssets=[null,null,null,null];
+        this.probeSelectedBlends=new Float32Array(MAX_LOCAL_PROBES);
+        this.probeSelectedCount=0;
+        this.probeSelectedLowEnd=null;
+        this.probeSelectedSource=null;
+        this.probeSignature='';
+        this.probeFallbackSource=null;
+        this.probeFallbackSH=null;
         this.cycleSun={hour:12,direction:[0,0,-1],color:[1,1,1],intensity:1};
         this.clusters = new ClusterManager(this);
         await this.clusters.init(module);
@@ -1124,6 +1141,84 @@ export class Renderer {
         for(const b of this.batches.values())b.renderGroup=this.lod.renderGroup(b);
         this.resources.release(old);
     }
+    syncSceneProbes(eye){
+        const candidates=this.probeCandidates;
+        this.probeCandidatePool??=[];
+        this.probeSelectedIds??=[null,null,null,null];
+        this.probeSelectedMatrices??=new Float32Array(MAX_LOCAL_PROBES*16);
+        this.probeSelectedExtents??=new Float32Array(MAX_LOCAL_PROBES*3);
+        this.probeSelectedData??=[null,null,null,null];
+        this.probeSelectedModes??=[null,null,null,null];
+        this.probeSelectedAssets??=[null,null,null,null];
+        this.probeSelectedBlends??=new Float32Array(MAX_LOCAL_PROBES);
+        this.probeSelectedCount??=0;
+        candidates.length=0;
+        for(const probe of this.world.query('lightProbe')){
+            if(!probe.enabled||!probe.actant.active)continue;
+            const mat=probe.actant.transform.update();
+            const dx=mat[12]-eye[0],dy=mat[13]-eye[1],dz=mat[14]-eye[2];
+            let slot=this.probeCandidatePool[candidates.length];
+            if(!slot){slot={probe:null,mat:null,distance:0};this.probeCandidatePool.push(slot);}
+            slot.probe=probe;slot.mat=mat;slot.distance=dx*dx+dy*dy+dz*dz;
+            candidates.push(slot);
+        }
+        // A bounded insertion selection avoids allocating sort closures and scratch arrays.
+        for(let i=0;i<Math.min(MAX_LOCAL_PROBES,candidates.length);i++){
+            let nearest=i;
+            for(let j=i+1;j<candidates.length;j++)if(candidates[j].distance<candidates[nearest].distance)nearest=j;
+            if(nearest!==i){const swap=candidates[i];candidates[i]=candidates[nearest];candidates[nearest]=swap;}
+        }
+        const count=Math.min(candidates.length,MAX_LOCAL_PROBES);
+        // An explicitly installed environment probe is not an authored scene probe.
+        // Never erase it merely because the camera/source revision changed.
+        if(count===0&&this.probeSelectedCount===0)return;
+        const lowEnd=this.environment.processPreset==='performance'||this.resourcePolicy?.plan?.tier==='small';
+        const source=this.environment.source;
+        const sourceRevision=this.environment.revision;
+        let changed=count!==this.probeSelectedCount||lowEnd!==this.probeSelectedLowEnd||source!==this.probeSelectedSource||sourceRevision!==this.probeSelectedRevision;
+        for(let i=0;i<count;i++){
+            const {probe,mat}=candidates[i],offset=i*16,extent=i*3;
+            if(this.probeSelectedIds[i]!==probe||this.probeSelectedData[i]!==probe.bakeData||this.probeSelectedModes[i]!==probe.mode)changed=true;
+            if(this.probeSelectedAssets[i]!==probe.reflectionAsset||this.probeSelectedBlends[i]!==probe.blendDistance||this.probeSelectedExtents[extent]!==probe.halfExtent[0]||this.probeSelectedExtents[extent+1]!==probe.halfExtent[1]||this.probeSelectedExtents[extent+2]!==probe.halfExtent[2])changed=true;
+            for(let j=0;j<16;j++)if(this.probeSelectedMatrices[offset+j]!==mat[j]){changed=true;break;}
+        }
+        if(!changed)return;
+        const selected=this.probeSelection;
+        selected.length=0;
+        for(let i=0;i<count;i++){
+            const {probe,mat}=candidates[i],offset=i*16,extent=i*3;
+            this.probeSelectedIds[i]=probe;
+            this.probeSelectedData[i]=probe.bakeData;
+            this.probeSelectedModes[i]=probe.mode;
+            this.probeSelectedAssets[i]=probe.reflectionAsset;
+            this.probeSelectedBlends[i]=probe.blendDistance;
+            for(let j=0;j<16;j++)this.probeSelectedMatrices[offset+j]=mat[j];
+            for(let j=0;j<3;j++)this.probeSelectedExtents[extent+j]=probe.halfExtent[j];
+            const halfExtent=[Math.hypot(mat[0],mat[1],mat[2])*probe.halfExtent[0],Math.hypot(mat[4],mat[5],mat[6])*probe.halfExtent[1],Math.hypot(mat[8],mat[9],mat[10])*probe.halfExtent[2]];
+            if(halfExtent[0]<=0||halfExtent[1]<=0||halfExtent[2]<=0)continue;
+            let cached=this.probeBakeCache.get(probe);
+            if(!cached||cached.data!==probe.bakeData||cached.mode!==probe.mode){
+                cached={data:probe.bakeData,mode:probe.mode,...decodeProbeBake(probe.bakeData)};
+                this.probeBakeCache.set(probe,cached);
+            }
+            if(!cached.sh&&probe.mode!=='reflection'&&
+                (this.probeSelectedSource!==source||this.probeSelectedRevision!==sourceRevision||!this.probeFallbackSH)){
+                // Prepared HDR environments retain their SH but not necessarily a callable sampler.
+                // Never call diffuseSH with a prepared descriptor or cache fallback SH in bake data.
+                const prepared=this.environment.preparedHDR?.sh;
+                this.probeFallbackSH=typeof source==='function'?diffuseSH(source):
+                    new Float32Array(prepared?.length===36?prepared:this.environment.data.subarray(0,36));
+            }
+            const reflection=lowEnd||probe.mode==='diffuse'?null:cached.reflection;
+            const sh=probe.mode==='reflection'?null:(cached.sh??this.probeFallbackSH);
+            if(sh||reflection)selected.push({center:[mat[12],mat[13],mat[14]],halfExtent,blendDistance:Math.min(probe.blendDistance,halfExtent[0],halfExtent[1],halfExtent[2]),sh,reflection});
+        }
+        this.environment.setProbes(selected);
+        this.probeSelectedCount=count;
+        this.probeSelectedLowEnd=lowEnd;
+        this.probeSelectedSource=source;
+        this.probeSelectedRevision=sourceRevision;
+    }
     updateCamera(camera, timing=null, upload=true) {
         const c = camera.getComponent('camera');
         const m = camera.transform.update();
@@ -1131,6 +1226,7 @@ export class Renderer {
         eye[0] = m[12];
         eye[1] = m[13];
         eye[2] = m[14];
+        this.syncSceneProbes(eye);
         const target = cameraViewTarget(camera, m);
         lookAt(eye, target, this._upScratch, this.view);
         perspective((c.fov ?? 60) * Math.PI / 180, this.width / this.height, c.near ?? .1, c.far ?? 1000, this.proj);
@@ -1462,7 +1558,8 @@ export class Renderer {
         cpu?.mark();
         if(timing)this.updateTextureStreaming(begin);
         this.impostors.tick();
-        this.postprocessing.prepareTemporal(camera,target);
+        if(!this.probeBakeInProgress)this.postprocessing.prepareTemporal(camera,target);
+        else this.postprocessing.temporal.active=false;
         // Upload the final raster projection once, after optional jitter.
         this.uploadCamera();
         this.lod.prepare();

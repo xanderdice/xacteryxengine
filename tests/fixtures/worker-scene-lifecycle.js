@@ -1,5 +1,4 @@
 import {Script} from '../../src/core/scripts.js';
-import {resolveGLBSourceActant} from '../../src/assets/glb-identity.js';
 export const events=[];
 export function registerSimulationScripts(scripts){
     class Lifecycle extends Script{
@@ -18,13 +17,11 @@ export function registerSimulationScripts(scripts){
                 else if(frame===3){this.actant.removeComponent('particleSystem');world.guids.get('worker-particleSystem-test').destroy();}
             }
             else if(this.attributes.change==='origin')world.rebaseOrigin(100,0);
-            else if(this.attributes.change==='nativeReparent')this.actant.addChild(resolveGLBSourceActant(world,{rootGuid:'worker-glb-a',key:'skin:0'}));
-            else if(this.attributes.change==='nativeRootReparent')world.guids.get('worker-glb-b').addChild(world.guids.get('worker-glb-a'));
             else if(this.attributes.change==='pose'){
                 const frame=this.engine.clock.fixedFrame;
                 if(frame!==2&&frame!==4)return;
-                const actor=resolveGLBSourceActant(world,{rootGuid:'worker-glb-a',key:'skin:0'}),c=actor.getComponent('animator');
-                const clip=frame===2?c.clip:resolveGLBSourceActant(world,{rootGuid:'worker-glb-b',key:'skin:0'}).getComponent('animator').clip;
+                const actor=world.guids.get('worker-glb-a'),c=actor.getComponent('animator');
+                const clip=frame===2?c.clip:world.guids.get('worker-glb-b').getComponent('animator').clip;
                 actor.updateComponent('animator',{clip,seek:.25,playRevision:(c.playRevision??0)+1});
             }
         }

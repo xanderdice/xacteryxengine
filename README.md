@@ -6,7 +6,7 @@ Build 3D browser games and interactive websites with **JavaScript, WebGPU and WG
 
 [Quick start](#quick-start) · [First scene in JavaScript](#first-scene-in-javascript) · [Editor guide](docs/EDITOR.md) · [API](docs/API.md) · [Performance test](#webgpu-occlusion-test) · [Changelog](CHANGELOG.md)
 
-**0.10.155 · Pre-1.0** · No npm packages to install for the core build.
+**0.10.160 · Pre-1.0** · No npm packages to install for the core build.
 
 **Optional network play.** Script bindings support shared, client and server authority. The [network guide](src/manual.md#network-authority) covers client exports, the headless Node host, binary WebSocket sessions and prediction.
 
@@ -86,7 +86,7 @@ onInitialize() {
 }
 ```
 
-The scene stores a zero-based clip index. At runtime, `this.actant.getComponent('animator').clipIndex` gives that index and `.clip` gives the compiled clip for the active rig. Existing scenes with `node.model` still load.
+The scene stores a zero-based clip index. At runtime, `this.actant.getComponent('animator').clipIndex` gives that index and `.clip` gives the compiled clip for the active rig. Scenes use explicit Actants throughout. Reimport closed GLB nodes from older projects before upgrading. Static lightmap packages are paired with their GLB in settings.lightmapping.bakedLightmaps.
 
 ## WebGPU occlusion test
 
@@ -148,6 +148,7 @@ Xactora Test Assets/
   editor/public/audits/assets/animated-robot.glb
   editor/public/audits/assets/material-emissive.glb
   editor/public/audits/assets/material-ao.glb
+  editor/public/audits/assets/morph-robot.glb
 ```
 
 Other paths, when required, are listed in the audit JSON's `product.fixtureStatus.missing`.
@@ -165,7 +166,7 @@ Extract the companion `xactora-test-assets.zip` **beside** the extracted engine 
 
 ```text
 parent/
-  xactora-engine-0.10.131/
+  xactora-engine-0.10.160/
   xactora-test-assets/
     editor/public/audits/assets/*.glb
     tests/fixtures/animated-robot.glb

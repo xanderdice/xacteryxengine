@@ -62,7 +62,7 @@ test('local reflection allocation shares cube array, respects budget, releases a
  const rev=env.revision;writes.length=0;env.prepare();assert.deepEqual(writes,[[0,160]]);world.rebaseOrigin(10000,0);env.prepare();assert.equal(env.data[44],0);assert.equal(env.revision,rev);
  env.setProbes([]);env.prepare();assert.equal(r.resources.bytes,baseline);assert.equal(env.data[40],0);assert.equal(env.inspectProbes().reflectionBytes,0);
  r.resourcePolicy={plan:{trackedTarget:baseline+baseCube}};env.setProbes([p]);env.prepare();assert.equal(env.inspectProbes().reflectionFallback,1);assert.equal(env.data[88],1);assert.equal(env.data[89],0);assert.equal(r.resources.bytes,baseline);
- env.enabled=false;env.prepare();assert.equal(env.data[40],0);assert.equal(env.inspectProbes().diffuse,0);r.resources.dispose();assert.equal(r.resources.bytes,0);
+ env.enabled=false;env.prepare();assert.equal(env.data[40],1);assert.equal(env.inspectProbes().diffuse,1);r.resources.dispose();assert.equal(r.resources.bytes,0);
 });
 
 test('baked SH probe guard shares lighting context, restores without cube work or idle probe writes',()=>{

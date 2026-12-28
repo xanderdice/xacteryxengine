@@ -1,6 +1,6 @@
 # Xactora Engine — Programming Manual
 
-**API reference for 0.10.138** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
+**API reference for 0.10.163** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
 
 This manual is written for JavaScript developers integrating Xactora into games, interactive websites and tools, with or without the visual editor. It documents the current application entry, runtime lifecycle, scene and material contracts, resource handling, graphics configuration and public exports. The field tables and member inventory at the end were regenerated from the current source rather than copied from historical line numbers. Scene `metadata` is an optional plain object opaque to the runtime; authoring applications own their metadata contracts and migration. The source validators remain authoritative; an exported implementation detail is not necessarily a supported high-level application operation.
 
@@ -75,7 +75,7 @@ await game.play();
 
 These paths assume a module under `lab/`. The source provider supplies a v2 manifest, `readScene` and `readAsset`; this recipe uses built-in `box`, `sphere` and `matte` handles. For real assets use the exported package so identities, metadata, resource dependencies and disposal are managed together.
 
-A scene v2 document has `version: 2`, `coordinates: 'LH-Y-up-Z-forward'`, `origin`, `root`, `entities` and `settings`. Each entity record uses `resource_id`, `name`, `enabled`, `parent`, `children`, `position`, `rotation`, `scale` and `components`; optional authored tags/model and imported matrices are validated by the scene codec. The root is a persistent GUID/key and parent-child references must agree. The authored schema limits depth and record count (see `sceneLimits`); synthetic virtual-list sizes are not ECS capacity claims. Coordinates are left-handed: +X right, +Y up, +Z forward. Local rotation angles are radians; use consistent world units (normally metres). Light/camera field units are defined by their respective implementations. Use `sceneSettings()` to obtain validated defaults, and `validateSceneComponent`/`validateSceneComponents` for component validation. Never reuse a destroyed runtime identity.
+A scene v2 document has `version: 2`, `coordinates: 'LH-Y-up-Z-forward'`, `origin`, `root`, `entities` and `settings`. Each entity record uses `resource_id`, `name`, `enabled`, `parent`, `children`, `position`, `rotation`, `scale` and `components`; optional tags, GLB node indices and imported matrices are validated by the scene codec. The root is a persistent GUID/key and parent-child references must agree. The authored schema limits depth and record count (see `sceneLimits`); synthetic virtual-list sizes are not ECS capacity claims. Coordinates are left-handed: +X right, +Y up, +Z forward. Local rotation angles are radians; use consistent world units (normally metres). Light/camera field units are defined by their respective implementations. Use `sceneSettings()` to obtain validated defaults, and `validateSceneComponent`/`validateSceneComponents` for component validation. Never reuse a destroyed runtime identity.
 
 ## 4. Architecture and timing
 
@@ -156,7 +156,7 @@ export async function startRoom(http, scene, registerScripts, origin, authorize)
 }
 ```
 
-Use a v2 scene with active identity root and fixed world origin. Supply logical GLB definitions in `models` for native rigs. The room runs the same headless simulation endpoint and Clock as a local Worker. For deterministic hosts call `room.step()` once per fixed tick instead of starting the timer. Connections receive fresh player GUIDs. Each peer has a SimulationInput, an eight-command queue and an independent delta base. A tick consumes at most one command. Excessive bursts collapse to the latest intent. Missing input means neutral axes, with gravity still active. The server never accepts client transforms, simulation duration or speed.
+Use a v2 scene with active identity root and fixed world origin. Supply animationAssets from the scene projection for animated rigs. Each pose belongs to an Actant GUID. The room runs the same headless simulation endpoint and Clock as a local Worker. For deterministic hosts call `room.step()` once per fixed tick instead of starting the timer. Connections receive fresh player GUIDs. Each peer has a SimulationInput, an eight-command queue and an independent delta base. A tick consumes at most one command. Excessive bursts collapse to the latest intent. Missing input means neutral axes, with gravity still active. The server never accepts client transforms, simulation duration or speed.
 
 Default movement uses world X/Z, speed 4 m/s, normalized diagonals, jump on button bit 0 and ground at Y=0. Use the same deterministic `movement(position, velocity, input, dt, speed)` function on both peers for custom movement. Use `constrain(peer, dt, engine)` on the server to resolve game-specific collision and movement rules in `peer.position` and `peer.velocity`. The built-in player motor does not automatically sweep scene colliders. Use TLS and a synchronous `authorize(request)` check for deployed games. Origin filtering alone cannot authenticate a player.
 
@@ -182,6 +182,31 @@ For Gaussian captures, call `const room = await engine.loadSOG(url)`. Assign `{.
 
 `Engine` and `xactoraengine` refer to the same class. `await Engine.create(canvas, options)` initializes WebGPU. `await engine.openScene(scene, options)` establishes a Worker session with the required asset map; it is a lower-level alternative to `openProjectGame`. `start`, `pause`, `closeScene` and `dispose` operate on this authority. Do not open another session before the previous one closes, or admit active local Actants alongside it. `engine.loadGLB(input, options)` prepares an inactive recipe; it does not spawn independent active gameplay objects. `applySceneGraphics(before, after)` supports validated graphics-only edits in a paused authoring session; it is not a physics/script editing route.
 
+### GLB scene bindings
+
+Static, skinned and morph geometry uses `components.render`. A mesh handle has the form `<glbId>:mesh:<index>`. The root `components.animator.asset` points to the GLB. Set `clip` to the zero-based source clip index. Child Actants carry their original `glbNode` index for joint and receiver binding. Authored children can be attached to bones. Scenes and prefabs reject unknown node fields. Reimport closed instances with the previous editor before upgrading.
+
+The Worker receives logical handles, skeletons, clips and morph tracks. World matrices, skin palettes and morph weights are keyed by Actant GUID and published in transferable buffers. The renderer owns the mesh outputs and their retirement.
+
+### Static GLB lightmaps
+
+`settings.lightmapping.bakedLightmaps` maps each registered WGLM package to its source GLB. For example,
+
+```json
+{
+  "settings": {
+    "lightmapping": {
+      "bakingLights": "autobake",
+      "bakedLightmaps": {
+        "asset-00000000-0000-4000-8000-000000000001": "asset-00000000-0000-4000-8000-000000000002"
+      }
+    }
+  }
+}
+```
+
+The map defaults to an empty object. Both IDs must be valid and distinct. Only one package can be active for a GLB in a scene. Play and export verify the GLB SHA-256 against the package. Rebuild the package after changing the GLB. Receivers require rigid, static geometry, with no animator on the branch and no dynamic render mobility. The package supplies the atlas and rectangle per source node and primitive. Moving a receiver away from its baked placement invalidates its chart.
+
 GLB 2.0 imports support validated asset identities, partial range loading when the source can be safely sought, full-response fallback, derived mesh/material metadata, compatible compressed textures and asynchronous resource preparation. Preserve source asset identity and references; `.mat` is authoritative for material values. Prefab instances need fresh identities. A `game.json` package contains selected scenes, registry, settings and required script/asset declarations. Preserve all generated files and paths when hosting; use proper Range responses and stable strong ETags for partial loading. Do not keep recoverable binary data permanently in JS heap merely to avoid I/O, nor read files per frame.
 
 `engine.memoryReport()` distinguishes heap hints, CPU source/scratch categories and GPU-accounted bytes. `gpuTrackedBytes` is not the process's physical VRAM, and the browser heap is not total RAM. Categories may overlap: do not sum them indiscriminately. GPU resources are retired safely after queued use; always dispose the owning session. Optional effects use shared budget admission and can fall back safely.
@@ -195,7 +220,7 @@ Use the scene schema for visual settings and project runtime settings for presen
 | PBR | Metallic-roughness and supported specular-glossiness materials, normal/ORM/AO/emissive/specular maps, unlit and alpha modes. Not every glTF extension is supported. |
 | Environment | `environment.background` and `environment.lighting` may use distinct sources. HDR/LDR panoramas, six-face cubemaps, and compatible videos; independent IBL requires a static asset. |
 | Atmosphere | `environment.atmosphere`: `sunSource` selects the first active directional light or independent manual angles. `visualPreset` controls artistic optical values; `processPreset` controls bake cost and cadence. `hazeEnabled` shares the fog/volume medium. See the atmosphere guide below. |
-| Lighting | Directional/point/spot, clustered local lights, lightmap/probe infrastructure, screen-space indirect light (`globalIllumination`) and `volumetricLighting`. Probes are lower-level API via `setEnvironmentProbes`; not a universal editor authoring workflow. |
+| Lighting | Directional/point/spot, clustered local lights, lightmap/probe infrastructure, screen-space indirect light (`globalIllumination`) and `volumetricLighting`. Authored `lightProbe` volumes are supported in scene documents and in the Editor; `setEnvironmentProbes` remains available for lower-level integrations. |
 | Shadows | Scene `shadows` and per-light shadow properties, cascades, PCF/PCSS choices and mobility/caching. |
 | Post | `rendering` contains tone mapping, exposure, AO, bloom, streak, flare, vignette, auto-exposure, grading, LUT, AA and sharpen. Use manual preset to edit fields marked manual. |
 | AO | Horizon or SSAO; compact RG16Float stores AO and depth, not unused channels. |
@@ -313,6 +338,7 @@ The following tables are generated from the current exported schemas. JSON value
 | `innerAngle` | number | — |
 | `outerAngle` | number | — |
 | `bakeMode` | string | `["auto","static","mixed","dynamic"]` |
+| `mobility` | string | `["static","dynamic"]` |
 | `castShadows` | boolean | — |
 | `shadowCascades` | number | — |
 | `shadowDistance` | number | — |
@@ -628,13 +654,16 @@ The following tables are generated from the current exported schemas. JSON value
 
 #### `shadows`
 
+Shadow depth uses separate layers of a shared 2D-array texture (not a single overwritten atlas tile). The `performance` profile permits 2 layers, `balanced` 16, and `realistic` 24; manual settings can select 1–24. Two point lights and a two-cascade directional light require 14 layers. A light defaults to `mobility: "static"`; `mobility: "dynamic"` prevents automatic static baking and forces shadow-depth refresh each frame. Static lights reuse shadow views only while the light projection and relevant caster state remain unchanged. Each point light reserves all six faces or is omitted entirely when the budget is exhausted. The renderer reduces shadow resolution when necessary to respect its tracked GPU resource budget. Increasing the layer count raises worst-case VRAM usage and shadow rendering work; low-end devices should retain `performance` or choose a smaller manual budget.
+
+
 | Path | Default | Choices / range | Notes |
 | --- | --- | --- | --- |
 | `shadows.enabled` | `true` | — | — |
 | `shadows.processPreset` | `"global"` | `["performance","balanced","realistic","auto","manual","global"]` | Processing budget |
 | `shadows.resolution` | `1024` | `[128,256,512,1024,2048,4096]` | Requires `processPreset = manual` |
 | `shadows.maxCascades` | `2` | 1 to 3 (integer) | Requires `processPreset = manual` |
-| `shadows.maxViews` | `6` | 1 to 8 (integer) | Requires `processPreset = manual` |
+| `shadows.maxViews` | `16` | 1 to 24 (integer) | Requires `processPreset = manual`; each point light requires six views, each spot one and each directional cascade one. |
 | `shadows.filter` | `"light"` | `["light","pcf","pcss"]` | Requires `processPreset = manual` |
 | `shadows.cache` | `true` | — | — |
 | `shadows.coarseCulling` | `true` | — | — |
@@ -762,7 +791,6 @@ The following tables list application APIs exported from [`src/index.js`](index.
 | `capsuleGeometry(radius=.35,height=1.8,segments=16,hemisphereRings=6)` | Function | [renderer/geometry.js](renderer/geometry.js) |
 | `captureSceneComponent(type,data,assets)` | Function | [core/scene.js](core/scene.js) |
 | `compose(p, r, s, out = new Float32Array(16))` | Function | [core/math.js](core/math.js) |
-| `controlSceneModelAnimation(actant,command)` | Function | [core/scene.js](core/scene.js) |
 | `cookCompound(parts)` | Function | [physics/compound.js](physics/compound.js) |
 | `cookConvex(positions,indices)` | Function | [physics/convex.js](physics/convex.js) |
 | `cookTriangleMesh(positions,indices,{maxTriangles=65536}={})` | Function | [physics/triangle-mesh.js](physics/triangle-mesh.js) |
@@ -825,16 +853,12 @@ The following tables list application APIs exported from [`src/index.js`](index.
 | `sceneComponentSchemas` | Data / schema | [core/scene.js](core/scene.js) |
 | `sceneCount(doc)` | Function | [core/scene-references.js](core/scene-references.js) |
 | `sceneLimits` | Data / schema | [core/scene.js](core/scene.js) |
-| `sceneModelAnimation(actant,animation=null)` | Function | [core/scene.js](core/scene.js) |
-| `sceneModelRoot(actant)` | Function | [core/scene.js](core/scene.js) |
 | `sceneNodeDocument(world,nodes)` | Function | [core/scene.js](core/scene.js) |
 | `sceneSettings(input={})` | Function | [core/scene-settings.js](core/scene-settings.js) |
 | `sceneSettingsSchema` | Data / schema | [core/scene-settings.js](core/scene-settings.js) |
 | `scriptBindings(component)` | Function | [core/scripts.js](core/scripts.js) |
 | `scriptDocuments(document)` | Function | [core/scene-references.js](core/scene-references.js) |
-| `seekSceneModelAnimation(actant,time)` | Function | [core/scene.js](core/scene.js) |
 | `serializeScene(root, { assets = new Map(), format = 'nodes', exclude = null } = {})` | Function | [core/scene.js](core/scene.js) |
-| `setSceneModelClip(actant,sourceIndex)` | Function | [core/scene.js](core/scene.js) |
 | `sphereGeometry(segments = 24, rings = 16)` | Function | [renderer/geometry.js](renderer/geometry.js) |
 | `textureMime(path)` | Function | [assets/material-document.js](assets/material-document.js) |
 | `toLinear(x)` | Function | [gpu/textures.js](gpu/textures.js) |
@@ -842,7 +866,7 @@ The following tables list application APIs exported from [`src/index.js`](index.
 | `touchLayout(value=defaultTouchLayout)` | Function | [core/input.js](core/input.js) |
 | `validateSceneComponent(type,data,context)` | Function | [core/scene.js](core/scene.js) |
 | `validateSceneComponents(type,documents,{assets=new Map(),renderer}={})` | Function | [core/scene.js](core/scene.js) |
-| `validateSceneSettingsAssets(settings,assets)` | Function | [core/scene-settings.js](core/scene-settings.js) |
+| `validateSceneSettingsAssets(settings,assets,paths=null)` | Function | [core/scene-settings.js](core/scene-settings.js) |
 | `validateScriptBindings(value)` | Function | [core/scripts.js](core/scripts.js) |
 | `vec3(x = 0, y = 0, z = 0)` | Function | [core/math.js](core/math.js) |
 | `viewAngles(position,target)` | Function | [core/camera.js](core/camera.js) |
@@ -1271,3 +1295,29 @@ Set `asset` to a registered PLY/XGS/SOG v1/v2/v3 asset ID. Optional fields: `pro
 In the scene inspector under World, enable `floatingOrigin` and set `originThreshold` (4096 by default). For programmatic scenes, set both on `document.settings.world` before opening the scene. An explicit engine creation option `floatingOrigin: true` or `false` overrides the scene. The authoring viewport uses the false override. Play follows the scene.
 
 Use world-space points for conversion, taking parent transforms into account. For example, in a Worker script, store a waypoint with `this.waypoint = this.engine.toGlobal(localWorldPoint)` and retrieve it later with `this.engine.toLocal(this.waypoint)`. The offset is available as `this.engine.origin`. Vectors and velocities require no conversion. See [world grid](../docs/OCCLUSION.md) for horizontal thresholds, physics groups and cache invalidation.
+
+## Local Light Probes (0.10.163)
+
+A Light Probe is a scene component independent of `light`. The Editor provides **Light Probe** in the creation menu, draws its influence box on selection and exposes **Hornear Light Probe** / **Limpiar bake** in the Inspector. The baked JSON is intentionally hidden from the ordinary field editor.
+
+| `components.lightProbe` | Default | Contract |
+|---|---|---|
+| `mode` | `both` | `diffuse`, `reflection`, `both` |
+| `halfExtent` | `[4,3,4]` | Positive local-axis half extents |
+| `blendDistance` | `1` | Positive, no greater than the smallest half extent |
+| `resolution` | `32` | `32` or `64`; reflection bake stores a 32-pixel cubemap |
+| `captureSky` | `true` | Include sky in capture |
+| `reflectionAsset` | `''` | Optional project environment asset ID |
+| `bakeData` | `''` | Compact JSON under 256 KiB: 36-float `sh` and/or 32-pixel six-face binary16 base64 reflection mip chain |
+
+At most four active probes are selected by distance to the active camera. Their influence volumes follow the Actant's world transform and scale. The `performance`/small-device path retains only diffuse SH (36 float32 words = 144 bytes per probe); reflection cubemaps are not uploaded for those profiles. Runtime probes without a bake use the current environment's diffuse SH where applicable.
+
+Call `await engine.bakeLightProbe(actant)` to capture six 90-degree HDR views from the Actant's world position and receive a `bakeData` JSON string. Assign that string to the scene component through the authoritative scene editing API; the method itself does not mutate the saved document. Baking is explicitly requested, not scheduled per frame. The capture uses a temporary GPU target, suppresses gizmos and the probe being baked, and restores them afterward.
+
+### Local Light Probes in ambient and IBL scenes (0.10.166)
+
+An enabled, baked `lightProbe` contributes local spherical-harmonic diffuse lighting in both `ambient` and `ibl` environment lighting modes. In balanced and realistic profiles its 32×32 reflection mip chain can also be uploaded; the performance profile uses only 36 float SH coefficients (144 bytes). The global ambient color remains the fallback outside local probe volumes. Explicit `engine.setEnvironmentProbes(...)` probes remain active when there are no authored Light Probe components.
+
+### Light Probe resource ownership (0.10.168)
+
+Six-face probe captures use the renderer's tracked GPU Resources for their temporary output and release it even if capture fails. Captures without sky restore both `background` and `backgroundOnly`. Authored active probes retain ownership of scene synchronization after baking; explicit environment probes are restored when there are no active authored components. Disabling IBL and all local probes clears stale spherical-harmonic lighting coefficients. The performance preset remains diffuse SH only (144 bytes per probe), without local reflection cubemaps.

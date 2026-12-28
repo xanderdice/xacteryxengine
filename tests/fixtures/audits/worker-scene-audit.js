@@ -1,3 +1,4 @@
+import {describeSceneAnimation} from '../../../src/assets/glb-instance-nodes.js';
 import {isConstrainedHardware} from '../../../src/gpu/resource-policy.js';
 import {assessBestEffortCase} from './unified-update-audit.js';
 export {assessBestEffortCase};
@@ -6,19 +7,17 @@ import {inventorySignature} from '../../../editor/public/audits/../memory-trace.
 import {SimulationWorker} from '../../../src/core/simulation-worker.js';
 import {verifyPhysicsModules} from '../../../lab/audits/physics-comparison.js';
 import {startReferenceLoop,prepareReferenceLoop} from './reference-loop.js';
-import {getGLBSourceIdentity,resolveGLBSourceActant} from '../../../src/assets/glb-identity.js';
 import {samplePose} from '../../../src/animation/pose.js';
 import {World} from '../../../src/core/world.js';
 import {Clock} from '../../../src/core/clock.js';
-import {cameraReach,worldBounds} from '../../../src/streaming/visibility-priority.js';
 import {ScriptSystem} from '../../../src/core/scripts.js';
 import {Physics} from '../../../src/physics/physics.js';
 import {AnimationSystem} from '../../../src/animation/animator.js';
 import {SceneManager} from '../../../src/core/scene-manager.js';
 import {cameraViewTarget,updateCameraController} from '../../../src/core/camera.js';
 import {stepSimulation} from '../../../src/core/simulation-step.js';
-import {registerSimulationScripts,makeRuntimePrefabCatalog,makeWorkerScalabilityScene,makeSnapshotDeltaScene} from './worker-scene-fixture.js';
-import {releaseGLBResources,getGLBSimulationDefinition} from '../../../src/assets/glb-instances.js';
+import {robotAssets,registerSimulationScripts,makeRuntimePrefabCatalog,makeWorkerScalabilityScene,makeSnapshotDeltaScene} from './worker-scene-fixture.js';
+import {releaseGLBResources} from '../../../src/assets/glb-instances.js';
 
 // Compare the real thread with the conventional codec/scene manager and fixed
 // phase, using a non-rendering test reference with shared asset identities.
@@ -130,28 +129,7 @@ export async function auditWorkerAnimation(client,rig,clipIndex=1,onPose=null){
     return {passed:true,scope:'GLB rig initialization and transferable pose parity; configured worker, not authored animation scene integration',snapshotBytes:buffer.byteLength,joints:skeleton.jointCount,clips:clips.length,steps:60,comparedSnapshots:61,maxError,maxAttachmentError,maxTimeError,rayMisses,paletteBytes};
 }
 
-// The caller deliberately reverses model order in the Worker. Match by source
-// identity, not runtime GUID, name, hierarchy ordinal or pose-array order.
-export async function auditWorkerGLBIdentities(client,models,rig,clipIndex=1){
-    if(client.targets.length!==models.length||client.poses.length!==models.length)throw Error('GLB identity layout mismatch');
-    const world=models[0].model.root.world,state=await client.snapshot(),values=new Float32Array(state.buffer),seen=new Set();
-    let maxError=0,distinctRuntimeGuids=0;const palettes=[];
-    for(const target of client.targets){
-        const actor=resolveGLBSourceActant(world,target.source),entry=models.find(m=>m.model.root.guid===target.source.rootGuid);
-        if(!entry||seen.has(actor)||actor!==entry.model.animators[0]||getGLBSourceIdentity(actor)?.key!=='skin:0')throw Error('GLB identity mismatch');
-        seen.add(actor);if(actor.guid!==target.guid)distinctRuntimeGuids++;
-        const pose=client.poses.find(p=>p.guid===target.guid);
-        if(!pose||pose.joints!==rig.skeleton.jointCount)throw Error('GLB identity pose missing');
-        const expected=samplePose(rig.skeleton,rig.clips[clipIndex],entry.seek,{loop:false}).palette;
-        const actual=values.subarray(pose.offset,pose.offset+expected.length);palettes.push(actual);
-        for(let i=0;i<expected.length;i++)maxError=Math.max(maxError,Math.abs(expected[i]-actual[i]));
-    }
-    if(distinctRuntimeGuids!==models.length||!Number.isFinite(maxError)||maxError>1e-6||palettes.every(p=>p.every((v,i)=>v===palettes[0][i])))throw Error('GLB cross-thread identity parity');
-    return {passed:true,models:models.length,distinctRuntimeGuids,matchedRigs:seen.size,maxError,snapshotBytes:state.buffer.byteLength};
-}
-
-// Conventional imported template vs the actual Worker loading the very same
-// authored v2 document via SceneManager. References are test-only instances.
+// Compare every authored Actant, palette and morph against the direct scene loader.
 export async function auditWorkerAuthoredGLB(client,renderer,template,document,referenceFrames=null){
     const world=renderer.world,animation=renderer.animation;
     const engine={world,root:world.root,renderer,animation,clock:new Clock({fps:0,fixedHz:client.fixedHz}),physics:new Physics(world),camera:null,fixedSystems:new Set()};
@@ -159,15 +137,16 @@ export async function auditWorkerAuthoredGLB(client,renderer,template,document,r
     let buffer,maxMatrixError=0,maxPoseError=0,maxMorphError=0,bytes=0,referenceStepMs=0,workerStepRoundTripMs=0,distinctPoses=false,disabledTargets=0;
     const source=JSON.stringify(document);
     try{
-        const root=engine.scenes.load(document,{assets:new Map([['robot',template]]),prepareScripts:true,validateGameplay:true});
+        const root=engine.scenes.load(document,{assets:robotAssets(template),prepareScripts:true,validateGameplay:true});
         const reference=[root];for(let i=0;i<reference.length;i++)reference.push(...reference[i].children);
         if(reference.length!==client.targets.length||client.poses.length!==3)throw Error('Authored GLB target layout mismatch');
-        const targets=client.targets.map(t=>t.source?resolveGLBSourceActant(world,t.source):world.guids.get(t.guid));
+        const targets=client.targets.map(t=>world.guids.get(t.guid));
         if(new Set(targets).size!==reference.length||targets.some(a=>!reference.includes(a)))throw Error('Authored GLB source identity mismatch');
         const poses=client.poses.map(p=>({...p,actor:targets[client.targets.findIndex(t=>t.guid===p.guid)]}));
         const morphs=(client.morphs??[]).map(m=>{
-            const actor=targets[client.targets.findIndex(t=>t.guid===m.actorGuid)],prefix=m.rootGuid+'/primitive:'+m.key.slice(5)+':';
-            const matches=targets.filter(a=>authoredIdentity(a).startsWith(prefix)).map(a=>a.getComponent('render')?.mesh).filter(Boolean);
+            const actor = world.guids.get(m.actorGuid);
+            const matches = targets.filter(a => a.parent === actor && 'node:' + a.glbNode === m.key)
+                .map(a => a.getComponent('render')?.mesh).filter(Boolean);
             if(!matches.length||matches.some(mesh=>mesh.skinActor!==actor||!mesh.morphState||mesh.morphState!==matches[0].morphState||mesh.morphState.output.length!==m.count))throw Error('Authored GLB morph identity mismatch');
             return {...m,actor,state:matches[0].morphState};
         });
@@ -181,7 +160,7 @@ export async function auditWorkerAuthoredGLB(client,renderer,template,document,r
             for(const [j,a] of targets.entries()){
                 const o=j*17,m=values.subarray(o+1,o+17);
                 if(values[o]!==Number(a.active))throw Error('Authored GLB activation mismatch');
-                if(a.active){const matrix=a.transform.updateSimulation();maxMatrixError=Math.max(maxMatrixError,compare(m,client.targets[j].localMatrix?a.transform.local:matrix));}
+                if(a.active){const matrix=a.transform.updateSimulation();maxMatrixError=Math.max(maxMatrixError,compare(m,matrix));}
                 else{disabledTargets++;if(m.some(v=>v!==0))throw Error('Inactive GLB matrix not cleared');}
             }
             const activePalettes=[];
@@ -201,16 +180,15 @@ export async function auditWorkerAuthoredGLB(client,renderer,template,document,r
             distinctPoses ||= activePalettes[0].some((v,j)=>v!==activePalettes[1][j]);
             if(Math.max(maxMatrixError,maxPoseError,maxMorphError)>1e-6)throw Error('Authored GLB state parity regression');
             // Detached reference frames are test-only, never retained by the runtime.
-            if(referenceFrames)referenceFrames.push(new Map(targets.map(a=>[authoredIdentity(a),{active:a.active,matrix:a.active?a.transform.updateSimulation().slice():null,palette:a.active?animation.getPose(a)?.palette.slice():null,weights:a.active?a.getComponent('render')?.mesh.morphState?.output.slice():null}])));
+            if(referenceFrames)referenceFrames.push(new Map(targets.map(a=>[a.guid,{active:a.active,matrix:a.active?a.transform.updateSimulation().slice():null,palette:a.active?animation.getPose(a)?.palette.slice():null,weights:a.active?a.getComponent('render')?.mesh.morphState?.output.slice():null}])));
         }
         if(!distinctPoses||!disabledTargets||JSON.stringify(document)!==source)throw Error('Authored GLB fixture did not exercise independent poses/activation');
-        return {passed:true,scope:'authored native GLB via original codec and import blueprint; headless simulation only, no remote presentation binding',models:3,activeModels:2,actants:targets.length,rigs:poses.length,steps:60,comparedSnapshots:61,maxMatrixError,maxPoseError,...(morphs.length?{morphStates:morphs.length,maxMorphError}:{}),distinctPoses,disabledTargets,snapshotBytes:buffer.byteLength,transferredSnapshotBytes:bytes,referenceStepMs,workerStepRoundTripMs};
+        return {passed:true,scope:'authored GLB via animator and render; headless simulation only, no remote presentation binding',models:3,activeModels:2,actants:targets.length,rigs:poses.length,steps:60,comparedSnapshots:61,maxMatrixError,maxPoseError,...(morphs.length?{morphStates:morphs.length,maxMorphError}:{}),distinctPoses,disabledTargets,snapshotBytes:buffer.byteLength,transferredSnapshotBytes:bytes,referenceStepMs,workerStepRoundTripMs};
     }finally{try{engine.scenes.dispose();}finally{engine.scripts.dispose();}}
 }
 
-function authoredIdentity(a){const source=getGLBSourceIdentity(a);return source?source.rootGuid+'/'+source.key:a.guid;}
 
-// Actual Worker -> native visual clones. Reference frames come from the prior
+// Actual Worker -> visual Actants. Reference frames come from the prior
 // conventional run; no second active simulation or Animator in this scene.
 export async function auditWorkerAuthoredPresentation(client,renderer,presentation,template,referenceFrames,onFrame=null){
     const {world,skinning}=renderer,assets=new Set(template.meshes.map(m=>m.skinAsset).filter(Boolean)),materials=new Set(template.materials);
@@ -222,7 +200,7 @@ export async function auditWorkerAuthoredPresentation(client,renderer,presentati
         visual.push(...nodes);
     }
     const compare=(a,b)=>{if(!a||!b||a.length!==b.length)throw Error('Authored presentation layout');let error=0;for(let i=0;i<a.length;i++){if(!Number.isFinite(a[i])||!Number.isFinite(b[i]))throw Error('Invalid authored presentation values');error=Math.max(error,Math.abs(a[i]-b[i]));}return error;};
-    const entries=visual.map(a=>({a,key:authoredIdentity(a)}));
+    const entries=visual.map(a=>({a,key:a.guid}));
     const meshes=visual.flatMap(a=>{const render=a.getComponent('render');return render?[render]:[];});
     if(visual.length!==presentation.mirrorCount||visual.length>=client.targets.length||visual.some(a=>a.getComponent('animator'))||meshes.length!==3||meshes.some(r=>!assets.has(r.mesh.skinAsset)||!materials.has(r.material)))throw Error('Authored presentation ownership');
     let buffer,maxMatrixError=0,maxPoseError=0,maxMorphError=0,applyTotalMs=0,comparedSnapshots=0;
@@ -235,8 +213,8 @@ export async function auditWorkerAuthoredPresentation(client,renderer,presentati
         for(const {a,key} of entries){const expected=reference.get(key);if(!expected||a.active!==expected.active)throw Error('Authored presentation activation');if(a.active)maxMatrixError=Math.max(maxMatrixError,compare(a.transform.updateSimulation(),expected.matrix));}
         const active=meshes.filter(r=>r.actant.active);
         if(active.length!==2)throw Error('Authored presentation active meshes');
-        for(const r of active){const actor=r.mesh.skinActor,expected=reference.get(authoredIdentity(actor));maxPoseError=Math.max(maxPoseError,compare(skinning.poseFor(r.mesh).palette,expected.palette));
-            if(r.mesh.morphState){if(!r.mesh.morphState.external)throw Error('Local morph sampler active');maxMorphError=Math.max(maxMorphError,compare(r.mesh.morphState.sample(null,0),reference.get(authoredIdentity(r.actant)).weights));}}
+        for(const r of active){const actor=r.mesh.skinActor,expected=reference.get(actor.guid);maxPoseError=Math.max(maxPoseError,compare(skinning.poseFor(r.mesh).palette,expected.palette));
+            if(r.mesh.morphState){if(!r.mesh.morphState.external)throw Error('Local morph sampler active');maxMorphError=Math.max(maxMorphError,compare(r.mesh.morphState.sample(null,0),reference.get(r.actant.guid).weights));}}
         if(Math.max(maxMatrixError,maxPoseError,maxMorphError)>1e-6)throw Error('Authored presentation parity');
         comparedSnapshots++;
         await onFrame?.(active,i,reference,state);
@@ -320,7 +298,7 @@ export async function auditWorkerPoseInterpolation(client,renderer,presentation,
     const exact=await auditWorkerAuthoredPresentation(client,renderer,presentation,template,referenceFrames,async(active,frame,reference,state)=>{
         if(frame===60){
             loopSnap=presentation.sample(.5).interpolatedRigs===0;
-            for(const {mesh} of active)if(compare(renderer.skinning.poseFor(mesh).palette,reference.get(authoredIdentity(mesh.skinActor)).palette)!==0)throw Error('Loop cut changed exact pose');
+            for(const {mesh} of active)if(compare(renderer.skinning.poseFor(mesh).palette,reference.get(mesh.skinActor.guid).palette)!==0)throw Error('Loop cut changed exact pose');
             if(!loopSnap)throw Error('Loop boundary interpolated');
             return;
         }
@@ -329,7 +307,7 @@ export async function auditWorkerPoseInterpolation(client,renderer,presentation,
             if(presentation.sample(0).interpolatedRigs!==active.length)throw Error('Missing previous pose endpoint');
             for(const {mesh,actant} of active){
                 const before=referenceFrames[0];
-                if(compare(renderer.skinning.poseFor(mesh).palette,before.get(authoredIdentity(mesh.skinActor)).palette)!==0||compare(mesh.morphState.output,before.get(authoredIdentity(actant)).weights)!==0)throw Error('Previous pose endpoint not exact');
+                if(compare(renderer.skinning.poseFor(mesh).palette,before.get(mesh.skinActor.guid).palette)!==0||compare(mesh.morphState.output,before.get(actant.guid).weights)!==0)throw Error('Previous pose endpoint not exact');
             }
         }
         for(const alpha of alphas){
@@ -338,13 +316,13 @@ export async function auditWorkerPoseInterpolation(client,renderer,presentation,
             interpolatedRigs+=sample.interpolatedRigs;visualSamples++;
             const time=(frame-1+alpha)/client.fixedHz;
             for(const {mesh,actant} of active){
-                const actor=mesh.skinActor,clip=scene.entities[getGLBSourceIdentity(actor).rootGuid].model.clip;
+                const actor=mesh.skinActor,clip=scene.entities[actor.guid].components.animator.clip;
                 const expected=samplePose(mesh.skinAsset.skeleton,template.getAnimationClip(clip),time,{loop:false}).palette;
                 const pose=renderer.skinning.poseFor(mesh).palette;
                 maxPoseError=Math.max(maxPoseError,compare(pose,expected));
-                changedSamples+=Number(compare(pose,reference.get(authoredIdentity(actor)).palette)>1e-7);
-                maxMatrixError=Math.max(maxMatrixError,compare(actant.transform.updateSimulation(),reference.get(authoredIdentity(actant)).matrix));
-                const before=referenceFrames[frame-1].get(authoredIdentity(actant)).weights,after=reference.get(authoredIdentity(actant)).weights;
+                changedSamples+=Number(compare(pose,reference.get(actor.guid).palette)>1e-7);
+                maxMatrixError=Math.max(maxMatrixError,compare(actant.transform.updateSimulation(),reference.get(actant.guid).matrix));
+                const before=referenceFrames[frame-1].get(actant.guid).weights,after=reference.get(actant.guid).weights;
                 const weights=mesh.morphState.output,expectedWeights=Float32Array.from(after,(v,i)=>before[i]*(1-alpha)+v*alpha);
                 maxMorphError=Math.max(maxMorphError,compare(weights,expectedWeights));
             }
@@ -358,7 +336,7 @@ export async function auditWorkerPoseInterpolation(client,renderer,presentation,
         }
         presentation.sample(1);
         for(const {mesh,actant} of active){
-            if(compare(renderer.skinning.poseFor(mesh).palette,reference.get(authoredIdentity(mesh.skinActor)).palette)!==0||compare(mesh.morphState.output,reference.get(authoredIdentity(actant)).weights)!==0)throw Error('Exact pose not restored');
+            if(compare(renderer.skinning.poseFor(mesh).palette,reference.get(mesh.skinActor.guid).palette)!==0||compare(mesh.morphState.output,reference.get(actant.guid).weights)!==0)throw Error('Exact pose not restored');
         }
     });
     await client.step();await client.step();
@@ -470,7 +448,7 @@ export async function auditWorkerCombinedMotion(engine,document,assets,onSample=
     const midpoint=(a,b)=>a.map((v,i)=>(v+b[i])*.5);
     const sample={focused:true,character:{x:0,z:1,jump:false},camera:{x:0,y:0,z:0,dx:0,dy:0,wheel:0,buttons:0,locked:false,fast:false}};
     try{
-        session=await engine.openScene(document,{assets,remoteInput:true,interpolatePhysics:true,interpolatePoses:true,morph:true});
+        session=await engine.openScene(document,{assets,remoteInput:true,interpolatePhysics:true,interpolatePoses:true});
         const {client,projection}=session,root=world.guids.get('worker-glb-a'),camera=world.guids.get('worker-camera');
         const active=[...world.query('render')].filter(c=>c.mesh.skinActor),template=assets.get('robot');
         if(active.length!==2||active.some(c=>c.mesh.skinActor.getComponent('animator')||!c.mesh.morphState?.external))throw Error('Combined pose ownership');
@@ -510,7 +488,7 @@ export async function auditWorkerCombinedMotion(engine,document,assets,onSample=
             maxMotionError=Math.max(maxMotionError,diff(observed.root,midpoint(previous.root,current.root)));
             maxCameraError=Math.max(maxCameraError,diff(observed.camera,midpoint(previous.camera,current.camera)),diff(observed.target,midpoint(previous.target,current.target)));
             for(const [j,c] of active.entries()){
-                const mesh=c.mesh,clip=document.entities[getGLBSourceIdentity(mesh.skinActor).rootGuid].model.clip;
+                const mesh=c.mesh,clip=document.entities[mesh.skinActor.guid].components.animator.clip;
                 maxPoseError=Math.max(maxPoseError,diff(renderer.skinning.poseFor(mesh).palette,samplePose(mesh.skinAsset.skeleton,template.getAnimationClip(clip),time,{loop:false}).palette));
                 maxMorphError=Math.max(maxMorphError,diff(observed.morphs[j],midpoint(previous.morphs[j],current.morphs[j])));
             }
@@ -742,42 +720,26 @@ export async function auditWorkerVisualTopology(engine,document,assets,moduleURL
 
 // Independent prefab instances have different GUIDs in each simulation. Compare
 // the authored names and transforms, while checking uniqueness within each run.
-export async function auditWorkerPrefabTopology(engine,document,assets,moduleURL,{catalog=false,nativeFrames=null,onNativeSample=null}={}){
+export async function auditWorkerPrefabTopology(engine,document,assets,moduleURL,{catalog=false}={}){
     const {renderer,world}=engine,resources=renderer.resources,admission=engine.canSubmitFrame,defer=resources.deferReleases;
     const owners=world.actants.size,localFrame=engine.clock.fixedFrame,meshes=renderer.meshes.size,materials=renderer.materials.size;
     const refWorld=new World(),clock=new Clock({fps:0}),ref={world:refWorld,root:refWorld.root,clock,renderer,physics:new Physics(refWorld),animation:new AnimationSystem(refWorld),camera:null,fixedSystems:new Set(),get time(){return clock.current;}};
     ref.scripts=new ScriptSystem(ref);ref.scenes=new SceneManager(ref);registerSimulationScripts(ref.scripts);
-    const issued=new Set(),live=new Set();let session,compared=0,maxError=0,oldBuffers=[],retained=false,retiringBytes=0,layoutBytes=0,catalogMaterial=null,catalogOpenMs=0,nativeCompared=0,maxNativeMatrixError=0,maxNativePoseError=0,maxNativeMorphError=0,cutSnaps=0,interpolatedSamples=0,rejectedNativeLayouts=0,sessionMeshes=0,sessionMaterials=0,nativeOwners=null,nativeRoster=null;
-    const batchFor=a=>[...renderer.batches.values()].find(b=>b.items.some(c=>c.actant===a));
+    const issued=new Set(),live=new Set();let session,compared=0,maxError=0,oldBuffers=[],retained=false,retiringBytes=0,layoutBytes=0,catalogMaterial=null,catalogOpenMs=0,sessionMeshes=0,sessionMaterials=0;
     try{
+        const batchFor = actor => [...renderer.batches.values()].find(batch => batch.items.some(c => c.actant === actor));
         const prefabs=catalog?makeRuntimePrefabCatalog():[];
         if(catalog){
             catalogMaterial=renderer.createMaterial({color:[.1,.9,.2,1]});
             assets=new Map([...assets,['catalog-material',catalogMaterial]]);
             ref.scenes.setPrefabCatalog(prefabs,assets);
         }
-        // Rigid reference still uses the conventional scene codec and scripts.
-        // Native deformation reference comes from the same previously sampled
-        // native scene (only the outer identity group is added to this scene).
-        let refDocument=document;
-        if(nativeFrames){
-            refDocument=structuredClone(document);
-            const group=refDocument.entities['worker-glb-scene'];
-            for(const id of [group.resource_id,...group.children])delete refDocument.entities[id];
-            refDocument.entities[refDocument.root].children=refDocument.entities[refDocument.root].children.filter(id=>id!==group.resource_id);
-        }
-        ref.scenes.load(refDocument,{assets,prepareScripts:true,validateGameplay:true,requireCamera:true});
+        ref.scenes.load(document,{assets,prepareScripts:true,validateGameplay:true,requireCamera:true});
         engine.canSubmitFrame=()=>true;
         const start=performance.now();
-        session=await engine.openWorkerScene(document,{assets,moduleURL,interpolatePhysics:true,prefabs,...(nativeFrames?{interpolatePoses:true,morph:true}:{})});
+        session=await engine.openWorkerScene(document,{assets,moduleURL,interpolatePhysics:true,prefabs});
         catalogOpenMs=performance.now()-start;
         sessionMeshes=renderer.meshes.size;sessionMaterials=renderer.materials.size;
-        if(nativeFrames){
-            nativeRoster=new Map(session.client.targets.filter(t=>t.source).map(t=>[t.guid,t.source.rootGuid+'/'+t.source.key]));
-            nativeOwners=new Map([...world.actants.values()].filter(a=>nativeFrames[0].has(authoredIdentity(a))&&getGLBSourceIdentity(a)).map(a=>[authoredIdentity(a),a]));
-            if(nativeRoster.size!==36||nativeOwners.size!==9||session.client.poses.length!==3||session.client.morphs.length!==3)throw Error('Mixed initial native roster mismatch');
-        }
-        const compare=(a,b)=>{if(!a||!b||a.length!==b.length||a.some(v=>!Number.isFinite(v)))throw Error('Invalid mixed native state');return a.reduce((max,v,i)=>Math.max(max,Math.abs(v-b[i])),0);};
         for(let i=1;i<=6;i++){
             clock.tick(performance.now(),(dt,t)=>stepSimulation(ref,dt,t),()=>{},{manualFrame:true});
             const before=session.report();engine.canSubmitFrame=()=>false;
@@ -797,45 +759,6 @@ export async function auditWorkerPrefabTopology(engine,document,assets,moduleURL
             if(i===3&&issued.size!==6)throw Error('Recreated prefab did not receive fresh identities');
             if(i===5&&(!retained||!retiringBytes))throw Error('Prefab GPU resources retired prematurely');
             engine.canSubmitFrame=()=>true;await session.capture(false,true);
-            if(nativeFrames){
-                const {client,projection}=session,reference=nativeFrames[i];
-                if(client.targets.filter(t=>t.source).length!==nativeRoster.size||client.targets.some(t=>t.source&&nativeRoster.get(t.guid)!==t.source.rootGuid+'/'+t.source.key))throw Error('Mixed native identities changed');
-                if(i===1){
-                    const layout={topologyRevision:session.topologyRevisions+1,targets:client.targets,poses:client.poses,morphs:client.morphs};
-                    for(const invalid of [
-                        {...layout,targets:layout.targets.filter(t=>t.guid!==client.poses[0].guid)},
-                        {...layout,poses:layout.poses.map((p,j)=>j?p:{...p,offset:p.offset+1})},
-                        {...layout,morphs:layout.morphs.map((m,j)=>j?m:{...m,offset:m.offset+1})}
-                    ]){
-                        let rejected=false;try{projection.reconcileTopology(invalid);}catch(error){if(!/native worker topology removed|invalid worker topology pose layout|invalid worker topology morph layout/.test(error.message))throw error;rejected=true;}
-                        if(!rejected)throw Error('Invalid mixed layout accepted');rejectedNativeLayouts++;
-                    }
-                }
-                for(const [key,a] of nativeOwners){
-                    const expected=reference.get(key);
-                    if(a.destroyed||authoredIdentity(a)!==key||a.active!==expected?.active)throw Error('Mixed native identity or activation mismatch');
-                    if(a.active){
-                        maxNativeMatrixError=Math.max(maxNativeMatrixError,compare(a.transform.updateSimulation(),expected.matrix));
-                        const mesh=a.getComponent('render')?.mesh;
-                        if(mesh?.skinActor){
-                            const rig=mesh.skinActor;
-                            if(rig.getComponent('animator')||!mesh.morphState?.external)throw Error('Mixed local animator active');
-                            maxNativePoseError=Math.max(maxNativePoseError,compare(renderer.skinning.poseFor(mesh).palette,reference.get(authoredIdentity(rig)).palette));
-                            maxNativeMorphError=Math.max(maxNativeMorphError,compare(mesh.morphState.output,expected.weights));
-                            nativeCompared++;
-                        }
-                    }
-                }
-                if(Math.max(maxNativeMatrixError,maxNativePoseError,maxNativeMorphError)>1e-5)throw Error('Mixed native exact state parity');
-                await onNativeSample?.(session.camera,i,reference);
-                const visual=await client.visualSnapshot(undefined,.5);
-                projection.apply(visual);
-                const sample=projection.sample(.5);
-                if(session.topologyRevisions!==before.topologyRevision){
-                    if(sample.interpolatedRigs!==0)throw Error('Mixed topology cut blended stale poses');cutSnaps++;
-                }else if(sample.interpolatedRigs)interpolatedSamples++;
-                projection.sample(1);
-            }
             const refs=[...refWorld.actants.values()].filter(a=>a.name.startsWith('Prefab '));
             if(refs.length!==targets.length)throw Error('Prefab main/Worker count mismatch');
             for(const source of refs){
@@ -852,167 +775,11 @@ export async function auditWorkerPrefabTopology(engine,document,assets,moduleURL
         }
         await resources.waitForRetirements();
         if(issued.size!==6||session.retiredMirrors!==6||session.polls!==6||oldBuffers.some(b=>resources.live.has(b))||renderer.meshes.size!==sessionMeshes||renderer.materials.size!==sessionMaterials||engine.clock.fixedFrame!==localFrame||session.timing.droppedSimulationTime!==0||!refWorld.guids.get('worker-marker').active)throw Error('Prefab lifecycle mismatch');
-        if(nativeFrames&&(!cutSnaps||!nativeCompared))throw Error('Mixed topology test did not cover layout cuts');
         await session.close();if(world.actants.size!==owners||resources.retiringBytes!==0||renderer.meshes.size!==meshes||renderer.materials.size!==materials+Number(catalog))throw Error('Prefab resource leak');
-        return {passed:true,scope:nativeFrames?'rigid catalog and fixed native GLB rigs; exact matrices, palettes and morphs across layout changes; renderer queue retirement':catalog?'registered rigid prefab GUIDs and exclusive resident catalog material; same scripts main/Worker; renderer queue retirement':'same v1 resident rigid prefab document and authored scripts in main and Worker; independent runtime GUIDs; renderer queue retirement',...(catalog?{catalogPrefabs:prefabs.length,catalogJSONEquivalentBytes:JSON.stringify(prefabs).length}:{}),...(nativeFrames?{nativeCompared,maxNativeMatrixError,maxNativePoseError,maxNativeMorphError,cutSnaps,interpolatedSamples,rejectedNativeLayouts,nativeTargets:nativeRoster.size,nativeMirrors:nativeOwners.size}:{}),sessionOpenMs:catalogOpenMs,steps:6,instancesCreated:3,issuedGuids:issued.size,retiredMirrors:6,pollsWithoutGraphics:6,compared,maxError,retainedUntilFence:retained,retiringBytes,layoutJSONEquivalentBytes:layoutBytes,sharedAssets:true,localClockUnchanged:true,released:true};
+        return {passed:true,scope:catalog?'registered rigid prefab GUIDs and exclusive resident catalog material; same scripts main/Worker; renderer queue retirement':'same v1 resident rigid prefab document and authored scripts in main and Worker; independent runtime GUIDs; renderer queue retirement',...(catalog?{catalogPrefabs:prefabs.length,catalogJSONEquivalentBytes:JSON.stringify(prefabs).length}:{}),sessionOpenMs:catalogOpenMs,steps:6,instancesCreated:3,issuedGuids:issued.size,retiredMirrors:6,pollsWithoutGraphics:6,compared,maxError,retainedUntilFence:retained,retiringBytes,layoutJSONEquivalentBytes:layoutBytes,sharedAssets:true,localClockUnchanged:true,released:true};
     }finally{resources.deferReleases=defer;engine.canSubmitFrame=admission;try{await session?.close();}finally{try{ref.scenes.dispose();ref.scripts.dispose();}finally{if(catalogMaterial)releaseGLBResources(renderer,[],[catalogMaterial],[]);}}}
 }
 
-// Retire complete native source groups while presentation is rejected. Compare
-// surviving native actors against the independent exact native scene oracle.
-export async function auditWorkerNativeRetirement(engine,document,assets,moduleURL,referenceFrames){
-    const {renderer,world}=engine,resources=renderer.resources,admission=engine.canSubmitFrame,defer=resources.deferReleases;
-    const skin=renderer.skinning,ownerCount=world.actants.size,meshCount=renderer.meshes.size,skinCount=skin.meshes.size,assetCount=skin.assets.size,frame=engine.clock.fixedFrame;
-    const ids=['worker-glb-a','worker-glb-disabled','worker-glb-b'];
-    let session,retiredBuffers=0,sharedBuffersRetained=0,retiringBytes=0,compared=0,maxError=0;
-    const roster=[],snapshotBytes=[];
-    const error=(a,b)=>{if(!a||!b||a.length!==b.length||a.some(v=>!Number.isFinite(v)))throw Error('Invalid surviving native state');return a.reduce((max,v,i)=>Math.max(max,Math.abs(v-b[i])),0);};
-    try{
-        engine.canSubmitFrame=()=>true;
-        session=await engine.openWorkerScene(document,{assets,moduleURL,interpolatePhysics:true,interpolatePoses:true,morph:true});
-        const {client,projection}=session,initial=client.targets.filter(t=>t.source),oldGuids=new Set(initial.map(t=>t.guid));
-        if(initial.length!==36||client.poses.length!==3||client.morphs.length!==3)throw Error('Native retirement initial layout mismatch');
-        const nativeMirrors=[...world.actants.values()].filter(a=>initial.some(t=>t.source.rootGuid+'/'+t.source.key===authoredIdentity(a)));
-        for(let step=1;step<=6;step++){
-            const rootGuid=step%2?ids[(step-1)/2]:null,before=session.report(),oldSkin=[...skin.meshes].filter(m=>getGLBSourceIdentity(m.skinActor)?.rootGuid===rootGuid);
-            const outputs=new Set(oldSkin.flatMap(m=>{const out=skin.resolveMesh(m);return out?[out.vertex,out.palette,out.morphWeights].filter(Boolean):[];}));
-            const retired=new Set();
-            resources.deferReleases=function(work,onError){const result=defer.call(this,work,onError);for(const b of outputs)if(this.live.get(b)?.retiring)retired.add(b);retiringBytes=Math.max(retiringBytes,this.retiringBytes);return result;};
-            engine.canSubmitFrame=()=>false;
-            await client.step();await session.capture(false);resources.deferReleases=defer;
-            if(session.samples!==before.samples||session.submitted!==before.submitted||session.timing.fixedFrame!==step)throw Error('Native retirement poll transferred graphics');
-            if(rootGuid&&(client.targets.some(t=>t.source?.rootGuid===rootGuid)||oldSkin.some(m=>skin.meshes.has(m))))throw Error('Native retirement retained active owner');
-            // Exact shared slots survive the destruction of any single owner.
-            const survivingOutputs=new Set([...skin.meshes].flatMap(m=>{const out=skin.resolveMesh(m);return out?[out.vertex,out.palette,out.morphWeights].filter(Boolean):[];}));
-            for(const b of outputs){
-                if(survivingOutputs.has(b)){if(retired.has(b)||!resources.live.has(b)||resources.live.get(b).retiring)throw Error('Shared native output retired with live owner');sharedBuffersRetained++;}
-                else if(!retired.has(b))throw Error('Native output retired before GPU fence');
-            }
-            retiredBuffers+=retired.size;
-            await resources.waitForRetirements();
-            if([...retired].some(b=>resources.live.has(b)))throw Error('Native output retirement leak');
-            const rigs=3-Math.ceil(step/2);
-            if(client.poses.length!==rigs||client.morphs.length!==rigs||client.targets.filter(t=>t.source).length!==rigs*12||client.targets.some(t=>t.source&&!oldGuids.has(t.guid)))throw Error('Native retirement layout mismatch');
-            engine.canSubmitFrame=()=>true;await session.capture(false,true);
-            const reference=referenceFrames[step];
-            for(const a of nativeMirrors){
-                if(a.destroyed)continue;
-                const expected=reference.get(authoredIdentity(a));
-                if(!expected||a.active!==expected.active)throw Error('Native survivor activation mismatch');
-                if(!a.active)continue;
-                maxError=Math.max(maxError,error(a.transform.updateSimulation(),expected.matrix));
-                const mesh=a.getComponent('render')?.mesh;
-                if(mesh?.skinActor){maxError=Math.max(maxError,error(skin.poseFor(mesh).palette,reference.get(authoredIdentity(mesh.skinActor)).palette),error(mesh.morphState.output,expected.weights));compared++;}
-            }
-            if(maxError>1e-5)throw Error('Native survivor parity');
-            const visual=await client.visualSnapshot(undefined,.5);projection.apply(visual);projection.sample(.5);projection.sample(1);
-            roster.push(rigs);snapshotBytes.push(visual.buffer.byteLength);
-        }
-        if(!compared||!retiredBuffers||!retiringBytes||session.timing.droppedSimulationTime!==0||engine.clock.fixedFrame!==frame||skin.meshes.size!==skinCount||skin.assets.size!==assetCount||nativeMirrors.some(a=>!a.destroyed))throw Error('Native retirement lifecycle mismatch');
-        await session.close();
-        if(world.actants.size!==ownerCount||renderer.meshes.size!==meshCount||resources.retiringBytes)throw Error('Native retirement resource leak');
-        return {passed:true,scope:'whole resident GLB roots, surviving exact pose/morph/matrices, native GPU output retirement; no new native roots',steps:6,retiredRoots:3,roster,snapshotBytes,compared,maxError,retiredBuffers,sharedBuffersRetained,retiringBytes,retainedUntilFence:true,sharedAssets:true,localClockUnchanged:true,released:true};
-    }finally{resources.deferReleases=defer;engine.canSubmitFrame=admission;await session?.close();}
-}
-
-// Independent main/Worker instances: compare by authored prefab name and
-// source key, never by the independently issued runtime GUID.
-export async function auditWorkerNativeSpawn(engine,document,assets,moduleURL,prefabs,{deferred=false}={}){
-    const {renderer,world}=engine,{resources,skinning:skin}=renderer,admission=engine.canSubmitFrame,defer=resources.deferReleases;
-    const baseline={owners:world.actants.size,meshes:renderer.meshes.size,skin:skin.meshes.size,assets:skin.assets.size},frame=engine.clock.fixedFrame;
-    const clock=new Clock({fps:0}),ref={world,root:world.root,clock,renderer,physics:new Physics(world),animation:renderer.animation,camera:null,fixedSystems:new Set(),get time(){return clock.current;}};
-    ref.scripts=new ScriptSystem(ref);ref.scenes=new SceneManager(ref);registerSimulationScripts(ref.scripts);
-    const frames=[],key=a=>{const s=getGLBSourceIdentity(a);return s&&world.guids.get(s.rootGuid)?.name+'/'+s.key;};
-    const compare=(a,b)=>{if(!a||!b||a.length!==b.length||a.some(v=>!Number.isFinite(v)))throw Error('Invalid native prefab state');return a.reduce((max,v,i)=>Math.max(max,Math.abs(v-b[i])),0);};
-    let session,compared=0,maxError=0,retiredBuffers=0,retiringBytes=0,rejected=0,retained=false;
-    const issued=new Set(),live=new Set(),roster=[],snapshotBytes=[];
-    let unblock,requests=0,waitingSteps=0,cancellations=0;const gate=new Promise(resolve=>unblock=resolve);
-    try{
-        ref.scenes.setPrefabCatalog(prefabs,assets);
-        const root=ref.scenes.load(document,{assets,prepareScripts:true,validateGameplay:true,requireCamera:true});
-        for(let i=1;i<=6;i++){
-            clock.tick(performance.now(),(dt,t)=>stepSimulation(ref,dt,t),()=>{},{manualFrame:true});
-            const nodes=[root],state=new Map();
-            for(let j=0;j<nodes.length;j++){
-                const a=nodes[j],id=key(a);nodes.push(...a.children);
-                if(!id||!a.active)continue;
-                const mesh=a.getComponent('render')?.mesh,c=mesh?.skinActor?.getComponent('animator');
-                state.set(id,{matrix:a.transform.updateSimulation().slice(),palette:ref.animation.getPose(a)?.palette.slice(),weights:c&&mesh.morphState?.sample(c.clip,ref.animation.getSampleTime(mesh.skinActor),ref.animation.getBlendSample(mesh.skinActor)).slice()});
-            }
-            frames.push(state);
-        }
-    }finally{ref.scenes.dispose();ref.scripts.dispose();}
-    try{
-        engine.canSubmitFrame=()=>true;
-        const available=deferred?new Map(assets):assets;
-        if(deferred)available.delete('robot');
-        session=await engine.openWorkerScene(document,{assets:available,moduleURL,prefabs:deferred?[]:prefabs,interpolatePhysics:true,interpolatePoses:true,morph:true,...(deferred?{deferredPrefabs:prefabs.map(([id])=>id),preparePrefab:async(id,signal)=>{
-            requests++;
-            if(requests===1)await new Promise((_,reject)=>{
-                const cancel=()=>{cancellations++;reject(signal.reason);};
-                if(signal.aborted)cancel();else signal.addEventListener('abort',cancel,{once:true});
-            });
-            await gate;signal.throwIfAborted();available.set('robot',assets.get('robot'));
-            return {document:prefabs.find(([key])=>key===id)[1],rollback:()=>available.delete('robot')};
-        }}:{})});
-        const {client,projection}=session;
-        if(client.poses.length||client.morphs.length)throw Error('Native prefab initial layout not empty');
-        if(deferred){
-            engine.canSubmitFrame=()=>false;const initial=session.report();
-            for(let i=0;i<3;i++){
-                await client.step();await session.capture(false);waitingSteps++;
-                if(i===0){await session.finishPrefabLoad({cancelPending:true});if(cancellations!==1||session.prefabLoad)throw Error('Deferred native prefab cancellation failed');}
-            }
-            if(requests!==2||client.poses.length||client.morphs.length||session.samples!==initial.samples||session.submitted!==initial.submitted||session.timing.fixedFrame!==waitingSteps)throw Error('Deferred native prefab blocked simulation, failed to retry or published early');
-            unblock();await session.finishPrefabLoad();
-        }
-        for(let i=1;i<=6;i++){
-            const before=session.report(),oldSkin=[...skin.meshes].filter(m=>key(m.skinActor)?.startsWith('Native ')),outputs=new Set(oldSkin.flatMap(m=>{const out=skin.resolveMesh(m);return out?[out.vertex,out.palette,out.morphWeights].filter(Boolean):[];})),retired=new Set();
-            resources.deferReleases=function(work,onError){const result=defer.call(this,work,onError);for(const b of outputs)if(this.live.get(b)?.retiring)retired.add(b);retiringBytes=Math.max(retiringBytes,this.retiringBytes);return result;};
-            if(i===1){
-                const reconcile=projection.reconcileTopology;
-                projection.reconcileTopology=(state,options)=>{
-                    if(!state.targets)return reconcile(state,options);
-                    projection.reconcileTopology=reconcile;
-                    const count=world.actants.size;
-                    for(const targets of [state.targets.map(t=>t.modelAsset?{...t,modelAsset:'invalid'}:t),state.targets.filter(t=>t.source?.key!=='skin:0')]){
-                        let failed=false;try{reconcile({...state,targets},options);}catch{failed=true;}
-                        if(!failed||world.actants.size!==count)throw Error('Invalid native prefab layout published');rejected++;
-                    }
-                    return reconcile(state,options);
-                };
-            }
-            engine.canSubmitFrame=()=>false;
-            await client.step();await session.capture(false);resources.deferReleases=defer;
-            if(session.samples!==before.samples||session.submitted!==before.submitted||session.timing.fixedFrame!==i+waitingSteps)throw Error('Native spawn poll transferred graphics');
-            const next=new Set(client.targets.filter(t=>t.source).map(t=>t.guid));
-            for(const guid of next){if(!live.has(guid)&&issued.has(guid))throw Error('Native prefab GUID reused');issued.add(guid);}
-            live.clear();for(const guid of next)live.add(guid);
-            retiredBuffers+=retired.size;retained||=retired.size>0;
-            await resources.waitForRetirements();if([...retired].some(b=>resources.live.has(b)))throw Error('Native prefab retirement leak');
-            engine.canSubmitFrame=()=>true;await session.capture(false,true);
-            const expected=frames[i-1],actual=[...world.actants.values()].filter(a=>a.active&&key(a)?.startsWith('Native '));
-            if(actual.length!==expected.size/4||next.size!==expected.size)throw Error('Native prefab active roster mismatch '+actual.length+'/'+expected.size);
-            for(const a of actual){
-                const e=expected.get(key(a));if(!e)throw Error('Native prefab source missing');
-                maxError=Math.max(maxError,compare(a.transform.updateSimulation(),e.matrix));
-                const mesh=a.getComponent('render')?.mesh;
-                if(mesh?.skinActor){maxError=Math.max(maxError,compare(skin.poseFor(mesh).palette,expected.get(key(mesh.skinActor)).palette),compare(mesh.morphState.output,e.weights));compared++;}
-            }
-            if(maxError>1e-5)throw Error('Native prefab parity '+maxError);
-            roster.push(client.poses.length);snapshotBytes.push(session.buffer.byteLength);
-        }
-        if(roster.join()!=='1,2,1,2,0,0'||issued.size!==36||!retained||!compared||rejected!==2||engine.clock.fixedFrame!==frame||session.timing.droppedSimulationTime)throw Error('Native prefab lifecycle mismatch '+JSON.stringify({roster,issued:issued.size,retained,compared,rejected}));
-        await session.close();
-        if(world.actants.size!==baseline.owners||renderer.meshes.size!==baseline.meshes||skin.meshes.size!==baseline.skin||skin.assets.size!==baseline.assets||resources.retiringBytes)throw Error('Native prefab resource leak');
-        return {passed:true,scope:deferred?'deferred native GLB admission with delayed owner availability (not file I/O); exact matrices/skin/morph and GPU retirement':'resident native GLB prefab from empty scene; same authored script main/Worker; exact matrices/skin/morph and GPU retirement',...(deferred?{waitingSteps,requests,cancellations}:{}),steps:6,issuedGuids:issued.size,roster,snapshotBytes,compared,maxError,rejectedLayouts:rejected,retiredBuffers,retiringBytes,retainedUntilFence:retained,localClockUnchanged:true,released:true};
-    }finally{unblock();resources.deferReleases=defer;engine.canSubmitFrame=admission;await session?.close();}
-}
-
-// Compare the production loops, not manual step round trips. Every window
-// starts from the same authored document and uses the same renderer and cap.
-// This is an audit, not a policy for automatically selecting execution.
-// Inventory only at audit boundaries, not in the production hot path.
 export function auditGPUInventory(renderer){
     const {resources:r,canvas}=renderer;
     return {...r.inventory(),viewport:{cssWidth:canvas.clientWidth,cssHeight:canvas.clientHeight,canvasWidth:canvas.width,canvasHeight:canvas.height,dpr:globalThis.devicePixelRatio??1,pixelRatio:renderer.pixelRatio,resolutionScale:renderer.resolutionScale,renderWidth:renderer.width,renderHeight:renderer.height,effectiveRenderScale:canvas.width?renderer.width/canvas.width:null}};
@@ -1113,7 +880,7 @@ export async function auditRuntimeComparison(engine,document,assets,moduleURL,{i
                 const open=SimulationWorker.openScene;
                 try{
                     if(referenceOpen)SimulationWorker.openScene=referenceOpen;
-                    session=await engine.openWorkerScene(document,{assets,moduleURL,interpolatePhysics:true,morph:true,interpolatePoses,remoteAudio:true,runtimePolicy});
+                    session=await engine.openWorkerScene(document,{assets,moduleURL,interpolatePhysics:true,interpolatePoses,remoteAudio:true,runtimePolicy});
                 }finally{SimulationWorker.openScene=open;}
                 if(scalability){startup.workerTargets=session.client.targets.length;startup.poseTargets=session.client.poses?.length??0;checkBudget();}
                 await session.resume();
@@ -1177,145 +944,12 @@ export async function auditRuntimeComparison(engine,document,assets,moduleURL,{i
     }
 }
 
-// Same HTTP-imported model, after the authoritative session is closed. The
-// injected monotonic timestamps make the TTL boundary deterministic; the GPU
-// allocation and queue fence remain native in the browser, mocked in Node.
-async function auditStreamingCache(engine,model,boxGeometry){
-    const {renderer:r,world,staticStreaming:s,visualStreaming:v}=engine,res=r.resources,policy=r.resourcePolicy;
-    const ttl=policy.streamingCacheTTL(),cam=world.createActant('TTL audit camera'),oldHLOD=s.hlodEnabled,oldCulling=r.culling;
-    const source=[...s.sources][0],page=source?.asset.pages[0];let clone,now=performance.now(),error=null,maxCommits=0,peakCacheBytes=0;
-    const tick=async(manager,time=now)=>{
-        const loaded=manager.loaded;
-        res.deferReleases(()=>manager.update(cam,{now:time}),e=>{error=e;});
-        maxCommits=Math.max(maxCommits,manager.loaded-loaded);
-        await res.waitForRetirements();if(error)throw error;
-        peakCacheBytes=Math.max(peakCacheBytes,s.report().cache.bytes+v.report().cache.bytes);
-    };
-    const settle=async(manager)=>{for(let i=0;i<256;i++){await tick(manager);if(manager===s?!s.dirty&&s.cursor>=s.candidates.length:v.settled)return;}throw Error('TTL audit did not settle');};
-    const require=(ok,message)=>{if(!ok)throw Error('Streaming TTL: '+message);};
-    try{
-        require(page&&source&&!source.actant.active,'missing disabled HTTP template');
-        cam.addComponent('camera',{far:40,fov:60});s.hlodEnabled=false;model.root.setEnabled(true);
-        const reach=cameraReach(cam.getComponent('camera'),r),b=worldBounds(page,source.actant.transform.update()),y=(b.low[1]+b.high[1])*.5,z=(b.low[2]+b.high[2])*.5;
-        const move=factor=>cam.transform.setPosition(b.low[0]-reach*factor,y,z);
-        const rootGuid=model.root.guid,sourceBytes=s.sourceBytes;
-        move(.95);await settle(s);const mesh=page.mesh,original=page.users.get(source),startLoads=s.loaded,startUnloads=s.unloaded,startUploaded=s.uploadedBytes,startHits=s.cacheHits,startExpired=s.cacheExpired;
-        require(mesh&&original,'initial page not resident');
-        const originalGuid=original.guid;
-        // Pure turns and culling changes must not remove requested shadow coverage.
-        cam.updateComponent('camera',{target:[b.low[0]+reach,y,z]});await settle(s);
-        cam.updateComponent('camera',{target:[b.low[0]-reach*3,y,z]});await settle(s);
-        r.culling=false;await settle(s);r.culling=oldCulling;
-        require(page.mesh===mesh&&page.users.get(source)===original&&s.loaded===startLoads,'turn changed requested residency');
-        move(1.18);now+=10;await settle(s);const cold=s.report().cache;
-        require(page.mesh===mesh&&!page.users.size&&original.destroyed&&s.resident.get(page)>now,'spatial exit not cached');
-        move(.95);now+=Math.min(100,ttl/2);await settle(s);const fast=s.report(),reattached=page.users.get(source);
-        require(page.mesh===mesh&&reattached&&reattached.guid!==originalGuid&&model.root.guid===rootGuid&&s.sourceBytes===sourceBytes,'cache hit changed identity or backing');
-        const warm={loads:s.loaded-startLoads,unloads:s.unloaded-startUnloads,uploadedBytes:s.uploadedBytes-startUploaded,hits:fast.cache.hits-startHits,cachedPageBytes:page.bytes};
-        // Multiple instances use the same page; disabling one cannot evict another.
-        clone=model.instantiate({compact:true});await settle(s);require(page.users.size>=2&&page.mesh===mesh,'shared page duplicated');
-        clone.root.setEnabled(false);await settle(s);require(page.users.size===1&&page.mesh===mesh,'shared visible page lost');
-        clone.destroy();clone=null;await settle(s);
-        move(1.18);now+=10;await settle(s);const deadline=s.resident.get(page),buffers=[mesh.vertex,mesh.index];
-        require(deadline>now,'second exit not cached');
-        now=deadline;res.deferReleases(()=>s.update(cam,{now}),e=>{error=e;});
-        const retainedUntilFence=buffers.every(b=>res.live.get(b)?.retiring),retiringBytes=res.retiringBytes;
-        require(retainedUntilFence&&!page.mesh,'expiry did not retire through the queue');
-        await res.waitForRetirements();require(!error&&buffers.every(b=>!res.live.has(b)),'expired buffers not destroyed after fence');
-        const expired=s.report().cache.expired-startExpired,oldLoads=s.loaded;
-        move(.95);now+=1;await settle(s);require(page.mesh&&page.mesh!==mesh&&s.loaded>oldLoads&&page.users.get(source).guid!==reattached.guid,'expired page did not reload');
-        const reloadsAfterExpiry=s.loaded-oldLoads;
-        move(1.18);now+=10;await settle(s);require(s.resident.get(page)>now,'pressure fixture not cached');
-        res.deferReleases(()=>s.evictCached(),e=>{error=e;});await res.waitForRetirements();require(!error&&!page.mesh&&!s.report().cache.pages,'cold pressure eviction failed');
-        model.root.setEnabled(false);await settle(s);require(!s.bytes,'disabled template retained geometry');
-        // Procedural ring reuses the same visual Actant; no new source request.
-        cam.transform.setPosition(0,0,0);cam.updateComponent('camera',{far:30,target:[0,0,1]});
-        let requests=0;const geometry=boxGeometry(),material=model.materials[0];
-        v.configure({contains:(x,z)=>x===0&&z===0,source:()=>{requests++;return [{geometry,material,position:[0,0,0]}];}});
-        await settle(v);const tile=v.tiles.get('0,0'),actor=tile.entities[0],tileBytes=tile.bytes,exit=(v.center.radius+2)*v.chunkSize;
-        cam.transform.setPosition(exit,0,0);now+=10;await settle(v);require(tile.cacheUntil>now,'procedural ring not cached');
-        cam.transform.setPosition(0,0,0);now+=Math.min(100,ttl/2);await settle(v);require(v.tiles.get('0,0')===tile&&requests===1&&!actor.destroyed,'procedural reentry reloaded');
-        cam.transform.setPosition(exit,0,0);now+=10;await settle(v);now=tile.cacheUntil;await settle(v);require(actor.destroyed&&!v.tiles.size,'procedural TTL did not expire');
-        cam.transform.setPosition(0,0,0);now++;await settle(v);require(requests===2&&v.tiles.get('0,0').entities[0].guid!==actor.guid,'procedural reload reused identity');
-        const procedural={requests,cache:v.report().cache,tileBytes};
-        res.deferReleases(()=>v.disable(),e=>{error=e;});await res.waitForRetirements();require(!error&&!v.bytes&&maxCommits<=1,'cleanup or commit limit failed');
-        return {passed:true,scope:'HTTP-imported geometry; synthetic TTL timestamps; actual queue writes/fence in browser, simulated GPU in Node; no pixel comparison',ttlMs:ttl,warm,expired,reloadsAfterExpiry,retainedUntilFence,retiringBytes,peakCacheBytes,maxCommitsPerTick:maxCommits,procedural,sharedPageRetained:true,turnPreservedCoverage:true,sourceBytesUnchanged:true,rootGuidUnchanged:true,released:true};
-    }finally{
-        r.culling=oldCulling;s.hlodEnabled=oldHLOD;
-        res.deferReleases(()=>{v.disable();clone?.destroy();model.root.setEnabled(false);cam.destroy();},e=>{error=e;});await res.waitForRetirements();
-        if(error)throw error;
-    }
-}
-
-// Actual HTTP GLB, actual partition worker and the production simulation session.
-// Fences are awaited only by this audit, to measure retired cell allocations.
-export async function auditWorkerStreaming(engine,{scene,id,document},moduleURL,url,{slowURL=new URL('?auditSlow=1',url)}={}){
-    const r=engine.renderer,s=engine.staticStreaming,v=engine.visualStreaming,res=r.resources,policy=r.resourcePolicy;
-    if(s.sources.size||v.enabled)throw Error('Streaming audit requires an isolated viewport');
-    await res.waitForRetirements();await r.device.queue.onSubmittedWorkDone();
-    const baseline={actants:engine.world.actants.size,meshes:r.meshes.size,materials:r.materials.size,clock:engine.clock.fixedFrame,source:s.sourceBytes,input:policy.pendingImportBytes,decoded:policy.pendingDecodedBytes};
-    const memorySample=()=>({...auditGPUInventory(r),quality:engine.quality.report()});
-    const memoryBefore=memorySample();
-    const assets=new Map(),admission=engine.canSubmitFrame,partitionWorkers=s.partitionWorkers,transferred=s.jobs?.report().transferredBytes??0;
-    let session,model,requests=0,cancellations=0,maxCommits=0,near,far,returned,oldBuffers=[],retiringBytes=0,retainedUntilFence=false,stepsDuringDownload=0;
-    const preparePrefab=async(_,signal)=>{
-        requests++;
-        try{model=await engine.loadGLB(requests===1?slowURL:url,{signal,autoLOD:false,autoImpostor:false,streaming:'auto'});}
-        catch(error){if(signal.aborted&&error.name==='AbortError')cancellations++;throw error;}
-        model.root.setEnabled(false);assets.set('stream-world',model);
-        return {document,rollback:()=>{assets.delete('stream-world');model.destroy();model=null;}};
-    };
-    const cellBuffers=()=>[...new Set([...s.resident.keys()].map(p=>p.mesh).concat([...v.tiles.values()].flatMap(t=>t.meshes)).flatMap(m=>[m.vertex,m.index,m.uv2]).filter(Boolean))];
-    const sample=()=>({residentPages:s.resident.size,proceduralChunks:v.tiles.size,geometryBytes:s.bytes+v.bytes,cellGPUBytes:cellBuffers().reduce((n,b)=>n+(res.live.get(b)?.bytes??0),0),trackedGPUBytes:res.bytes,gpuMemory:memorySample()});
-    const pollStep=async()=>{await session.client.step();await session.capture(false);};
-    const fence=async()=>{await res.waitForRetirements();await r.device.queue.onSubmittedWorkDone();};
-    try{
-        session=await engine.openWorkerScene(scene,{assets,moduleURL,deferredPrefabs:[id],preparePrefab,interpolatePhysics:true});
-        engine.canSubmitFrame=()=>false;
-        await pollStep();
-        const deadline=performance.now()+5000;
-        while(policy.pendingImportBytes<=baseline.input&&!session.prefabLoad?.done&&performance.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
-        if(!session.prefabLoad||session.prefabLoad.done||policy.pendingImportBytes<=baseline.input)throw Error('Slow GLB HTTP response did not remain in flight');
-        const reservedBytes=policy.pendingImportBytes-baseline.input,start=session.timing.fixedFrame,published=session.published;
-        await pollStep();await pollStep();stepsDuringDownload=session.timing.fixedFrame-start;
-        if(stepsDuringDownload!==2||session.published!==published||session.prefabLoad.done)throw Error('Simulation did not continue during GLB download');
-        await session.finishPrefabLoad({cancelPending:true});
-        if(cancellations!==1||session.prefabLoad||model||assets.size||policy.pendingImportBytes!==baseline.input||policy.pendingDecodedBytes!==baseline.decoded||s.sourceBytes!==baseline.source)throw Error('HTTP GLB cancellation leaked resources');
-        await pollStep();await session.finishPrefabLoad();
-        if(requests!==2||model?.streaming.primitives!==1||s.partitionWorkers!==partitionWorkers+1||s.resident.size||model.importPerformance?.input.bytes!==reservedBytes)throw Error('GLB retry did not partition actual file');
-        const initial=s.report(),material=model.materials[0];
-        const geometryModule=new URL('../../../src/renderer/geometry.js',import.meta.url),items=geometry=>[{geometry,material,position:[16,3,16]}];
-        const {boxGeometry}=await import(geometryModule.href);
-        v.configure({contains:(x,z)=>x===0&&z===0,source:()=>items(boxGeometry()),worker:{module:geometryModule,exportName:'boxGeometry',resolve:items}});
-        engine.canSubmitFrame=()=>true;
-        let targetCount,proceduralTransferred=0;const submittedBefore=session.submitted,frameBefore=session.timing.fixedFrame;
-        const originalDefer=res.deferReleases;
-        for(let phase=1;phase<=34;phase++){
-            const loaded=s.loaded+v.loaded;
-            if(phase===16)res.deferReleases=function(work,onError){const result=originalDefer.call(this,work,onError);if(oldBuffers.length&&oldBuffers.every(b=>this.live.get(b)?.retiring)){retainedUntilFence=true;retiringBytes=this.retiringBytes;}return result;};
-            try{await session.step();}finally{if(phase===16)res.deferReleases=originalDefer;}
-            maxCommits=Math.max(maxCommits,s.loaded+v.loaded-loaded);
-            if(phase===1)targetCount=session.client.targets.length;
-            if(phase<34&&session.client.targets.length!==targetCount)throw Error('Visual cells entered simulation roster');
-            await v.waitForPreparation();await fence();
-            if(phase===15){near=sample();oldBuffers=cellBuffers();if(!near.residentPages||!near.proceduralChunks||!near.cellGPUBytes||near.residentPages>=initial.totalPages)throw Error('Mixed spatial residency missing: '+JSON.stringify({near,static:s.report(),visual:v.report()}));}
-            if(phase===16){far=sample();if(far.geometryBytes||far.cellGPUBytes||far.residentPages||far.proceduralChunks||!retainedUntilFence||oldBuffers.some(b=>res.live.has(b)))throw Error('Cell GPU retirement failed: '+JSON.stringify({far,retainedUntilFence,retiringBytes}));}
-            if(phase===33){returned=sample();proceduralTransferred=v.jobs.report().transferredBytes;if(returned.cellGPUBytes!==near.cellGPUBytes||returned.residentPages!==near.residentPages||!proceduralTransferred||cellBuffers().some(b=>oldBuffers.includes(b)))throw Error('Spatial reload did not restore residency');}
-        }
-        if(s.resident.size||s.failures||v.errors.size||maxCommits!==1||session.submitted-submittedBefore!==34||session.timing.fixedFrame-frameBefore!==34||session.timing.droppedSimulationTime!==0||engine.clock.fixedFrame!==baseline.clock)throw Error('Streaming session invariant failed');
-        const partitionTransferredBytes=s.jobs.report().transferredBytes-transferred,sourceBytes=s.sourceBytes,loadedPages=s.loaded,unloadedPages=s.unloaded;
-        if(partitionTransferredBytes<=0)throw Error('Missing transferable partition output');
-        await session.close();session=null;const cache=await auditStreamingCache(engine,model,boxGeometry);model.destroy();model=null;assets.clear();await fence();
-        if(s.sources.size||s.assets.size||s.bytes||s.sourceBytes!==baseline.source||v.enabled||v.bytes||res.retiringBytes||engine.world.actants.size!==baseline.actants||r.meshes.size!==baseline.meshes||r.materials.size!==baseline.materials)throw Error('Streaming session resources not released');
-        return {passed:true,scope:'real HTTP GLB cancellation and retry, simulation Worker and existing resource Workers, shared main-owned spatial planner; tracked GPU buffer bytes, not physical VRAM',fileBytes:reservedBytes,requests,cancellations,stepsDuringDownload,partitionWorkers:1,partitionTransferredBytes,proceduralTransferredBytes:proceduralTransferred,sourceBytes,totalPages:initial.totalPages,near,far,returned,cache,memoryBefore,memoryAfter:memorySample(),maxCommitsPerTick:maxCommits,retainedUntilFence,retiringBytes,loadedPages,unloadedPages,localClockUnchanged:true,visualCellsExcludedFromSimulation:true,steps:34,submissions:34,droppedSimulationTime:0,released:true};
-    }finally{engine.canSubmitFrame=admission;await session?.close();model?.destroy();assets.clear();if(v.enabled)v.disable();await fence();}
-}
-
 // One sequential suite on the existing Worker runtime, fixed viewport/quality.
 // No throughput gate at 60 Hz: an overloaded scene is a measurement, not a PASS claim.
 export async function auditWorkerScalability(engine,assets,moduleURL,{onProgress=()=>{}}={}){
-    const r=engine.renderer,template=assets.get('robot'),definition=getGLBSimulationDefinition(template,{morph:true});
-    const layout={modelNodes:definition.nodes.length,joints:template.animators.reduce((n,a)=>n+a.getComponent('animator').skeleton.jointCount,0),morphWeights:(definition.morphs??[]).reduce((n,m)=>n+m.defaults.length,0),clips:definition.animations.length};
+    const r=engine.renderer,template=assets.get('robot'),definition=describeSceneAnimation(template);
+    assets = new Map([...assets, ...robotAssets(template)]);
+    const layout={modelNodes:10,joints:template.animators.reduce((n,a)=>n+a.getComponent('animator').skeleton.jointCount,0),morphWeights:(definition.morphs??[]).reduce((n,m)=>n+m.defaults.length,0),clips:definition.animations.length};
     const previousResolution=r.canvasResolution,viewport=auditGPUInventory(r).viewport,results=[];
     const counts=[1000,2500,5000],variants=['static','physics','animated'],stopped=new Set();
     const previousScale=r.resolutionScale,releaseQuality=engine.quality.suspend();
@@ -1436,6 +1070,7 @@ export async function auditSnapshotTransport(moduleURL,{steps=120,open=(doc,opti
 // Long-run browser audit shares the existing production session, budget checks,
 // sampling and cleanup. No forced GC; heap samples are diagnostic, not RSS.
 export async function auditWorkerSoak(engine,assets,moduleURL,layout,{onProgress=()=>{},compare=auditRuntimeComparison}={}){
+    if (assets.has('robot')) assets = new Map([...assets, ...robotAssets(assets.get('robot'))]);
     const r=engine.renderer,results=[],windowMs=100000;
     const cpuLedger=()=>{const m=engine.memoryReport();return Object.fromEntries(['textureSourceBytes','textureDiskSourceBytes','textureDiskPendingBytes','staticGeometrySourceBytes','terrainSourceBytes','audioPCMBytes','importSourcePendingBytes','importDecodedPendingBytes'].map(k=>[k,m[k]]));};
     for(const variant of ['static','physics','animated']){
