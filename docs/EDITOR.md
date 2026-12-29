@@ -63,7 +63,11 @@ Do not restore `startPreview`, a second World authority or direct mutation of vi
 
 Right-button navigation ends with a debounced `editorViewport` metadata-only save (250 ms). The view is restored per scene, including both position and rotation. Ordinary scene saves also preserve the current view. The autosave uses the visible camera; explicit saves may inspect the authoritative Worker camera. Pending writes still use the existing serialized project queue. No extra renderer or frame loop.
 
-Background type and asset are edited as a single valid setting. Procedural clears the asset. HDR/video selection drafts offer compatible sources; solid may retain an invisible source for shared IBL. During pending operations UI interaction is blocked without toggling the entire toolbar's disabled opacity. Hierarchy rows are retained for changes that do not affect their displayed metadata. Scene settings now retain scene file metadata above the form. Component/structural changes without incremental APIs can still reload the viewport.
+In **Scene → Rendering → Background**, Solid shows the color and Procedural offers sky intensity and the existing atmosphere presets. Image / Panorama accepts opaque 2:1 PNG, JPEG or WebP panoramas, Radiance HDR and registered cubemaps. Video offers MP4 or WebM, intensity, looping and frame rate (0 follows the source). Pick a registered file to confirm an image or video change. The previous scene stays in effect until selection succeeds. Switching to Solid or Procedural clears the background asset.
+
+Use **Environment → Lighting** for ambient lighting or IBL. Choose an independent IBL image to retain it across background changes, or share the current background explicitly. To see an unobscured panorama, turn off atmospheric haze. With haze over the sky, the editor camera follows the first active scene camera's far plane, using the engine camera default if none is active.
+
+During pending operations UI interaction is blocked without toggling the entire toolbar's disabled opacity. Hierarchy rows are retained for changes that do not affect their displayed metadata. Scene settings now retain scene file metadata above the form. Component/structural changes without incremental APIs can still reload the viewport.
 
 ## 0.10.8 — Direct Play, viewport fit and sampled geometry
 
@@ -130,7 +134,7 @@ Automatic output size can differ between the editor panel and game window. Adapt
 
 ## 0.10.34 — Sky and direct light
 
-Scene → environment → atmosphere sits alongside background and lighting. It affects only procedural sky and procedural IBL consumers, not independent HDR/LDR or video sources. The inspector indicates whether a procedural consumer is selected. The first active Actant with `light.type = directional` provides direct sunlight and optional shadows. An authored `direction` points along the rays and overrides the Actant orientation; for a coherent sun, point it opposite the sky sun direction. For example, `sunElevation = 45`, `sunAzimuth = 0` corresponds to a light `direction` of approximately `[0, -0.7071, -0.7071]`. Neither modifies the other. Both inspectors explain the distinction in English and Spanish.
+Scene → Environment → Atmosphere controls the procedural sky and procedural IBL. Haze also affects visible image and video backgrounds. The inspector indicates whether a procedural consumer is selected. The first active Actant with `light.type = directional` provides direct sunlight and optional shadows. An authored `direction` points along the rays and overrides the Actant orientation; for a coherent sun, point it opposite the sky sun direction. For example, `sunElevation = 45`, `sunAzimuth = 0` corresponds to a light `direction` of approximately `[0, -0.7071, -0.7071]`. Neither modifies the other. Both inspectors explain the distinction in English and Spanish.
 
 ## Processing and appearance
 

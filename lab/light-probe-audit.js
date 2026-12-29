@@ -10,7 +10,7 @@ export async function auditLightProbes(){
     canvas.style.cssText='width:320px;height:180px;display:block';
     document.body.append(canvas);
     let game;
-    const row={scope:'Physical WebGPU: six-face HDR Light Probe bake, local diffuse/reflection activation and exact tracked-GPU cleanup'};
+    const row={scope:'Physical WebGPU: six-face HDR bake, four both-mode probes, moving-camera CPU/GPU timing and exact tracked-GPU cleanup'};
     try{
         const source=proceduralSource(),doc=await source.readScene();
         const root=doc.entities[doc.root];
@@ -27,6 +27,12 @@ export async function auditLightProbes(){
         const id=insertNode(doc,nodeDocument('Physical Light Probe',doc.root,{
             lightProbe:{enabled:true,mode:'both',halfExtent:[5,5,5],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''}
         },{position:[0,1,3]}));
+        const probeIds=[id];
+        for(const [index,x] of [-3,3,6].entries()){
+            probeIds.push(insertNode(doc,nodeDocument(`Physical Light Probe ${index+2}`,doc.root,{
+                lightProbe:{enabled:true,mode:'both',halfExtent:[5,5,5],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''}
+            },{position:[x,1,3]})));
+        }
         doc.settings.environment.lighting.mode='ambient';
         game=await openProjectGame(canvas,null,{source:{...source,manifest:{...source.manifest,settings:{fps:60,resolution:[320,180],adaptiveQuality:false}},readScene:async()=>structuredClone(doc)},systems:{scripts:false,physics:false,audio:false}});
         const engine=game.engine,renderer=engine.renderer;
@@ -44,10 +50,36 @@ export async function auditLightProbes(){
         const data=JSON.parse(baked);
         row.shValid=Array.isArray(data.sh)&&data.sh.length===36&&data.sh.every(Number.isFinite);
         row.reflectionValid=data.reflection?.size===32&&data.reflection.levels?.length===6&&data.reflection.levels.every((faces,mip)=>faces.length===6&&faces.every(face=>typeof face==='string'&&atob(face).length===(32>>mip)**2*8));
-        actant.getComponent('lightProbe').bakeData=baked;
+        for(const probeId of probeIds){
+            engine.world.guids.get(probeId).getComponent('lightProbe').bakeData=baked;
+        }
+        renderer.render(camera);
+        // Measure real WebGPU submissions along a continuous camera path, not simulated frames.
+        renderer.profiler.interval=1;
+        const frames=90,cpu=[],gpu=[],fence=[];
+        const queue=engine.device.queue;
+        const started=performance.now();
+        for(let frame=0;frame<frames;frame++){
+            const phase=frame/(frames-1)*Math.PI*2;
+            camera.transform.setPosition(Math.sin(phase)*4,3,-9+Math.cos(phase)*2);
+            const begin=performance.now();
+            renderer.render(camera);
+            cpu.push(renderer.stats.cpuSubmitMs);
+            await queue.onSubmittedWorkDone();
+            fence.push(performance.now()-begin);
+            await renderer.profiler.completion;
+            const sample=renderer.profiler.sample;
+            if(sample?.frame===renderer.renderSerial&&Number.isFinite(sample.gpuMs))gpu.push(sample.gpuMs);
+        }
+        const elapsed=performance.now()-started;
+        const mean=values=>values.length?values.reduce((a,b)=>a+b,0)/values.length:null;
+        row.movingCamera={frames,probes:probeIds.length,mode:'both',fps:frames*1000/elapsed,
+            cpuSubmitMeanMs:mean(cpu),gpuTimestampMeanMs:mean(gpu),gpuTimestampSamples:gpu.length,
+            queueFenceMeanMs:mean(fence),gpuTimingSupported:renderer.profiler.supported};
+        camera.transform.setPosition(0,3,-9);
         renderer.render(camera);
         row.probes=engine.inspectEnvironmentProbes();
-        row.passed=typeof baked==='string'&&baked.length>0&&row.shValid&&row.reflectionValid&&row.deltaBytes===0&&row.probes.configured===1&&row.probes.diffuse===1&&row.probes.reflections===1;
+        row.passed=typeof baked==='string'&&baked.length>0&&row.shValid&&row.reflectionValid&&row.deltaBytes===0&&row.probes.configured===4&&row.probes.diffuse===4&&row.probes.reflections===4&&row.movingCamera.frames===90;
     }catch(error){row.error=String(error?.stack??error);row.passed=false;}
     finally{
         try{if(game){await game.dispose();row.releasedBytes=game.engine.memoryReport().gpuTrackedBytes;row.passed=row.passed&&row.releasedBytes===0;}}catch(error){row.releaseError=String(error);row.passed=false;}

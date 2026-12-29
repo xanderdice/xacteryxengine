@@ -9,6 +9,16 @@ const probe=(overrides={})=>({...createSceneComponent('lightProbe'),...overrides
 test('Light Probe schema is independent of lights and rejects malformed volumes',()=>{
     assert.ok(sceneComponentSchemas.lightProbe);
     assert.equal(probe().mode,'both');
+    assert.equal(probe().mobility,'static');
+    assert.doesNotThrow(()=>validateSceneComponent('lightProbe',probe({mobility:'dynamic'})));
+    assert.throws(()=>validateSceneComponent('lightProbe',probe({mobility:'moving'})));
+    assert.doesNotThrow(()=>validateSceneComponent('lightProbe',{enabled:true,mode:'both'}));
+    assert.equal(probe().bakeMode,'auto');
+    assert.doesNotThrow(()=>validateSceneComponent('lightProbe',probe({bakeMode:'manual'})));
+    assert.doesNotThrow(()=>validateSceneComponent('lightProbe',probe({bakeMode:'auto'})));
+    assert.doesNotThrow(()=>validateSceneComponent('lightProbe',{enabled:true,mode:'both'})); // Legacy scene defaults to auto.
+    for(const bakeMode of ['once','automatic','',null,42])
+        assert.throws(()=>validateSceneComponent('lightProbe',probe({bakeMode}))); 
     for(const data of [probe({halfExtent:[0,3,4]}),probe({blendDistance:4}),probe({resolution:128}),probe({bakeData:'{'})])
         assert.throws(()=>validateSceneComponent('lightProbe',data));
     assert.doesNotThrow(()=>validateSceneComponent('lightProbe',probe()));
@@ -39,6 +49,13 @@ test('Probe selection uses camera proximity, four-probe bound and does not reupl
     assert.ok(calls[0].every(p=>!p.reflection));
     Renderer.prototype.syncSceneProbes.call(renderer,[0,0,0]);
     assert.equal(calls.length,1);
+});
+test('A single static authored probe is not republished when only the camera moves',()=>{
+    const component={enabled:true,mode:'both',mobility:'static',halfExtent:[4,3,4],blendDistance:1,bakeData:'',reflectionAsset:'',actant:{active:true,transform:{update:()=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])}}};
+    let uploads=0;
+    const renderer={world:{query:function*(){yield component;}},environment:{source:null,revision:1,data:new Float32Array(36),processPreset:'balanced',setProbes:()=>uploads++},probeCandidates:[],probeSelection:[],probeBakeCache:new WeakMap()};
+    for(let i=0;i<100;i++)Renderer.prototype.syncSceneProbes.call(renderer,[i*.1,0,0]);
+    assert.equal(uploads,1);
 });
 test('Bake validates active component before allocating a GPU resource',async()=>{
     await assert.rejects(bakeLightProbe({},null),/active Light Probe/);
@@ -202,4 +219,21 @@ test('Bake restores explicit probes when there are no active authored components
 test('Inactive environment clears residual SH before uploading uniforms',()=>{
     const source=readFileSync(new URL('../src/renderer/environment.js',import.meta.url),'utf8');
     assert.match(source,/if\(!this\.enabled&&!probesActive&&this\.data\[0\]!==0\)this\.data\.fill\(0,0,36\)/);
+});
+
+test('Four nearest probes keep their GPU slots while camera distance ordering changes',()=>{
+    const components=[1,2,3,4,40].map(x=>({enabled:true,mode:'diffuse',halfExtent:[5,5,5],blendDistance:1,bakeData:'',reflectionAsset:'',actant:{active:true,transform:{update:()=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1])}}}));
+    const updates=[];
+    const renderer={world:{revision:1,touchRevision:1,query:function*(){yield* components;}},environment:{source:null,revision:1,data:new Float32Array(36),processPreset:'balanced',setProbes:p=>updates.push(p.map(v=>v.center[0]))},probeCandidates:[],probeSelection:[],probeBakeCache:new WeakMap()};
+    Renderer.prototype.syncSceneProbes.call(renderer,[0,0,0]);
+    assert.deepEqual(updates[0],[1,2,3,4]);
+    for(let x=0;x<=4;x+=.1)Renderer.prototype.syncSceneProbes.call(renderer,[x,0,0]);
+    assert.equal(updates.length,1,'Distance order changes must not republish probes');
+    Renderer.prototype.syncSceneProbes.call(renderer,[39,0,0]);
+    assert.equal(updates.length,2);
+    assert.deepEqual(updates[1],[40,2,3,4],'Only evicted slot is replaced');
+    let queries=0;
+    renderer.world.query=function*(){queries++;yield* components;};
+    Renderer.prototype.syncSceneProbes.call(renderer,[39,0,0]);
+    assert.equal(queries,0,'Stationary camera with unchanged revisions skips scanning');
 });

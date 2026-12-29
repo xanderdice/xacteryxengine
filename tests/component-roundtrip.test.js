@@ -102,7 +102,7 @@ test('every authored field survives edits, serialization, project reload and run
             mode:'thirdPerson', target, sensitivity:.01, distance:4, height:3, lookHeight:2,
             collision:true, collisionRadius:.3, speed:7
         },
-        lightProbe:{mode:'both',halfExtent:[4,3,4],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''},
+        lightProbe:{mode:'both',mobility:'static',bakeMode:'auto',halfExtent:[4,3,4],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''},
         light:{
             type:'spot', color:[1,.6,0], direction:[0,-1,0], intensity:0, range:12,
             innerAngle:10, outerAngle:25, bakeMode:'mixed', mobility:'dynamic', castShadows:true, shadowCascades:2,

@@ -31,7 +31,7 @@ const schemas = {
         shadowSplitLambda: 'number', shadowBias: 'number', shadowNormalBias: 'number',
         shadowSoftness: 'number', shadowStrength: 'number', shadowNear: 'number',
         volumetric:'boolean', volumetricIntensity:'number', shadowFilter: 'string', shadowAngularRadius: 'number', shadowMaxPenumbra: 'number' },
-    lightProbe: {mode:'string',halfExtent:3,blendDistance:'number',resolution:'number',captureSky:'boolean',reflectionAsset:'string',bakeData:'string'},
+    lightProbe: {mode:'string',mobility:'string',bakeMode:'string',halfExtent:3,blendDistance:'number',resolution:'number',captureSky:'boolean',reflectionAsset:'string',bakeData:'string'},
     animator: {asset:'asset',clip:'number',playing:'boolean',loop:'boolean',speed:'number',fadeDuration:'number'},
     render: { mesh: 'asset', material: 'asset', color: 4, castShadows: 'boolean',
         receiveShadows: 'boolean', lod: 'boolean', impostor: 'boolean', occluder: 'boolean', occlusionCull: 'boolean', mobility: 'string' },
@@ -63,7 +63,7 @@ for(const schema of Object.values(schemas))Object.freeze(schema);
 export const sceneComponentSchemas=Object.freeze(schemas);
 const enums={
     cameraController:{mode:cameraModes},
-    lightProbe:{mode:['diffuse','reflection','both'],resolution:[32,64]},
+    lightProbe:{mode:['diffuse','reflection','both'],mobility:['static','dynamic'],bakeMode:['auto','manual'],resolution:[32,64]},
     light:{type:lightTypes,bakeMode:['auto','static','mixed','dynamic'],mobility:['static','dynamic'],shadowFilter:['pcf','pcss']},
     particleSystem:{effectPreset:vfxPresetNames,processPreset:fixedProcessField.options},
     gaussianSplat:{sourceAxes:splatSourceAxes,processPreset:gaussianSplatPresets},
@@ -87,7 +87,7 @@ const componentDefaults = {
         bakeMode:'auto', mobility:'static', castShadows:false, shadowCascades:1, shadowSplitLambda:.75,
         volumetric:false, volumetricIntensity:1, shadowAngularRadius:.27, shadowMaxPenumbra:12
     },
-    lightProbe:{mode:'both',halfExtent:[4,3,4],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''},
+    lightProbe:{mode:'both',mobility:'static',bakeMode:'auto',halfExtent:[4,3,4],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''},
     animator:{asset:'',clip:0,playing:true,loop:true,speed:1,fadeDuration:0},
     render: {
         mesh:'box', material:'matte', color:[1,1,1,1], castShadows:true, receiveShadows:true,
@@ -240,7 +240,7 @@ function componentData(type, data, resolveAsset, capture) {
     }
     if(type==='lightProbe'){
         const probe={...componentDefaults.lightProbe,...out};
-        if(!enums.lightProbe.mode.includes(probe.mode)||!enums.lightProbe.resolution.includes(probe.resolution)||!probe.halfExtent.every(v=>v>0)||probe.blendDistance<=0||probe.blendDistance>Math.min(...probe.halfExtent))fail('invalid lightProbe volume');
+        if(!enums.lightProbe.mode.includes(probe.mode)||!enums.lightProbe.mobility.includes(probe.mobility)||!enums.lightProbe.bakeMode.includes(probe.bakeMode)||!enums.lightProbe.resolution.includes(probe.resolution)||!probe.halfExtent.every(v=>v>0)||probe.blendDistance<=0||probe.blendDistance>Math.min(...probe.halfExtent))fail('invalid lightProbe volume');
         if(probe.reflectionAsset!==''&&!assetIdValid(probe.reflectionAsset))fail('invalid lightProbe reflectionAsset');
         if(probe.bakeData){
             if(probe.bakeData.length>=256*1024)fail('lightProbe bakeData too large');

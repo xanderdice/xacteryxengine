@@ -5,14 +5,14 @@ import {formatViewportStats} from './viewport-stats.js';
 import {migrateSceneMetadata} from './scene-metadata.js';
 import {engineAPI} from './engine-api.js';
 import {EditorGizmos} from './editor-gizmos.js';
-const {openProjectGame,xactoraengine,sceneSettings,materialDocument,materialSnapshot,isMaterialAsset,textureMime,assetBytes,runtimeFieldValue,environmentCubeDocument,isEnvironmentFaceAsset,isAudioAsset,hudImage,cameraViewTarget,viewAngles,flyAxes,splatModelMatrix,isGaussianSplatAsset}=engineAPI;
+const {openProjectGame,xactoraengine,sceneSettings,materialDocument,materialSnapshot,isMaterialAsset,textureMime,assetBytes,runtimeFieldValue,environmentCubeDocument,isAudioAsset,hudImage,cameraViewTarget,viewAngles,flyAxes,splatModelMatrix,isGaussianSplatAsset}=engineAPI;
 import {ASSET_LIMIT,JSON_LIMIT,SCENE_LIMIT,ProjectSession,projectRequest,openProjectKTXWriter,readProject,writeProject} from './projects.js';
-import {snapshotJSON,renderSceneSettings,renderProjectRuntimeSettings} from './scenes.js';
+import {snapshotJSON, renderSceneSettings, renderProjectRuntimeSettings, environmentAssetEligible} from './scenes.js';
 import {componentSection} from './fields.js';
 import {ScriptEditor} from './script-editor.js';
 import {EffectsEditor} from './effects-editor.js';
 import {field,renderComponents,renderComponentAdd,componentDefaults,patchComponents} from './inspector.js';
-import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,readViewportPose,newDocument,nodeDocument,insertNode,insertGLBHierarchy,meshReferenceChoices,assignMeshReference,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
+import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,firstSceneCamera,readViewportPose,newDocument,nodeDocument,insertNode,insertGLBHierarchy,meshReferenceChoices,assignMeshReference,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
 import {renderMaterialFields} from './material.js';
 import {VirtualRows} from './virtual-rows.js';
 import {previewTexture} from './texture-preview.js';
@@ -26,7 +26,7 @@ import {setLanguage,t} from './i18n.js';
 import {openGameInterface} from './game-interface.js';
 import {mountRasterPreview,renderProfiler,configureViewportLayout,applyViewportQuality,geometryStatDisplay} from './visual-tools.js';
 import {captureAssetPreview} from './asset-preview.js';
-import {planSceneEdit,hierarchyChanged,sameValue} from './scene-edits.js';
+import {planSceneEdit, hierarchyChanged, sameValue, setSceneSetting} from './scene-edits.js';
 import {projectBrowser} from './project-browser.js';
 
 const $=id=>document.getElementById(id),canvas=$('sceneCanvas'),inspector=$('inspector'),tree=$('tree');
@@ -357,13 +357,40 @@ async function persist(){
     renderScenes();
     status('Escena guardada');
 }
+// Bake only after a committed authoring gesture. Never schedule GPU captures per frame.
+async function autoBakeLightProbes(ids){
+    if(!game||game.closed||previewCamera||!authored)return;
+    const sceneAtStart=authored,pathAtStart=project.current?.path,activeGame=game;
+    const eligible=[...new Set(ids)].filter(id=>{
+        const node=sceneAtStart.entities[id],probe=node?.components.lightProbe;
+        return node?.enabled!==false&&probe?.enabled===true&&(probe.bakeMode??'auto')==='auto'&&!branchMarked(sceneAtStart,id,locked);
+    });
+    if(!eligible.length)return;
+    await activeGame.waitForPresentation();
+    for(const id of eligible){
+        if(authored!==sceneAtStart||project.current?.path!==pathAtStart||game!==activeGame||activeGame.closed||previewCamera)return;
+        const actor=activeGame.engine.world.guids.get(id);
+        if(!actor?.active||actor.destroyed)continue;
+        const data=await activeGame.engine.bakeLightProbe(actor);
+        if(authored!==sceneAtStart||project.current?.path!==pathAtStart||game!==activeGame||activeGame.closed)return;
+        const probe=authored.entities[id]?.components.lightProbe;
+        if(!probe||probe.enabled!==true||(probe.bakeMode??'auto')!=='auto'||branchMarked(authored,id,locked))continue;
+        probe.bakeData=data;
+        dirty=true;
+        await persist();
+        inspectorIdentity=null;
+        renderInspector();
+    }
+}
 async function replace(next,nextView=null,{refresh=true}={}){
     if(!game)throw Error('No hay motor activo');
     const previous=authored;await refreshView();const previousView=view;if(nextView)view=structuredClone(nextView);staged=next;notice('Actualizando escena…','updating');
     try{
         await game.load('authoring.json');
         await game.waitForPresentation();
-        authored=next;if(!game.running&&!document.hidden)await game.play();notice('');
+        authored = next;
+        if (!game.running && !document.hidden) await game.play();
+        notice('');
     }
     catch(e){
         staged=previous;
@@ -447,8 +474,13 @@ async function editTransforms(ids,patchFor){
         return Object.entries(patch).every(([k,v])=>sameValue(node[k],v))?[]:[{guid,patch}];
     });
     if(!entries.length)return;
-    if(ids.some(id=>authored.entities[id].matrix)){await structural(d=>{for(const {guid,patch} of entries)Object.assign(d.entities[guid],patch);});return;}
+    if (ids.some(id => authored.entities[id].matrix)) {
+        await structural(d=>{for(const {guid,patch} of entries)Object.assign(d.entities[guid],patch);});
+        if(entries.some(({guid})=>authored.entities[guid]?.components.lightProbe))await autoBakeLightProbes(entries.map(({guid})=>guid));
+        return;
+    }
     const previous=snapshotJSON(authored);await commitPose(entries,authored);remember(previous);dirty=true;refreshEditedScene(entries.some(({patch})=>Object.hasOwn(patch,'enabled')));await persist();
+    if(entries.some(({guid})=>authored.entities[guid]?.components.lightProbe))await autoBakeLightProbes(entries.map(({guid})=>guid));
 }
 async function history(from,to){
     if(!from.length)return;
@@ -604,11 +636,13 @@ function foldBranch(id,fold){
     collapseRevision++;
     renderTree();
 }
-function addPrimitive(type,parent=selected??authored.root){
-    return structural(d=>{
+async function addPrimitive(type,parent=selected??authored.root){
+    let created=null;
+    await structural(d=>{
         if(branchMarked(d,parent,locked))throw Error('Padre no editable');
-        return insertPrimitive(d,type,parent);
+        return created=insertPrimitive(d,type,parent);
     });
+    if(type==='lightProbe'&&created)await autoBakeLightProbes([created]);
 }
 function creationMenu(id){
     return [{label:'Grupo vacío',icon:'group',run:()=>run(()=>addPrimitive('empty',id))},{label:'3D',icon:'box',children:[{label:'Cubo',icon:'box',run:()=>run(()=>addPrimitive('box',id))},{label:'Esfera',icon:'sphere',run:()=>run(()=>addPrimitive('sphere',id))}]},{label:'Cámara',icon:'camera',run:()=>run(()=>addPrimitive('camera',id))},{label:'Light Probe',icon:'sphere',run:()=>run(()=>addPrimitive('lightProbe',id))},{label:'Luz',icon:'sun',children:['directional','point','spot'].map((type,i)=>({label:['Luz direccional','Luz puntual','Luz spot'][i],run:()=>run(()=>addPrimitive(type,id))}))},{label:'Audio',icon:'group',children:['audioSource','audioListener'].map(type=>({label:type,run:()=>run(()=>addPrimitive(type,id))}))}];
@@ -870,35 +904,56 @@ function renderInspectorContent(){
         actionButton(inspector,'Exportar juego…',()=>run(createProjectBuild));
         return;
     }
-    if(scenePanel==='scene'){const info=project.current?.scenes.find(x=>x.name===project.current.scene);renderSceneSettings(inspector,info,sceneSettings(authored.settings),(path,value)=>run(()=>structural(d=>{d.settings=sceneSettings(d.settings);let o=d.settings;for(const key of path.slice(0,-1))o=o[key];o[path.at(-1)]=value;
-        if(path[0]==='world'&&['worldChunkSize','subdivision','maxSubdivisionDepth'].includes(path[1]))d.settings.occlusion.bake='';
-    }),{refreshOnError:true}),()=>project.current?project.call('hdrAssets'):[],game?.engine.renderer.environment?.backgroundReport,project.current?{choose:(apply,id)=>void chooseTexture(id,apply,false,'environmentFace').catch(error),create:async(name,faces)=>{
-        let item;
-        const ok=await run(async()=>{
-            if(!name.trim())throw Error('Nombre de cubemap requerido');
-            const recipe=environmentCubeDocument({version:1,faces});
-            item=await project.call('assetImport',{folder,name:name.trim().replace(/\.env\.json$/i,'')+'.env.json',file:new Blob([JSON.stringify(recipe)],{type:'application/json'})});
-            await refreshAssets();
-        });
-        return ok?item:null;
-    }}:null,{
-        snapshot:()=>game.engine.renderer.occlusion.snapshot(),
-        bake:progress=>run(async()=>{
-            const result=await game.engine.renderer.occlusion.bake({onProgress:progress});
-            await structural(d=>{d.settings=sceneSettings(d.settings);d.settings.occlusion.bake=result.data;});
-            notice(t('Celdas recorridas')+' '+result.visited+' / '+result.total+' · '+t('Con oclusión')+' '+result.covered+(result.partial?' · '+t('Parcial'):''));
-        }),
-        clearBake:()=>run(()=>structural(d=>{d.settings=sceneSettings(d.settings);d.settings.occlusion.bake='';})),
-        clearRuntime:()=>run(()=>game.engine.renderer.occlusion.clearRuntime(),{refresh:true})
-    },game?{
-        get enabled(){return !!game?.engine?.renderer?.lod?.debug;},
-        set(enabled){
-            const renderer=game?.engine?.renderer;
-            if(!renderer)return;
-            renderer.lod.debug=enabled;
-            renderer.lod.cacheFrame=-1;
-        }
-    }:null);return;}
+    if (scenePanel === 'scene') {
+        const current = project.current;
+        const info = current?.scenes.find(item => item.name === current.scene);
+        const {signal} = inspectorAbort;
+        const change = async (path, value) => {
+            if (signal.aborted) return;
+            const ok = await run(() => structural(draft => setSceneSetting(draft, path, value)));
+            if (!ok && !signal.aborted) renderInspector();
+        };
+        const listEnvironmentAssets = () => current
+            ? projectRequest('hdrAssets', {project: current.path}, signal) : [];
+        renderSceneSettings(inspector, info, sceneSettings(authored.settings), change,
+            listEnvironmentAssets, game?.engine.renderer.environment?.backgroundReport, current ? {
+                choose: (apply, id) => void chooseTexture(id, apply, false, 'environmentFace').catch(error),
+                create: async (name, faces) => {
+                    let item;
+                    const ok = await run(async () => {
+                        if (!name.trim()) throw Error('Nombre de cubemap requerido');
+                        const recipe = environmentCubeDocument({version: 1, faces});
+                        item = await project.call('assetImport', {
+                            folder, name: name.trim().replace(/\.env\.json$/i, '') + '.env.json',
+                            file: new Blob([JSON.stringify(recipe)], {type: 'application/json'})
+                        });
+                        await refreshAssets();
+                    });
+                    return ok ? item : null;
+                }
+            } : null, {
+                snapshot: () => game.engine.renderer.occlusion.snapshot(),
+                bake: progress => run(async () => {
+                    const result = await game.engine.renderer.occlusion.bake({onProgress: progress});
+                    await structural(draft => setSceneSetting(draft, ['occlusion', 'bake'], result.data));
+                    notice(t('Celdas recorridas') + ' ' + result.visited + ' / ' + result.total +
+                        ' · ' + t('Con oclusión') + ' ' + result.covered + (result.partial ? ' · ' + t('Parcial') : ''));
+                }),
+                clearBake: () => change(['occlusion', 'bake'], ''),
+                clearRuntime: () => run(() => game.engine.renderer.occlusion.clearRuntime(), {refresh: true})
+            }, game ? {
+                get enabled() {
+                    return !!game?.engine?.renderer?.lod?.debug;
+                },
+                set(enabled) {
+                    const renderer = game?.engine?.renderer;
+                    if (!renderer) return;
+                    renderer.lod.debug = enabled;
+                    renderer.lod.cacheFrame = -1;
+                }
+            } : null);
+        return;
+    }
     if(assetSelection){
         const entries=selectedAssets();
         if(entries.length>1){
@@ -951,7 +1006,11 @@ function renderInspectorContent(){
     }
     const scene=authored,path=project.current?.path;
     const change=fn=>run(async()=>{if(!section.isConnected||authored!==scene||project.current?.path!==path)throw Error('Inspector desactualizado');await structural(fn);},{refreshOnError:true});
-    const patch=(type,key,value,axis=null)=>change(d=>patchComponents(d,ids,type,key,typeof value==='function'?value(d.entities[id].components[type]):value,axis));
+    const patch=(type,key,value,axis=null)=>run(async()=>{
+        if(!section.isConnected||authored!==scene||project.current?.path!==path)throw Error('Inspector desactualizado');
+        await structural(d=>patchComponents(d,ids,type,key,typeof value==='function'?value(d.entities[id].components[type]):value,axis));
+        if(type==='lightProbe'&&key!=='bakeData'&&key!=='mobility')await autoBakeLightProbes(ids);
+    },{refreshOnError:true});
     const clipboard=componentClipboard?.path===path&&componentClipboard&&nodes.every(n=>(componentClipboard.type!=='cameraController'||n.components.camera))?componentClipboard:null;
     const paste=type=>change(d=>{
         if(clipboard?.type!==type)throw Error('Portapapeles de componente incompatible');
@@ -1447,7 +1506,11 @@ async function showMaterial(item){
 async function chooseTexture(id,apply,dropped,kind='texture'){
     const path=project.current.path,operation={texture:'textureAssets',environmentFace:'hdrAssets',material:'materialAssets',script:'scriptAssets',audio:'audioAssets'}[kind];
     if(!operation)throw Error('Tipo de selector inválido');
-    const catalogue=await project.call(operation),items=kind==='environmentFace'?catalogue.filter(x=>isEnvironmentFaceAsset(x.path)):catalogue;if(project.current?.path!==path)return;
+    const catalogue = await project.call(operation);
+    if (project.current?.path !== path) return;
+    const items = kind === 'environmentFace'
+        ? catalogue.filter(item => environmentAssetEligible(item, {cubeFace: true}))
+        : catalogue;
     if(dropped){const item=items.find(x=>x.id===id);if(!item)throw Error('Textura no registrada');await apply(item.id,item.path);return;}
     showReferencePicker(items,id,apply,()=>project.current?.path===path);
 }
@@ -1855,6 +1918,7 @@ async function importFiles(files){
         }catch(e){failed.push(file.name+': '+e.message);if(!game)break;}
     }
     await refreshAssets();
+    if (done.length && scenePanel === 'scene') renderInspector();
     $('importReport').textContent=[...done,...failed.map(x=>'ERROR: '+x)].join('\n')||'Sin cambios';
     $('importDialog').showModal();
     status(done.length+' importados / '+failed.length+' errores');
@@ -1910,11 +1974,7 @@ async function frameSelection(){
 }
 async function toggleCameraPreview(){
     const before=previewCamera;
-    if(!before&&!Object.values(authored.entities).some(node=>{
-        if(!node.components.camera||node.components.camera.enabled===false)return false;
-        for(let id=node.resource_id;id!==null;id=authored.entities[id].parent)if(!authored.entities[id].enabled)return false;
-        return true;
-    }))throw Error('La escena no tiene una cámara activa');
+    if (!before && !firstSceneCamera(authored)) throw Error('La escena no tiene una cámara activa');
     if(viewportPending&&project.current)await persist();else await refreshView();
     previewCamera=!previewCamera;
     try{
@@ -1990,7 +2050,12 @@ async function finishDrag(cancel=false){
     finally{
         dragJob=null;
         const sessionAvailable = !!game && !game.closed && !job.error;
-        try{if(sessionAvailable&&dirty&&!cancel)await persist();}catch(e){error(e);}
+        try{
+            if(sessionAvailable&&dirty&&!cancel){
+                await persist();
+                if(job.accepted&&job.ids?.some(id=>authored.entities[id]?.components.lightProbe))await autoBakeLightProbes(job.ids);
+            }
+        }catch(e){error(e);}
         try{if(sessionAvailable&&job.running&&!document.hidden)await game.play();}catch(e){error(e);}
         busy=false;
         controls();

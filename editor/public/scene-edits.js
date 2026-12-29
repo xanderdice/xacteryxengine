@@ -1,8 +1,39 @@
+import {t} from './i18n.js';
 import {engineAPI} from './engine-api.js';
 const {sceneSettings}=engineAPI;
-import {transformKeys,cursorPosition} from './authoring.js';
+import {transformKeys, cursorPosition} from './authoring.js';
 
-// Scene documents contain JSON values; compare without serializing entire trees.
+export function setSceneSetting(document, path, value) {
+    const settings = sceneSettings(document.settings);
+    let section = settings;
+    for (const key of path.slice(0, -1)) section = section[key];
+    section[path.at(-1)] = value;
+    if (path[0] === 'world' && ['worldChunkSize', 'subdivision', 'maxSubdivisionDepth'].includes(path[1])) {
+        settings.occlusion.bake = '';
+    }
+    document.settings = settings;
+}
+
+// A previously lighting-only texture can still be reopening when the
+// first frame is submitted. Confirm the displayed frame before committing.
+export async function waitForBackground(game, frame) {
+    const renderer = game.engine.renderer;
+    let report = renderer.stats.environmentBackground;
+    if (report?.status === 'loading') {
+        const signal = AbortSignal.timeout(15000);
+        do {
+            signal.throwIfAborted();
+            frame = await game.waitForPresentation({after: frame.submitted, signal});
+            report = renderer.stats.environmentBackground;
+        } while (report?.status === 'loading');
+    }
+    if (!frame.renderState.skyVisible || !report || ['not-required', 'reload-failed', 'independent-sky-unavailable'].includes(report.status)) {
+        const reason = report?.error ?? report?.reason ?? report?.status;
+        throw Error(t('Fondo no disponible') + (reason ? ' · ' + reason : ''));
+    }
+}
+
+// Compare JSON values without serializing entire trees.
 export function sameValue(a,b){
     if(Object.is(a,b))return true;
     if(a===null||b===null||typeof a!=='object'||typeof b!=='object')return false;

@@ -1,8 +1,9 @@
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {newDocument,viewportDocument,cursorPosition,cursorSpawnPosition,viewportCursorId,groupSiblings,nodeDocument,insertNode} from '../editor/public/authoring.js';
 import {planSceneEdit,hierarchyChanged} from '../editor/public/scene-edits.js';
-import {backgroundModeChange} from "../editor/public/scenes.js";
+import {backgroundModeChange,backgroundAssetSelection,backgroundFieldVisible,environmentAssetEligible} from "../editor/public/scenes.js";
 import {sceneSettings} from "../src/core/scene-settings.js";
 import {xactoraengine} from '../src/engine.js';
 import {compose} from '../src/core/math.js';
@@ -58,7 +59,7 @@ test('environment mode changes atomically clear incompatible references and defe
  const validated=patch=>sceneSettings({environment:{background:patch}}).environment.background;
  assert.equal(validated(backgroundModeChange(hdr,'procedural','sky.hdr')).asset,'');
  assert.equal(validated(backgroundModeChange(video,'procedural','sky.mp4')).asset,'');
- assert.equal(validated(backgroundModeChange(hdr,'solid','sky.hdr')).asset,asset);
+ assert.equal(validated(backgroundModeChange(hdr,'solid','sky.hdr')).asset,'');
  assert.equal(backgroundModeChange(hdr,'video','sky.hdr'),null);
  assert.equal(backgroundModeChange(video,'hdr','sky.mp4'),null);
  assert.equal(backgroundModeChange(b,'hdr'),null);
@@ -87,4 +88,56 @@ test('adding or removing FX invalidates hierarchy rows; toggling enabled or edit
   assert.equal(hierarchyChanged(doc,added),true);assert.equal(hierarchyChanged(added,doc),true);
   assert.equal(hierarchyChanged(added,edit(added,d=>{d.entities[id].components[type].enabled=false;d.entities[id].components[type].effectPreset='smoke';})),false);
  }
+});
+
+test('background selector filters incompatible LDR panoramas and cube faces by actual dimensions',()=>{
+ const png={path:'wide.png',width:2048,height:1024,panorama:true,cubeFace:false};
+ const jpg={path:'wide.jpg',width:1024,height:512,panorama:true,cubeFace:false};
+ const webp={path:'wide.webp',width:512,height:256,panorama:true,cubeFace:false};
+ const invalid={path:'wall.png',width:1920,height:1080,panorama:false,cubeFace:false};
+ const square={path:'face.png',width:512,height:512,panorama:false,cubeFace:true};
+ for(const item of [png,jpg,webp]){assert.equal(environmentAssetEligible(item),true);assert.equal(environmentAssetEligible(item,{lighting:true}),true);}
+ assert.equal(environmentAssetEligible(invalid),false);
+ assert.equal(environmentAssetEligible(square),false);
+ assert.equal(environmentAssetEligible(square,{cubeFace:true}),true);
+ assert.equal(environmentAssetEligible(png,{cubeFace:true}),false);
+ assert.equal(environmentAssetEligible({path:'studio.hdr'}),true);
+ assert.equal(environmentAssetEligible({path:'cube.env.json'}),true);
+ assert.equal(environmentAssetEligible({path:'clip.mp4'}),false);
+ assert.equal(environmentAssetEligible({path:'clip.mp4'},{video:true}),true);
+ assert.equal(environmentAssetEligible({path:'clip.mp4'},{lighting:true}),false);
+});
+
+test('background Inspector exposes only fields relevant to its mode',()=>{
+ const expected={solid:['type','color'],procedural:['type','intensity'],hdr:['type','asset','intensity'],video:['type','asset','intensity','videoLoop','videoFrameRate']};
+ const fields=['type','color','asset','intensity','videoLoop','videoFrameRate'];
+ for(const [mode,visible] of Object.entries(expected))assert.deepEqual(fields.filter(field=>backgroundFieldVisible(mode,field)),visible);
+ const doc=newDocument(),b=doc.settings.environment.background;
+ assert.equal(sceneSettings({environment:{background:backgroundModeChange({...b,type:'hdr',asset:'asset-00000000-0000-4000-8000-000000000001'},'solid')}}).environment.background.asset,'');
+});
+
+test('selecting a panorama from solid activates the sky without changing IBL',()=>{
+ const b=newDocument().settings.environment.background;
+ const next=backgroundAssetSelection(b,'asset-00000000-0000-4000-8000-000000000001','sky.webp');
+ assert.equal(next.type,'hdr');assert.equal(next.asset,'asset-00000000-0000-4000-8000-000000000001');
+ assert.equal(sceneSettings({environment:{background:next}}).environment.background.type,'hdr');
+ assert.equal(backgroundAssetSelection(next,'asset-00000000-0000-4000-8000-000000000002','sky.mp4').type,'video');
+});
+
+// A scene saved with an independent lighting image must not silently reuse it
+// as the background. Selecting that same image as Background is a separate edit.
+test('background image selection from a real scene survives serialization and reload',()=>{
+ const original=JSON.parse(readFileSync(new URL('../fixtures/background-scene.json',import.meta.url),'utf8'));
+ const id=original.settings.environment.lighting.asset;
+ assert.equal(original.settings.environment.background.type,'procedural');
+ assert.equal(original.settings.environment.background.asset,'');
+ const edited=structuredClone(original);
+ edited.settings.environment.background=backgroundAssetSelection(edited.settings.environment.background,id,'Apocalyptic Vortex Over Ruined Seas.png');
+ edited.settings=sceneSettings(edited.settings);
+ const saved=JSON.parse(JSON.stringify(edited));
+ assert.equal(saved.settings.environment.background.type,'hdr');
+ assert.equal(saved.settings.environment.background.asset,id);
+ assert.equal(saved.settings.environment.lighting.asset,id);
+ assert.equal(planSceneEdit(original,saved).kind,'reload');
+ assert.deepEqual(sceneSettings(saved.settings).environment.background,edited.settings.environment.background);
 });

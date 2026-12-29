@@ -218,7 +218,7 @@ Use the scene schema for visual settings and project runtime settings for presen
 | System | Configuration and limitations |
 | --- | --- |
 | PBR | Metallic-roughness and supported specular-glossiness materials, normal/ORM/AO/emissive/specular maps, unlit and alpha modes. Not every glTF extension is supported. |
-| Environment | `environment.background` and `environment.lighting` may use distinct sources. HDR/LDR panoramas, six-face cubemaps, and compatible videos; independent IBL requires a static asset. |
+| Environment | `environment.background` and `environment.lighting` may use distinct sources. HDR/LDR panoramas, six-face cubemaps, and compatible videos; independent IBL requires a static asset. The Editor filters PNG/JPG/WebP panoramas to 2:1 by reading image dimensions; six-face cubemap raster images must be square. Choosing a background image from solid mode switches to image mode and retains its asset ID. |
 | Atmosphere | `environment.atmosphere`: `sunSource` selects the first active directional light or independent manual angles. `visualPreset` controls artistic optical values; `processPreset` controls bake cost and cadence. `hazeEnabled` shares the fog/volume medium. See the atmosphere guide below. |
 | Lighting | Directional/point/spot, clustered local lights, lightmap/probe infrastructure, screen-space indirect light (`globalIllumination`) and `volumetricLighting`. Authored `lightProbe` volumes are supported in scene documents and in the Editor; `setEnvironmentProbes` remains available for lower-level integrations. |
 | Shadows | Scene `shadows` and per-light shadow properties, cascades, PCF/PCSS choices and mobility/caching. |
@@ -495,6 +495,8 @@ The following tables are generated from the current exported schemas. JSON value
 
 | Path | Default | Choices / range | Notes |
 | --- | --- | --- | --- |
+The Editor's Background Inspector is mode-specific: Solid exposes color; Procedural exposes the existing atmosphere visual presets; Image exposes a compatible environment asset; Video exposes a video asset and playback controls. Procedural presets reuse `environment.atmosphere.visualPreset` and enable the existing atmosphere shader when selected. Cubemap authoring remains available in the independent IBL section. Changing to Solid or Procedural clears the unused background asset reference. The Background image path remains a 2:1 equirectangular panorama; IBL is configured independently under Lighting.
+
 | `environment.background.type` | `"solid"` | `["solid","procedural","hdr","video"]` | — |
 | `environment.background.color` | `[0.035,0.055,0.09,1]` | 0 to 64 | linearColor |
 | `environment.background.asset` | `""` | environmentHDR | — |
@@ -1303,6 +1305,8 @@ A Light Probe is a scene component independent of `light`. The Editor provides *
 | `components.lightProbe` | Default | Contract |
 |---|---|---|
 | `mode` | `both` | `diffuse`, `reflection`, `both` |
+| `mobility` | `static` | `static` (default, capture is reused until an authored change or explicit bake) or `dynamic` (allows authored updates; camera movement never triggers a bake) |
+| `bakeMode` | `auto` | `auto` (Editor bakes after creation and committed transform/probe edits) or `manual` (explicit Inspector bake only). Legacy scenes without this field default to `auto`. |
 | `halfExtent` | `[4,3,4]` | Positive local-axis half extents |
 | `blendDistance` | `1` | Positive, no greater than the smallest half extent |
 | `resolution` | `32` | `32` or `64`; reflection bake stores a 32-pixel cubemap |
@@ -1312,7 +1316,7 @@ A Light Probe is a scene component independent of `light`. The Editor provides *
 
 At most four active probes are selected by distance to the active camera. Their influence volumes follow the Actant's world transform and scale. The `performance`/small-device path retains only diffuse SH (36 float32 words = 144 bytes per probe); reflection cubemaps are not uploaded for those profiles. Runtime probes without a bake use the current environment's diffuse SH where applicable.
 
-Call `await engine.bakeLightProbe(actant)` to capture six 90-degree HDR views from the Actant's world position and receive a `bakeData` JSON string. Assign that string to the scene component through the authoritative scene editing API; the method itself does not mutate the saved document. Baking is explicitly requested, not scheduled per frame. The capture uses a temporary GPU target, suppresses gizmos and the probe being baked, and restores them afterward.
+Call `await engine.bakeLightProbe(actant)` to capture six 90-degree HDR views from the Actant's world position and receive a `bakeData` JSON string. Assign that string to the scene component through the authoritative scene editing API; the method itself does not mutate the saved document. The Editor automatically bakes `bakeMode: 'auto'` probes after creation, gizmo release or committed Inspector edits; `manual` probes use the explicit bake button. Neither mode schedules baking in the game frame loop or during pointer movement. The capture uses a temporary GPU target, suppresses gizmos and the probe being baked, and restores them afterward.
 
 ### Local Light Probes in ambient and IBL scenes (0.10.166)
 
@@ -1321,3 +1325,7 @@ An enabled, baked `lightProbe` contributes local spherical-harmonic diffuse ligh
 ### Light Probe resource ownership (0.10.168)
 
 Six-face probe captures use the renderer's tracked GPU Resources for their temporary output and release it even if capture fails. Captures without sky restore both `background` and `backgroundOnly`. Authored active probes retain ownership of scene synchronization after baking; explicit environment probes are restored when there are no active authored components. Disabling IBL and all local probes clears stale spherical-harmonic lighting coefficients. The performance preset remains diffuse SH only (144 bytes per probe), without local reflection cubemaps.
+
+### Background panorama validation (0.10.172)
+
+Selecting a panorama asset from Solid changes the authored background mode to HDR; video files select Video. The Unified Update Lab includes a native GPU panorama sky test that checks rendered HDR pixels with IBL disabled.

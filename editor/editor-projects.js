@@ -6,6 +6,7 @@ import {isGaussianSplatAsset,isStreamedSplatAsset,gaussianPLYHeader,gaussianStre
 import {splatDocuments,animatorDocuments} from '../src/core/scene-references.js';
 import {serveFile,mediaType} from './media-stream.js';
 import {environmentCubeDocument,isEnvironmentAsset,isEnvironmentFaceAsset,isEnvironmentCubeAsset,isEnvironmentVideoAsset} from '../src/assets/environment-document.js';
+import {rasterDimensions} from '../src/assets/raster.js';
 import {pipeline} from 'node:stream/promises';
 import {sceneSettings, validateSceneSettingsAssets} from '../src/core/scene-settings.js';
 import {resolveGeometryLODProfile} from '../src/renderer/lod-quality.js';
@@ -130,6 +131,44 @@ async function inside(root,path='',directory=true){
     const s=await lstat(canonical);if(directory?!s.isDirectory():!s.isFile())throw Error('Invalid path type');return canonical;
 }
 function sceneName(name){nameOf(name);if(!name.toLowerCase().endsWith('.json'))throw Error('Expected .json scene');return name;}
+// Read only metadata in the catalogue. The loader still validates the original
+// file, including orientation, transparency and the active device budget.
+async function describeEnvironmentRaster(file, item, mime, scratch) {
+    item.panorama = false;
+    item.cubeFace = false;
+    const handle = await open(file, 'r');
+    try {
+        const limit = mime === 'image/png' ? 24 : mime === 'image/webp' ? 30 : scratch.length;
+        const {bytesRead} = await handle.read(scratch, 0, limit, 0);
+        const header = scratch.subarray(0, bytesRead);
+        if (mime === 'image/webp' && bytesRead === 30) {
+            // A simple VP8/VP8L chunk can span the entire image. Check its
+            // declared bounds on disk, then describe only the in-memory prefix
+            // to rasterDimensions, which requires a complete chunk in its view.
+            const payload = header.readUInt32LE(16);
+            if (payload > 10 && ['VP8 ', 'VP8L'].includes(header.toString('ascii', 12, 16))) {
+                if (payload + 20 > (await handle.stat()).size) return;
+                header.writeUInt32LE(10, 16);
+            }
+        }
+        let dimensions;
+        try {
+            dimensions = rasterDimensions(header, mime);
+        } catch {
+            // A non-image or unsupported header cannot be offered for selection.
+            return;
+        }
+        const {width, height} = dimensions;
+        const supported = height >= 2 && width <= 32768 && height <= 32768 && width * height <= 134217728;
+        item.width = width;
+        item.height = height;
+        item.panorama = supported && width === height * 2;
+        item.cubeFace = supported && width === height;
+    } finally {
+        await handle.close();
+    }
+}
+
 function environmentDependencies(registry,value){
     const faces=Object.values(environmentCubeDocument(value).faces);
     for(const face of faces)if(!isEnvironmentFaceAsset(registeredPath(registry,face)))throw Error('Expected cube face image asset');
@@ -1358,13 +1397,24 @@ if errorlevel 1 (
         if(op==='modelAssets'||op==='materialAssets'||op==='audioAssets'||op==='scriptAssets'||op==='prefabAssets'||op==='hdrAssets'||op==='splatAssets'){
             const matches=op==='splatAssets'?isGaussianSplatAsset:op==='hdrAssets'?isEnvironmentAsset:op==='modelAssets'?path=>/\.glb$/i.test(path):op==='audioAssets'?isAudioAsset:op==='scriptAssets'?path=>/\.js$/i.test(path):op==='prefabAssets'?isPrefabAsset:isMaterialAsset;
             const before=registry.size,items=[],queue=[''];let visited=0;
+            let rasterHeader;
             for(const folder of queue){
                 const dir=await inside(p.assets,folder);
                 for(const e of await readdir(dir,{withFileTypes:true})){
                     if(++visited>10000)throw Error('Asset catalogue exceeds 10000 entries');
                     if(!nameValid(e.name)||e.name===textureCacheFolder)continue;const path=assetPath(folder,e.name);
                     if(e.isDirectory()){queue.push(path);continue;}
-                    if(e.isFile()&&matches(e.name)){await inside(p.assets,path,false);items.push({id:register(path),path});}
+                    if(e.isFile()&&matches(e.name)){
+                        const file=await inside(p.assets,path,false);
+                        const item={id:register(path),path};
+                        const mime = op === 'hdrAssets' && textureMime(path);
+                        if (mime) {
+                            signal?.throwIfAborted();
+                            rasterHeader ??= Buffer.allocUnsafe(262144);
+                            await describeEnvironmentRaster(file, item, mime, rasterHeader);
+                        }
+                        items.push(item);
+                    }
                 }
             }
             if(registry.size!==before)await this.saveRegistry(p,registry);

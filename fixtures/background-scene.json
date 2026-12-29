@@ -1,0 +1,276 @@
+{
+  "version": 2,
+  "coordinates": "LH-Y-up-Z-forward",
+  "root": "4c9ea87c-bad4-450a-be2b-a8157d59d67b",
+  "entities": {
+    "4c9ea87c-bad4-450a-be2b-a8157d59d67b": {
+      "resource_id": "4c9ea87c-bad4-450a-be2b-a8157d59d67b",
+      "name": "Main",
+      "enabled": true,
+      "parent": null,
+      "children": [],
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "components": {}
+    }
+  },
+  "settings": {
+    "environment": {
+      "background": {
+        "type": "procedural",
+        "color": [
+          0.06847816984440017,
+          0.10461648409110419,
+          0.20507873639031693,
+          1
+        ],
+        "asset": "",
+        "intensity": 1,
+        "videoLoop": true,
+        "videoFrameRate": 0
+      },
+      "lighting": {
+        "mode": "ambient",
+        "source": "asset",
+        "asset": "asset-c4269dfe-5daa-44e8-919b-f63b97733743",
+        "videoUpdateHz": 0,
+        "color": [
+          0.12,
+          0.14,
+          0.19
+        ],
+        "intensity": 1,
+        "processPreset": "global",
+        "cubeSize": 64
+      },
+      "atmosphere": {
+        "enabled": true,
+        "sunSource": "directional",
+        "cycleEnabled": false,
+        "timeOfDay": 12,
+        "dayDurationSeconds": 600,
+        "sunElevation": 35,
+        "sunAzimuth": 0,
+        "processPreset": "global",
+        "updateHz": 1,
+        "bakeSamples": 64,
+        "visualPreset": "manual",
+        "hazeEnabled": true,
+        "turbidity": 2,
+        "groundAlbedo": 0.2,
+        "rayleigh": 1,
+        "mie": 1,
+        "anisotropy": 0.76,
+        "hazeDensity": 0.002
+      },
+      "fog": {
+        "enabled": false,
+        "mode": "distance",
+        "processPreset": "global",
+        "color": [
+          0.0003035269835488375,
+          0.26225065752969623,
+          0.8631572134541023
+        ],
+        "density": 1,
+        "start": 0.65,
+        "end": 0.97,
+        "intensity": 1
+      },
+      "weather": {
+        "enabled": false,
+        "weatherPreset": "rain",
+        "processPreset": "global",
+        "rainCount": 2400,
+        "snowCount": 1200,
+        "cloudOctaves": 2
+      },
+      "wind": {
+        "enabled": false,
+        "velocity": [
+          0,
+          0,
+          0
+        ],
+        "gust": 0,
+        "period": 8,
+        "turbulence": 0,
+        "wavelength": 32,
+        "processPreset": "global",
+        "weatherInfluence": 0.5
+      }
+    },
+    "world": {
+      "worldChunkSize": 0,
+      "floatingOrigin": false,
+      "originThreshold": 4096,
+      "subdivision": "auto",
+      "maxSubdivisionDepth": 4,
+      "streaming": "auto"
+    },
+    "occlusion": {
+      "enabled": true,
+      "processPreset": "global",
+      "mode": "hybrid",
+      "automaticOccluders": true,
+      "cache": true,
+      "adaptive": true,
+      "adaptiveBudget": true,
+      "runtimeCache": true,
+      "persistentCache": true,
+      "cacheBudgetKiB": 512,
+      "maxOccluders": 64,
+      "minCoverage": 0.04,
+      "maxDistance": 500,
+      "depthBias": 0.0002,
+      "depthReduction": 2,
+      "bake": ""
+    },
+    "physics": {
+      "gravity": [
+        0,
+        -9.81,
+        0
+      ]
+    },
+    "rendering": {
+      "tonemap": "neutral",
+      "exposure": 1,
+      "ao": {
+        "enabled": false,
+        "processPreset": "global",
+        "mode": "horizon",
+        "quality": "low",
+        "radius": 0.8,
+        "strength": 0.5
+      },
+      "bloom": {
+        "enabled": true,
+        "processPreset": "global",
+        "quality": "high",
+        "halationIntensity": 0,
+        "halationTint": [
+          1,
+          0.45,
+          0.3
+        ],
+        "lightWrap": 1,
+        "intensity": 1,
+        "threshold": 20,
+        "radius": 10,
+        "mode": "classic"
+      },
+      "streak": {
+        "enabled": true,
+        "processPreset": "global",
+        "quality": "high",
+        "length": 4,
+        "threshold": 1.5,
+        "intensity": 1
+      },
+      "flare": {
+        "enabled": false,
+        "processPreset": "global",
+        "hdr": true,
+        "intensity": 0.45
+      },
+      "vignette": {
+        "enabled": false,
+        "processPreset": "global",
+        "intensity": 0.12
+      },
+      "autoExposure": {
+        "enabled": true,
+        "processPreset": "global",
+        "key": 0.18,
+        "min": 0.5,
+        "max": 2,
+        "speedUp": 1.2,
+        "speedDown": 2.5,
+        "compensation": 0
+      },
+      "grading": {
+        "enabled": false,
+        "processPreset": "global",
+        "contrast": 1,
+        "saturation": 1,
+        "intensity": 1
+      },
+      "lut": {
+        "enabled": false,
+        "processPreset": "global",
+        "look": "cinematic",
+        "intensity": 1,
+        "resolution": 17
+      },
+      "aa": {
+        "enabled": false,
+        "processPreset": "global",
+        "mode": "spatial",
+        "quality": "low",
+        "intensity": 0.8
+      },
+      "sharpen": {
+        "enabled": false,
+        "processPreset": "global",
+        "intensity": 0.25
+      },
+      "geometryLOD": {
+        "mode": "auto",
+        "processPreset": "global",
+        "errorPixels": 3,
+        "impostorPixels": 24,
+        "impostors": true
+      }
+    },
+    "shadows": {
+      "enabled": true,
+      "processPreset": "global",
+      "resolution": 1024,
+      "maxCascades": 2,
+      "maxViews": 6,
+      "filter": "light",
+      "cache": true,
+      "coarseCulling": true
+    },
+    "globalIllumination": {
+      "enabled": false,
+      "processPreset": "global",
+      "samples": 8,
+      "resolutionDivisor": 4,
+      "radius": 1.5,
+      "intensity": 1,
+      "debug": false
+    },
+    "volumetricLighting": {
+      "enabled": true,
+      "processPreset": "global",
+      "steps": 16,
+      "resolutionDivisor": 4,
+      "maxLocalLights": 2,
+      "density": 0.02,
+      "intensity": 1,
+      "anisotropy": 0.6,
+      "maxDistance": 100,
+      "aerialScattering": 0,
+      "aerialDepthFalloff": 1
+    },
+    "lightmapping": {
+      "bakingLights": "autobake",
+      "bakedLightmaps": {}
+    }
+  }
+}

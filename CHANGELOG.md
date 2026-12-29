@@ -1,3 +1,88 @@
+## 0.10.180 — Native panel fixture and multi-probe physical audit
+
+- Reacquire the Background asset select after switching into pending Video/HDR mode in the native panel fixture; the old select was detached and the procedural form has no asset field. No Editor UI or renderer changes.
+- Extend the physical LightProbe audit to four both-mode probes with continuous camera motion and actual WebGPU CPU submit, GPU timestamp (when supported), queue fence and observed FPS measurements.
+- Preserve AGENTS.md byte-for-byte.
+
+## 0.10.179 — Restore procedural environment format contract
+
+- Restrict BC6H environment cubemap allocation to prepared HDR cubemaps or arrays containing reflection probes. Procedural environments without prepared HDR or probes retain rgba16float.
+- Preserve LightProbe slot stability and compressed reflection cache from 0.10.178.
+- No Editor UI changes.
+
+## 0.10.178 — Stable LightProbe reflection residency
+
+- Keep authored probe slots stable while the nearest four-probe set remains unchanged, and skip selection scans when camera and scene/environment revisions are unchanged.
+- Reuse prepared reflection identities and preserve resident cube layers for volume/SH-only changes; rebuild only when reflection layers actually change.
+- Encode probe reflections as BC6H on supported devices and cache compressed mip faces by capture identity for reuse on subsequent uploads.
+- Short-circuit reflection shader work for probes outside the volume and after full accumulated weight.
+- Scope limited to renderer/environment probe paths and tests. Physical GPU timing remains to be verified.
+
+## 0.10.177 — LightProbe mobility and capture lifecycle
+
+- Add validated LightProbe mobility (`static` default, `dynamic` optional) to the engine scene schema and Editor Inspector. Legacy probes without the property resolve to static.
+- Changing mobility alone no longer schedules an expensive six-face Editor bake. Existing auto/manual bake policy remains event-driven, not camera-driven.
+- Preserve Background, Atmosphere, camera controls, and post-processing unchanged.
+- GPU specular rendering performance still requires a physical A/B check; mobility is not a substitute for a measured GPU bottleneck fix.
+
+## 0.10.176 — Editor viewport regression rollback
+
+- Restore the exact pre-0.10.174 private viewport camera recipe. The 10000-unit far plane already existed in 0.10.173; it was not the root cause of this regression.
+- Remove the extra Background presentation polling from scene replacement. Background asset validation remains in the Inspector, but scene edits no longer wait for additional GPU frames or block the Editor on a background-report loop.
+- Restore the original scene replacement order (load, first presentation, commit, resume Play) to avoid a new frame-scheduling dependency during editing.
+- Preserve Background-only Inspector UI, independent Lighting and Atmosphere, engine source and AGENTS.md.
+- Physical GPU performance comparison is still required to certify that the reported camera-movement stutter is resolved.
+
+## 0.10.175 — Background-only Inspector boundaries
+
+- Move Background into its own top-level Inspector section, separate from Rendering/Post Processing and Environment. Keep it strictly limited to Solid, Procedural, Image/Panorama and Video controls; remove the procedural Atmosphere preset editor and haze guidance from the Background section.
+- Restore the private Editor camera's independent 10000-unit navigation range. Remove the Atmosphere-dependent camera projection and reload decisions introduced in 0.10.174.
+- Label background texture quality without implying ownership by IBL; preserve independent Lighting, Atmosphere and Rendering settings.
+- Update regression tests for isolated Background editing and a stable viewport camera; leave engine source and AGENTS.md untouched.
+
+## 0.10.174 — Background in the scene inspector
+
+- Show only the controls for the selected background under Rendering. Commit a registered panorama or video together with its type, keeping independent IBL settings intact.
+- Share a lazy asset catalogue across the current inspector. Detect large WebP panoramas from bounded headers and report missing or failed assets.
+- Follow the scene camera range when atmospheric haze affects the sky. Wait for a shared image to become available as a visible background before committing the edit.
+- Cover mode changes, project round trips, delayed responses, failed loads and Worker camera projection. The runtime source is unchanged.
+
+## 0.10.173 — Background authoring consistency
+
+- Keep the Background image selector visible in Solid and Procedural modes so selecting a panorama changes the authored mode and asset atomically.
+- Refuse to infer an image/video mode from an unavailable asset; preserve the authored scene and show an error instead.
+- Add a serialization regression based on the reported scene with an independent lighting asset, checking that a separate Background assignment survives reload.
+- Preserve independent IBL settings and existing GPU lifecycle.
+
+## 0.10.172 — Panorama background regression coverage
+
+- Centralize the editor background asset selection transition so choosing a panorama from Solid always activates HDR mode (video selects Video).
+- Add a physical WebGPU panorama Background check in Unified Update Lab with HDR pixel readback and independent IBL-disabled sky rendering.
+- Add a regression test for panorama selection from Solid.
+
+## 0.10.171 — Contextual Background Inspector
+
+- Show only color for Solid, procedural visual presets for Procedural, environment assets for Image, and video-specific controls for Video. Keep cubemap creation in the independent IBL section.
+- Reuse the existing atmosphere visual presets instead of creating a second procedural shader or a duplicate configuration authority.
+- Clear obsolete environment references when switching to Solid or Procedural; avoid loading unused background assets.
+- Keep Background and IBL independent and retain panorama compatibility filtering and engine-side validation.
+- Add regression tests for mode-specific Inspector fields and mode transitions.
+
+## 0.10.170 — Background Asset Selection
+
+- Filter the Editor background and independent IBL selectors to compatible 2:1 PNG/JPEG/WebP panoramas, HDR environments and cubemap descriptors, using bounded image-header reads without decoding textures.
+- Filter six-face cubemap selection to square raster images or HDR faces; keep video sources separate from static IBL.
+- Fix the solid-background selection bug: choosing an image now switches to HDR background and persists its asset ID instead of silently retaining the solid mode.
+- Preserve the authored selection in the Inspector when a previously selected asset is unavailable or incompatible, with a visible warning.
+- Preserve engine-side validation, existing environment/IBL separation and the user-owned AGENTS.md.
+
+## 0.10.169 — Editor Light Probe Auto Bake
+
+- Add validated `lightProbe.bakeMode` (`auto` by default, `manual` opt-out), retaining compatibility with older scene documents.
+- Automatically bake enabled, unlocked probes in the Editor after creation, completed gizmo gestures and Inspector transform/probe edits, never during dragging or runtime frames.
+- Save baked data without additional undo entries and reject stale project/scene sessions before applying asynchronous results.
+- Extend schema regression tests and document the editor-only behavior.
+
 ## 0.10.168 — Probe Bake Resource Ownership & SH Hygiene
 
 - Track and release the six-face bake output through the existing GPU Resources owner, including error paths.

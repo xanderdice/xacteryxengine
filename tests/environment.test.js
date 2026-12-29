@@ -239,3 +239,30 @@ test('haze and inactive manual parameters preserve the linked sky and IBL revisi
  assert.notEqual(env.source,source);assert.equal(env.revision,revision+1);assert.equal(env.atmosphereSun,solar);assert.equal(env.atmosphereMedium.density,.006);assert.equal(r.resources.bytes,bytes);
  r.resources.dispose();assert.equal(r.resources.bytes,0);
 });
+
+test('Reflection-only metadata edits preserve cubemap and BC6H caches across reflection swaps',()=>{
+ const previousBuffer=globalThis.GPUBufferUsage,previousTexture=globalThis.GPUTextureUsage;
+ globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2};globalThis.GPUTextureUsage={TEXTURE_BINDING:1,COPY_DST:2};
+ try{
+  const world=new World(),writes=[],created=[],textures=[];
+  const device={features:new Set(['texture-compression-bc']),limits:{maxTextureArrayLayers:30},queue:{writeTexture:(dst,data)=>writes.push({layer:dst.origin[2],bytes:data.byteLength}),writeBuffer(){}},createBuffer:({size})=>({size,destroy(){}}),createTexture:d=>{created.push(d);const t={d,createView:v=>v,destroy(){}};textures.push(t);return t;},createSampler:()=>({})};
+  const r={world,device,resources:new Resources(device)},env=new EnvironmentManager(r);env.size=4;env.enabled=true;env.prepare();
+  const reflection=bakeCube(()=>[1,1,1],4,8);
+  const first={center:[0,0,0],halfExtent:[5,5,5],blendDistance:1,sh:null,reflection};
+  env.setProbes([first]);env.prepare();
+  const initial=created.length,uploaded=writes.length,bytes=env.bytes;
+  assert.equal(env.cubeFormat,'bc6h-rgb-ufloat');
+  assert.equal(bytes,2*reflection.reduce((sum,mip)=>sum+6*16,0));
+  env.setProbes([{...first,center:[2,0,0]}]);env.prepare();
+  assert.equal(created.length,initial);
+  assert.equal(writes.length,uploaded);
+  assert.equal(env.data[44],2);
+  env.setProbes([]);env.prepare();
+  env.setProbes([first]);env.prepare();
+  assert.equal(env.cubeFormat,'bc6h-rgb-ufloat');
+  assert.ok(created.length>initial);
+  assert.ok(writes.length>uploaded);
+  assert.ok(env.probeCompressedCubes.has(env.probes[0].reflection));
+  r.resources.dispose();
+ }finally{globalThis.GPUBufferUsage=previousBuffer;globalThis.GPUTextureUsage=previousTexture;}
+});

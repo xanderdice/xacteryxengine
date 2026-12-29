@@ -1152,6 +1152,22 @@ export class Renderer {
         this.probeSelectedAssets??=[null,null,null,null];
         this.probeSelectedBlends??=new Float32Array(MAX_LOCAL_PROBES);
         this.probeSelectedCount??=0;
+        // Scene and transform revisions avoid rescanning an unchanged viewport.
+        const revision=this.world.revision;
+        const touchRevision=this.world.touchRevision;
+        const environmentRevision=this.environment.revision;
+        if(Number.isFinite(revision)&&Number.isFinite(touchRevision)&&
+            this.probeScanRevision===revision&&this.probeScanTouchRevision===touchRevision&&
+            this.probeScanEnvironmentRevision===environmentRevision&&
+            this.probeScanSource===this.environment.source&&
+            this.probeSelectedLowEnd===(this.environment.processPreset==='performance'||this.resourcePolicy?.plan?.tier==='small')&&
+            this.probeScanEye?.[0]===eye[0]&&this.probeScanEye[1]===eye[1]&&this.probeScanEye[2]===eye[2])return;
+        this.probeScanRevision=revision;
+        this.probeScanTouchRevision=touchRevision;
+        this.probeScanEnvironmentRevision=environmentRevision;
+        this.probeScanSource=this.environment.source;
+        this.probeScanEye??=new Float32Array(3);
+        this.probeScanEye.set(eye);
         candidates.length=0;
         for(const probe of this.world.query('lightProbe')){
             if(!probe.enabled||!probe.actant.active)continue;
@@ -1169,6 +1185,22 @@ export class Renderer {
             if(nearest!==i){const swap=candidates[i];candidates[i]=candidates[nearest];candidates[nearest]=swap;}
         }
         const count=Math.min(candidates.length,MAX_LOCAL_PROBES);
+        // Keep existing slots while their probes remain in the nearest set.
+        // Only the vacated slots are filled; distance ties cannot reshuffle cubemap layers.
+        const ordered=this.probeOrderedCandidates??=new Array(MAX_LOCAL_PROBES).fill(null);
+        ordered.fill(null);
+        for(let i=0;i<count;i++){
+            const previous=this.probeSelectedIds[i];
+            if(!previous)continue;
+            for(let j=0;j<count;j++)if(candidates[j].probe===previous){ordered[i]=candidates[j];break;}
+        }
+        for(let j=0;j<count;j++){
+            const candidate=candidates[j];
+            let retained=false;
+            for(let i=0;i<count;i++)if(ordered[i]===candidate){retained=true;break;}
+            if(retained)continue;
+            for(let i=0;i<count;i++)if(!ordered[i]){ordered[i]=candidate;break;}
+        }
         // An explicitly installed environment probe is not an authored scene probe.
         // Never erase it merely because the camera/source revision changed.
         if(count===0&&this.probeSelectedCount===0)return;
@@ -1177,7 +1209,7 @@ export class Renderer {
         const sourceRevision=this.environment.revision;
         let changed=count!==this.probeSelectedCount||lowEnd!==this.probeSelectedLowEnd||source!==this.probeSelectedSource||sourceRevision!==this.probeSelectedRevision;
         for(let i=0;i<count;i++){
-            const {probe,mat}=candidates[i],offset=i*16,extent=i*3;
+            const {probe,mat}=ordered[i],offset=i*16,extent=i*3;
             if(this.probeSelectedIds[i]!==probe||this.probeSelectedData[i]!==probe.bakeData||this.probeSelectedModes[i]!==probe.mode)changed=true;
             if(this.probeSelectedAssets[i]!==probe.reflectionAsset||this.probeSelectedBlends[i]!==probe.blendDistance||this.probeSelectedExtents[extent]!==probe.halfExtent[0]||this.probeSelectedExtents[extent+1]!==probe.halfExtent[1]||this.probeSelectedExtents[extent+2]!==probe.halfExtent[2])changed=true;
             for(let j=0;j<16;j++)if(this.probeSelectedMatrices[offset+j]!==mat[j]){changed=true;break;}
@@ -1186,7 +1218,7 @@ export class Renderer {
         const selected=this.probeSelection;
         selected.length=0;
         for(let i=0;i<count;i++){
-            const {probe,mat}=candidates[i],offset=i*16,extent=i*3;
+            const {probe,mat}=ordered[i],offset=i*16,extent=i*3;
             this.probeSelectedIds[i]=probe;
             this.probeSelectedData[i]=probe.bakeData;
             this.probeSelectedModes[i]=probe.mode;
@@ -1218,6 +1250,7 @@ export class Renderer {
         this.probeSelectedLowEnd=lowEnd;
         this.probeSelectedSource=source;
         this.probeSelectedRevision=sourceRevision;
+        // setProbes may advance the environment revision on the next prepare.
     }
     updateCamera(camera, timing=null, upload=true) {
         const c = camera.getComponent('camera');

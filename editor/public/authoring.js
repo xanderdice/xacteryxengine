@@ -56,6 +56,20 @@ export function newDocument(name='Main'){
     }, {rotation:[1.1,-.75,0]}));
     return document;
 }
+export function firstSceneCamera(document) {
+    // Match the scene loader's breadth-first order, skipping disabled branches.
+    const pending = [document.root];
+    for (let index = 0; index < pending.length; index++) {
+        const node = document.entities[pending[index]];
+        if (!node || node.enabled === false) continue;
+        const camera = node.components.camera;
+        if (camera && camera.enabled !== false) return camera;
+        if (pending.length + node.children.length > sceneLimits.maxActants) throw Error('Jerarquía inválida');
+        for (const child of node.children) pending.push(child);
+    }
+    return null;
+}
+
 // Authoring uses a detached scene recipe, never a second simulated World.
 // The private viewport camera is an ordinary camera configured through the same API.
 export function viewportDocument(document,view,id,preferences={},previewCamera=false){

@@ -394,13 +394,18 @@ fn diffuseEnvironment(n:vec3f,p:vec3f)->vec3f{
 fn reflectionEnvironment(p:vec3f,dir:vec3f,lod:f32)->vec3f{
  if(environment.probeCount.x==0.0){return textureSampleLevel(environmentMap,environmentSampler,dir,0,lod).rgb;}
  var sum=vec3f(0.0);var w=0.0;
- for(var i=0u;i<u32(environment.probeCount.x);i++){let layer=i32(environment.probes[i].params.y);if(layer>0){let a=probeWeight(p,i);if(a>0.0){
+ for(var i=0u;i<u32(environment.probeCount.x);i++){
+  if(w>=1.0){break;}
+  let layer=i32(environment.probes[i].params.y);
+  if(layer<=0){continue;}
+  let a=probeWeight(p,i);
+  if(a<=0.0){continue;}
   // Box projection from the authored capture center. Avoid division by zero.
   let extent=environment.probes[i].halfExtent.xyz;let relative=p-environment.probes[i].center.xyz;let safe=select(select(vec3f(-1e-6),vec3f(1e-6),dir>=vec3f(0.0)),dir,abs(dir)>vec3f(1e-6));
   let t=(select(-extent,extent,dir>=vec3f(0.0))-relative)/safe;
   let hit=relative+dir*min(t.x,min(t.y,t.z));
   sum+=textureSampleLevel(environmentMap,environmentSampler,hit,layer,lod).rgb*a;w+=a;
- }}}
+ }
  if(w>=1.0){return sum/w;}let skySpec=textureSampleLevel(environmentMap,environmentSampler,dir,0,lod).rgb;return skySpec*(1.0-w)+sum;
 }
 struct PBRReflectance { f0:vec3f, f90:f32, dielectricF0:vec3f, dielectricF90:f32, mode:f32 }
@@ -1114,28 +1119,82 @@ export class EnvironmentManager {
         if(baked&&next.length&&this.preparedHDR?.videoSource!==undefined)throw Error('Baked probes cannot capture a dynamic video environment');
         if(baked&&next.length&&!this.enabled)throw Error('Enable environment before installing baked probes');
         const lighting=baked&&next.length?captureBakeLighting(this.r):null;
-        if(this.probes.some(p=>p.reflection)||next.some(p=>p.reflection))this.dirty=true;this.probeLayers=new Array(next.length).fill(0);
-        this.probes=next;this.bakedProbeLighting=lighting;this.bakedProbesValid=lighting?this.enabled&&this.r.bakingLights!=='off':undefined;this.probeOrigin=null;
+        // Validation copies the baked cube. Reuse it while the source capture identity
+        // is unchanged so both GPU layer identity and BC6H cache remain stable.
+        this.probeSourceReflections??=[];
+        this.probePreparedReflections??=new WeakMap();
+        for(let i=0;i<next.length;i++){
+            const source=probes[i].reflection;
+            if(!source)continue;
+            const cached=this.probePreparedReflections.get(source);
+            if(cached)next[i].reflection=cached;
+            else this.probePreparedReflections.set(source,next[i].reflection);
+        }
+        // Compare the actual uploaded layer order, not just whether any probe
+        // has a reflection. Position, extents and SH only require a uniform update.
+        const previous=this.probes;
+        const previousReflections=previous.filter(p=>p.reflection);
+        const nextReflections=next.filter(p=>p.reflection);
+        const reflectionChanged=previousReflections.length!==nextReflections.length||
+            nextReflections.some((p,i)=>p.reflection!==previousReflections[i]?.reflection);
+        if(reflectionChanged)this.dirty=true;
+        if(reflectionChanged)this.probeLayers=new Array(next.length).fill(0);
+        else{
+            // Preserve resident layer indices when only volume metadata changes.
+            const layers=this.probeLayers;
+            const mapped=new Array(next.length).fill(0);
+            let index=0;
+            for(let i=0;i<next.length;i++)if(next[i].reflection){
+                while(index<previous.length&&!previous[index].reflection)index++;
+                mapped[i]=layers[index++]??0;
+            }
+            this.probeLayers=mapped;
+        }
+        this.probes=next;
+        this.bakedProbeLighting=lighting;
+        this.bakedProbesValid=lighting?this.enabled&&this.r.bakingLights!=='off':undefined;
+        this.probeOrigin=null;
     }
     stageCube(next,sample,size,prepared,includeProbes=true){
         const samples=sample===this.proceduralSource&&this.atmosphereSettings?.enabled?atmosphereProcessing(this.atmosphereSettings,this.r.resourcePolicy).samples:64;
-        const precompressed=prepared?.compressedCubes?.[size],baked=precompressed??(prepared?selectIBLCube(prepared.cube,size):bakeCube(sample,size,samples)),compressed=!!prepared&&supportsBC6H(this.device,size,size),cubeBytes=baked.reduce((n,l)=>n+6*(compressed?bc6hBytes(l.size,l.size):l.size*l.size*8),0),cubes=[baked],layers=[];
+        const precompressed=prepared?.compressedCubes?.[size],baked=precompressed??(prepared?selectIBLCube(prepared.cube,size):bakeCube(sample,size,samples)),compressedCandidate=(!!prepared || (includeProbes && this.probes.some(p=>p.reflection?.[0]?.size===size))) && supportsBC6H(this.device,size,size),cubeBytes=baked.reduce((n,l)=>n+6*(compressedCandidate?bc6hBytes(l.size,l.size):l.size*l.size*8),0),cubes=[baked],layers=[];
         const limit=this.device.limits?.maxTextureArrayLayers??256,target=this.r.resourcePolicy?.plan.trackedTarget??Infinity,constrained=!!prepared?.reopenIBL||!includeProbes,pending=constrained?(this.r.resourcePolicy?.pendingLODBytes??0):0;
         const probes=includeProbes&&(this.enabled||this.probes.some(p=>p.reflection))?this.probes:[];
         for(const p of probes){
             if(p.reflection?.[0].size===size&&(cubes.length+1)*6<=limit&&this.resources.bytes+pending+(cubes.length+1)*cubeBytes<=target){layers.push(cubes.length);cubes.push(p.reflection);}else layers.push(0);
         }
-        const bytes=cubeBytes*cubes.length;
+        const compressed=(!!prepared || cubes.length>1)&&supportsBC6H(this.device,size,size);
+        const bytes=(compressed?cubeBytes:baked.reduce((n,l)=>n+6*l.size*l.size*8,0))*cubes.length;
         if(constrained&&this.resources.bytes+pending+bytes>target)throw Error('Environment cube exceeds tracked GPU budget');
         const tex=next.texture=this.resources.texture('environment cube',{size:[size,size,6*cubes.length],mipLevelCount:baked.length,format:compressed?'bc6h-rgb-ufloat':'rgba16float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST},bytes);
-        const encodeNeeded=compressed&&(!precompressed||cubes.length>1),encoder=encodeNeeded?createBC6HEncoder():null,blocks=encodeNeeded?new Uint8Array(bc6hBytes(size,size)):null;
-        for(let layer=0;layer<cubes.length;layer++)for(let mip=0;mip<baked.length;mip++){const l=cubes[layer][mip];for(let face=0;face<6;face++){
-            const dst={texture:tex,mipLevel:mip,origin:[0,0,layer*6+face]};
-            if(compressed){
-                const data=layer===0&&precompressed?l.faces[face]:blocks.subarray(0,encoder.encode(l.faces[face],l.size,l.size,blocks)),extent=Math.ceil(l.size/4)*4;
-                this.device.queue.writeTexture(dst,data,{bytesPerRow:extent*4},[extent,extent,1]);
+        const encodeNeeded=compressed&&(!precompressed||cubes.length>1);
+        const encoder=encodeNeeded?createBC6HEncoder():null;
+        const blocks=encodeNeeded?new Uint8Array(bc6hBytes(size,size)):null;
+        this.probeCompressedCubes??=new WeakMap();
+        for(let layer=0;layer<cubes.length;layer++){
+            const cube=cubes[layer];
+            let cached=compressed&&layer>0?this.probeCompressedCubes.get(cube):null;
+            if(compressed&&layer>0&&!cached){
+                cached=cube.map(mip=>({size:mip.size,faces:mip.faces.map(face=>{
+                    const data=new Uint8Array(bc6hBytes(mip.size,mip.size));
+                    encoder.encode(face,mip.size,mip.size,data);
+                    return data;
+                })}));
+                this.probeCompressedCubes.set(cube,cached);
             }
-            else this.device.queue.writeTexture(dst,l.faces[face],{bytesPerRow:l.size*8},[l.size,l.size,1]);}}
+            for(let mip=0;mip<baked.length;mip++){
+                const l=cube[mip];
+                for(let face=0;face<6;face++){
+                    const dst={texture:tex,mipLevel:mip,origin:[0,0,layer*6+face]};
+                    if(compressed){
+                        const data=layer===0&&precompressed?l.faces[face]:
+                            cached?cached[mip].faces[face]:blocks.subarray(0,encoder.encode(l.faces[face],l.size,l.size,blocks));
+                        const extent=Math.ceil(l.size/4)*4;
+                        this.device.queue.writeTexture(dst,data,{bytesPerRow:extent*4},[extent,extent,1]);
+                    }else this.device.queue.writeTexture(dst,l.faces[face],{bytesPerRow:l.size*8},[l.size,l.size,1]);
+                }
+            }
+        }
         Object.assign(next,{view:tex.createView({dimension:'cube-array'}),bytes,cubeFormat:compressed?'bc6h-rgb-ufloat':'rgba16float',levels:baked.length,residentSize:size,residentReloadable:!!prepared?.reopenIBL,probeLayers:layers});
     }
     publishCube(next){

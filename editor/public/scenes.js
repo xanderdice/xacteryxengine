@@ -1,5 +1,5 @@
 import {engineAPI} from './engine-api.js';
-const {isPrefabAsset,prefabDocument,audioDocuments,referencedAssets,renderDocuments,sceneCount,scriptDocuments,runtimeSettingsSchema,runtimeFieldValue,ENVIRONMENT_FACES,isEnvironmentVideoAsset,sceneSettingsSchema,normalizeSceneComponentDefaults}=engineAPI;
+const {isPrefabAsset,prefabDocument,audioDocuments,referencedAssets,renderDocuments,sceneCount,scriptDocuments,runtimeSettingsSchema,runtimeFieldValue,ENVIRONMENT_FACES,isEnvironmentFaceAsset,isEnvironmentVideoAsset,textureMime,sceneSettingsSchema,normalizeSceneComponentDefaults}=engineAPI;
 export {isPrefabAsset,prefabDocument,audioDocuments,referencedAssets,renderDocuments,sceneCount,scriptDocuments};
 import { SCENE_LIMIT } from './projects.js';
 export function snapshotJSON(document){
@@ -14,22 +14,160 @@ import {t} from './i18n.js';
 import {componentSection,labelControl,selectControl,colorControl,axisControl} from './fields.js';
 import {properties,formatBytes} from './panel-tools.js';
 const sectionIcons=Object.freeze({environment:'sphere',background:'image',lighting:'sun',atmosphere:'weather',fog:'fog',weather:'weather',wind:'wind',physics:'box',rendering:'camera',lightmapping:'light',globalIllumination:'sun',shadows:'sun',volumetricLighting:'light',ao:'sphere',bloom:'light',streak:'light',flare:'sun',vignette:'frame',autoExposure:'eye',grading:'settings',lut:'image',aa:'grid',sharpen:'frame'});
-// A mode change and its asset reference are one authored operation. A null
-// result means the inspector must wait for the user to select a compatible asset.
-export function backgroundModeChange(background,type,assetPath){
-    if(type==='procedural')return {...background,type,asset:''};
-    if(type==='solid')return {...background,type};
-    if(!background.asset||(!assetPath?type!==background.type:(type==='video')!==isEnvironmentVideoAsset(assetPath)))return null;
-    return {...background,type};
+// The catalogue owns image dimensions. The public engine predicates own the
+// supported file types, including video formats and individual cube faces.
+function environmentType(path) {
+    if (!path) return null;
+    if (isEnvironmentVideoAsset(path)) return 'video';
+    if (isEnvironmentFaceAsset(path) || path.toLowerCase().endsWith('.env.json')) return 'hdr';
+    return null;
 }
-// The authoring schema supplies every field; this is presentation, not validation.
+
+export function environmentAssetEligible(item, {lighting = false, video = false, cubeFace = false} = {}) {
+    const type = environmentType(item?.path);
+    if (type === 'video') return video && !lighting && !cubeFace;
+    if (type !== 'hdr' || video) return false;
+    if (!isEnvironmentFaceAsset(item.path)) return !cubeFace;
+    if (!textureMime(item.path)) return true; // Radiance HDR
+    return cubeFace ? item.cubeFace === true : item.panorama === true;
+}
+
+export function backgroundAssetSelection(background, asset, assetPath) {
+    if (!asset) return {...background, type: 'procedural', asset: ''};
+    const type = environmentType(assetPath);
+    if (!type) throw Error(t('Recurso de fondo incompatible.'));
+    return {...background, type, asset};
+}
+
+// A missing asset is a pending choice in this form, never an invalid scene.
+export function backgroundModeChange(background, type, assetPath) {
+    if (type === 'procedural' || type === 'solid') return {...background, type, asset: ''};
+    const current = assetPath ? environmentType(assetPath) : background.type;
+    if (!background.asset || current !== type) return null;
+    return {...background, type};
+}
+
+export function backgroundFieldVisible(type, key) {
+    if (key === 'color') return type === 'solid';
+    if (key === 'asset') return type === 'hdr' || type === 'video';
+    if (key === 'intensity') return type !== 'solid';
+    if (key === 'videoLoop' || key === 'videoFrameRate') return type === 'video';
+    return key === 'type';
+}
+
+const backgroundLabels = {solid: 'Sólido', procedural: 'Procedural', hdr: 'Imagen / Panorama', video: 'Video'};
+const lightingLabels = {background: 'Compartir fondo', asset: 'Imagen IBL independiente', procedural: 'Cielo procedural'};
+
+function environmentPicker(parent, catalogue, selected, {lighting, video, pending}, select) {
+    const doc = parent.ownerDocument;
+    const empty = pending ? 'Elegí un recurso' : 'Volver a cielo procedural';
+    const input = selectControl(doc, [[ '', t(empty) ]], '');
+    if (selected) {
+        const option = doc.createElement('option');
+        option.value = selected;
+        option.textContent = selected;
+        input.append(option);
+        input.value = selected;
+    }
+    input.disabled = true;
+    const caption = lighting ? 'Imagen IBL independiente' : video ? 'Video panorámico' : 'Imagen panorámica';
+    labelControl(parent, caption, input);
+    const note = doc.createElement('p');
+    note.className = 'readonly';
+    note.setAttribute('role', 'status');
+    note.textContent = t('Cargando') + '…';
+    parent.append(note);
+
+    const report = message => {
+        note.hidden = false;
+        note.textContent = message;
+    };
+    void catalogue().then(items => {
+        if (!input.isConnected) return;
+        const choices = new Map();
+        const options = [['', t(empty)]];
+        let unavailable = selected;
+        for (const item of items) {
+            if (item.id === selected) unavailable = item.path;
+            if (!environmentAssetEligible(item, {lighting, video})) continue;
+            choices.set(item.id, item);
+            options.push([item.id, item.path]);
+        }
+        const missing = selected && !choices.has(selected);
+        if (missing) options.push([selected, unavailable]);
+        input.replaceChildren(...selectControl(doc, options).children);
+        // Moving options between native selects can reset the selected index.
+        input.value = selected;
+        input.disabled = pending && !choices.size;
+        note.hidden = true;
+        if (missing) report(t('El recurso guardado ya no está disponible o es incompatible.'));
+        else if (!choices.size) report(t(video ? 'Importá un video MP4 o WebM.' : 'Importá una imagen opaca 2:1, un HDR o un cubemap compatible.'));
+        else if (pending) report(t('Elegí un recurso para aplicar el cambio.'));
+        input.onchange = () => {
+            if (!input.isConnected) return;
+            if (!input.value && !pending && input.selectedIndex !== -1) return select(null);
+            const item = choices.get(input.value);
+            if (!item) {
+                input.value = selected;
+                report(t('Recurso de fondo incompatible.'));
+                return;
+            }
+            return select(item);
+        };
+    }).catch(error => {
+        if (input.isConnected) report(String(error.message ?? error));
+    });
+}
+
+function backgroundStatus(parent, info) {
+    const label = parent.ownerDocument.createElement('p');
+    label.className = 'readonly';
+    const kind = info.projection === 'cube' ? 'Cubemap ×6' : info.range ?? 'HDR';
+    let status = t('Cargando') + '…';
+    if (info.status === 'native') {
+        status = t('Resolución original');
+        if (info.format === 'bc6h-rgb-ufloat') status += ' · BC6H';
+    } else if (info.status === 'independent-sky-unavailable' || info.status === 'reload-failed') {
+        status = t('Fondo no disponible') + ' · ' + (info.error ?? info.reason ?? info.status);
+    } else if (info.status !== 'loading' && info.status !== 'not-required') {
+        status = t('Fondo reducido') + ' · ' + info.status;
+    }
+    label.textContent = `${kind} ${info.width} × ${info.height} · ${status}`;
+    parent.append(label);
+}
+
 export function renderSceneSettings(form,info,settings,change,listHDR,backgroundInfo,cubeAuthoring,visibility,lodDebug){
     const doc=form.ownerDocument;form.replaceChildren();
     if(info)properties(form,'Archivo de escena',{Nombre:info.name,Tamaño:formatBytes(info.bytes),Modificado:info.modified,Actantes:info.count});
-    function section(parent,schema,data,path){
-        let hdrDraft=false,assetInput,modeInput,note,refreshAssetOptions=()=>{};
-        const itemsById=new Map();
-        const sectionPath=path.join('.'),isLighting=sectionPath==='environment.lighting',isAtmosphere=sectionPath==='environment.atmosphere';
+    // Share the catalogue only for the lifetime of this Inspector.
+    let catalogueRequest;
+    const catalogue = () => catalogueRequest ??= Promise.resolve().then(listHDR);
+    function section(parent, schema, data, path, pendingMode = null) {
+        const sectionPath = path.join('.');
+        const isLighting = sectionPath === 'environment.lighting';
+        const isBackground = sectionPath === 'environment.background';
+        const isAtmosphere = sectionPath === 'environment.atmosphere';
+        const mode = pendingMode ?? (isLighting ? data.source : data.type);
+
+        function selectMode(requested) {
+            if (!parent.isConnected) return;
+            const current = isLighting ? data.source : data.type;
+            if (requested === current) {
+                parent.replaceChildren();
+                section(parent, schema, data, path);
+                return;
+            }
+            const patch = isBackground ? backgroundModeChange(data, requested)
+                : requested === 'asset' ? null : {...data, source: requested, asset: ''};
+            parent.replaceChildren();
+            if (!patch) {
+                section(parent, schema, data, path, requested);
+                return;
+            }
+            section(parent, schema, patch, path);
+            return change(path, patch);
+        }
+
         for(const [key,d] of Object.entries(schema)){
             if (d.hidden) continue;
             const next=[...path,key],value=data[key];
@@ -53,67 +191,35 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 continue;
             }
             if(sectionPath==='occlusion'&&key==='bake')continue;
+            if (isBackground && !backgroundFieldVisible(mode, key)) continue;
+            if (isLighting) {
+                if (data.mode !== 'ibl' && !['mode', 'color', 'intensity'].includes(key)) continue;
+                if (key === 'asset' && mode !== 'asset') continue;
+                if (key === 'videoUpdateHz' && (mode !== 'background' || settings.environment.background.type !== 'video')) continue;
+            }
             if(d.manualPreset&&data[d.manualPreset]!=='manual')continue;
             if(isAtmosphere&&key!=='enabled'&&(!data.enabled||(['sunElevation','sunAzimuth'].includes(key)&&data.sunSource!=='manual')||(key==='hazeDensity'&&!data.hazeEnabled)))continue;
-            if(key==='videoUpdateHz'&&(!isLighting||data.source!=='background'||settings.environment.background.type!=='video'))continue;
-            if(key.startsWith('video')&&!isLighting&&data.type!=='video'&&backgroundInfo?.projection!=='video')continue;
             let input;
-            const commit=v=>change(next,v);
-            if(d.assetKind==='environmentHDR'){
-                input=assetInput=selectControl(doc,[['','—'],...(value?[[value,value]]:[])],value);
-                input.disabled=true;
-                refreshAssetOptions=()=>{
-                    const eligible=[...itemsById.values()].filter(a=>isLighting?!isEnvironmentVideoAsset(a.path):!hdrDraft||(modeInput.value==='video')===isEnvironmentVideoAsset(a.path));
-                    input.replaceChildren(...selectControl(doc,[['','—'],...eligible.map(a=>[a.id,a.path])],hdrDraft?'':value).children);
-                };
-                void Promise.resolve().then(listHDR).then(items=>{
-                    if(!input.isConnected)return;
-                    for(const a of items)itemsById.set(a.id,a);
-                    refreshAssetOptions();
-                    input.disabled=false;
-                    if(hdrDraft)input.focus();
-                }).catch(error=>{
-                    input.title=String(error.message??error);
-                    if(note){note.hidden=false;note.textContent=input.title;}
+            const commit = v => change(next, v);
+            if (d.assetKind === 'environmentHDR') {
+                const pending = pendingMode !== null;
+                const options = {lighting: isLighting, video: mode === 'video', pending};
+                environmentPicker(parent, catalogue, pending ? '' : value, options, item => {
+                    const asset = item?.id ?? '';
+                    const patch = isLighting
+                        ? {...data, source: asset ? 'asset' : 'procedural', asset}
+                        : backgroundAssetSelection(data, asset, item?.path);
+                    return change(path, patch);
                 });
-                input.onchange=()=>{if(isLighting){
-                    if(input.value)change(path,{...data,source:'asset',asset:input.value});else if(!hdrDraft)change(path,{...data,source:'procedural',asset:''});else{
-                        hdrDraft=false;
-                        modeInput.value=data.source;
-                        note.hidden=true;
-                        refreshAssetOptions();
-                    }
-                    return;
-                }
-                    if(input.value){
-                        const item=itemsById.get(input.value);
-                        change(path,{...data,type:data.type==='solid'&&!hdrDraft?'solid':isEnvironmentVideoAsset(item?.path??'')?'video':'hdr',asset:input.value});
-                    }else if(!hdrDraft)change(path,{...data,type:data.type==='solid'?'solid':'procedural',asset:''});else{
-                        hdrDraft=false;
-                        modeInput.value=data.type;
-                        note.hidden=true;
-                        refreshAssetOptions();
-                    }};
-            }else if(d.options){
-                input=selectControl(doc,d.options.map(v=>[v,key==='type'&&schema.asset?.assetKind==='environmentHDR'&&v==='hdr'?t('Imagen de entorno'):v==='video'?t('Video panorámico'):isLighting&&key==='source'?t(({background:'Compartir fondo',asset:'Imagen IBL independiente',procedural:'Cielo procedural'})[v]):v]),value);
-                if(isLighting&&key==='source'){
-                    modeInput=input;note=doc.createElement('p');note.className='readonly';note.hidden=true;note.textContent=t('Seleccioná una imagen IBL estática.');
-                    input.onchange=()=>{
-                        hdrDraft=input.value==='asset'&&!data.asset;
-                        note.hidden=!hdrDraft;
-                        if(hdrDraft){refreshAssetOptions();assetInput?.focus();return;}
-                        change(path,{...data,source:input.value,asset:input.value==='asset'?data.asset:''});
-                    };
-                }else if(key==='type'&&schema.asset?.assetKind==='environmentHDR'){
-                    modeInput=input;note=doc.createElement('p');note.className='readonly';note.hidden=true;note.textContent=t('Seleccioná una panorámica HDR, PNG, JPG, WebP, MP4, WebM o un cubemap.');
-                    input.onchange=()=>{
-                        const patch=backgroundModeChange(data,input.value,itemsById.get(data.asset)?.path);
-                        hdrDraft=patch===null;
-                        note.hidden=!hdrDraft;
-                        if(hdrDraft){refreshAssetOptions();assetInput?.focus();return;}
-                        change(path,patch);
-                    };
-                }else input.onchange=()=>commit(typeof value==='number'?Number(input.value):input.value);
+                if (isBackground && !pending && backgroundInfo) backgroundStatus(parent, backgroundInfo);
+                continue;
+            } else if (d.options) {
+                const labels = isBackground && key === 'type' ? backgroundLabels
+                    : isLighting && key === 'source' ? lightingLabels : null;
+                const options = d.options.map(v => [v, labels ? t(labels[v]) : v]);
+                input = selectControl(doc, options, labels ? mode : value);
+                input.onchange = labels ? () => selectMode(input.value)
+                    : () => commit(typeof value === 'number' ? Number(input.value) : input.value);
             }else if(Array.isArray(value)){
                 input=doc.createElement('div');input.className='vector';input.style.gridTemplateColumns=`repeat(${value.length},minmax(0,1fr))`;
                 const fields=value.map((v,i)=>{
@@ -140,19 +246,33 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                     input.min=d.min;
                     input.max=d.max;
                     input.value=value;
-                    input.onchange=()=>{
-                        if(input.value!==''&&input.validity.valid)commit(input.valueAsNumber);
+                    input.onchange = () => {
+                        if (input.value !== '' && input.validity.valid) return commit(input.valueAsNumber);
+                        if (isBackground) input.value = value;
                     };
                 }
             }
-            if(Array.isArray(value)){
-                const row=doc.createElement('div'),name=doc.createElement('span');
-                row.className='property-row vector-property';
-                name.className='property-label';
-                name.textContent=key;
-                row.append(name,input);
+            if (isBackground && pendingMode !== null && key !== 'type') {
+                input.disabled = true;
+            }
+            if (Array.isArray(value)) {
+                const row = doc.createElement('div');
+                const name = doc.createElement('span');
+                row.className = 'property-row vector-property';
+                name.className = 'property-label';
+                name.textContent = isBackground ? t('Color') : key;
+                row.append(name, input);
                 parent.append(row);
-            }else labelControl(parent,key==='videoFrameRate'?t('FPS del fondo (0 = original)'):key==='videoUpdateHz'?t('Frecuencia IBL (Hz, 0 = auto)'):isLighting&&key==='asset'?t('Imagen IBL independiente'):key,input);
+            } else {
+                let caption = key;
+                if (isBackground && key === 'type') caption = 'Tipo';
+                if (isBackground && key === 'intensity') caption = 'Intensidad';
+                if (isAtmosphere && key === 'hazeEnabled') caption = 'Bruma';
+                if (key === 'videoLoop') caption = 'Repetir';
+                if (key === 'videoFrameRate') caption = 'FPS del fondo (0 = original)';
+                if (key === 'videoUpdateHz') caption = 'Frecuencia IBL (Hz, 0 = auto)';
+                labelControl(parent, caption, input);
+            }
             if(sectionPath==='rendering.geometryLOD'&&key==='processPreset'){
                 const explanation=doc.createElement('p');
                 explanation.className='readonly';
@@ -165,14 +285,6 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 explanation.textContent=t('Auto genera LOD cuando se necesitan; baked-only utiliza solo niveles precalculados; off desactiva LOD e impostores en esta escena.');
                 parent.append(explanation);
             }
-            if(input===assetInput&&backgroundInfo&&!isLighting){
-                const kind=backgroundInfo.projection==='cube'?'Cubemap ×6':backgroundInfo.range??'HDR';
-                const info=doc.createElement('p');
-                info.className='readonly';
-                info.textContent=backgroundInfo.status==='not-required'?`${kind} ${backgroundInfo.width} × ${backgroundInfo.height} · IBL · 0 bytes background`:backgroundInfo.status==='loading'?`${kind} ${backgroundInfo.width} × ${backgroundInfo.height} · ${t('Cargando')}…`:backgroundInfo.status==='independent-sky-unavailable'?`${t('Fondo no disponible')} (${backgroundInfo.reason})`:backgroundInfo.status==='native'?`${kind} ${backgroundInfo.width} × ${backgroundInfo.height} · ${t('Resolución original')}${backgroundInfo.format==='bc6h-rgb-ufloat'?' · BC6H':''}`:`${kind} ${backgroundInfo.width} × ${backgroundInfo.height} · ${t('Fondo IBL reducido')} (${backgroundInfo.status})`;
-                parent.append(info);
-            }
-            if(input===modeInput)parent.append(note);
             if (sectionPath === 'environment.weather' && key === 'weatherPreset') {
                 const info = doc.createElement('p');
                 info.className = 'readonly';
@@ -188,7 +300,7 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 const proceduralIBL=lighting.mode==='ibl'&&(lighting.source==='procedural'||(lighting.source==='background'&&!background.asset));
                 const status=doc.createElement('p');
                 status.className='readonly';
-                status.textContent=t(background.type==='procedural'||proceduralIBL?'La atmósfera puede afectar al cielo procedural o al IBL seleccionados en background y lighting.':'Sin consumidor procedural: el haze puede afectar la geometría, pero el cielo y el IBL de imágenes y videos independientes no cambian.');
+                status.textContent=t(background.type==='procedural'||proceduralIBL?'La atmósfera puede afectar al cielo procedural o al IBL seleccionados en background y lighting.':'La bruma afecta la geometría y el fondo visible. La imagen IBL independiente se conserva.');
                 parent.append(status);
             }
             if(isAtmosphere&&key==='hazeEnabled'){
@@ -204,7 +316,7 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 parent.append(info);
             }
         }
-        if(schema.asset?.assetKind==='environmentHDR'&&cubeAuthoring){
+        if (isLighting && data.mode === 'ibl' && cubeAuthoring) {
             const toggle=doc.createElement('button');toggle.type='button';toggle.dataset.icon='image';toggle.textContent=t('Crear cubemap…');parent.append(toggle);
             const panel=doc.createElement('div');panel.hidden=true;parent.append(panel);
             const name=doc.createElement('input');name.type='text';name.value='Cubemap';labelControl(panel,t('Nombre'),name);
@@ -223,7 +335,7 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
                 save.disabled=true;
                 try{
                     const item=await cubeAuthoring.create(name.value,faces);
-                    if(item&&panel.isConnected)await change(path,isLighting?{...data,source:'asset',asset:item.id}:{...data,type:'hdr',asset:item.id});
+                    if (item && panel.isConnected) await change(path, {...data, source: 'asset', asset: item.id});
                 }finally{if(panel.isConnected)save.disabled=false;}
             };
         }
@@ -237,7 +349,9 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
         return body;
     };
     const {background,lighting,atmosphere,...environmentFields}=environment;
-    const render=group('rendering');
+    // Background is a standalone visual layer, not a rendering or IBL control.
+    section(group('background'), background, settings.environment.background, ['environment', 'background']);
+    const render = group('rendering');
     section(render,rendering,settings.rendering,['rendering']);
     const occlusion=group('Occlusion Culling',render);
     section(occlusion,sceneSettingsSchema.occlusion,settings.occlusion,['occlusion']);
@@ -248,7 +362,7 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
     hint.textContent=t('worldChunkSize en 0 hereda el proyecto. Streaming necesita una fuente de contenido. El origen flotante se aplica al jugar. originThreshold se mide en unidades de escena. El editor conserva las coordenadas originales.');
     world.append(hint);
     const env=group('environment');
-    section(env,{background,lighting,atmosphere},settings.environment,['environment']);
+    section(env, {lighting, atmosphere}, settings.environment, ['environment']);
     for(const [key,schema] of Object.entries({shadows,globalIllumination,volumetricLighting,lightmapping}))if(schema)section(group(key,env),schema,settings[key],[key]);
     section(env,environmentFields,settings.environment,['environment']);
     section(group('physics'),physics,settings.physics,['physics']);
