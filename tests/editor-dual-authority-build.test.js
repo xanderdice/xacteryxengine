@@ -16,7 +16,7 @@ import {openProjectDualSession,privateScriptRequest} from '../editor/dual-projec
 import {exportSplitBuild} from '../editor/split-build.js';
 
 async function fixture(t){
- const base=await mkdtemp(join(tmpdir(),'xactora-dual-build-'));
+ const base=await mkdtemp(join(tmpdir(),'xacteryx-dual-build-'));
  t.after(()=>rm(base,{recursive:true,force:true}));
  const world=new World(),root=world.createActant('Room');
  for(let i=0;i<12;i++)root.addChild(world.createActant('Fixture'));

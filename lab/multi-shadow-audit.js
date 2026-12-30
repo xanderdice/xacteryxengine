@@ -1,4 +1,4 @@
-import {openProjectGame} from '../build/xactora-engine.min.js';
+import {openProjectGame} from '../build/xacteryx-engine.min.js';
 import {insertNode, nodeDocument} from '../editor/public/authoring.js';
 import {proceduralSource} from './procedural-source.js';
 
@@ -132,10 +132,49 @@ export async function auditMultipleShadows() {
         // brightest pixels of the entire image.
         row.distinct=row.regions.every((a,i)=>row.regions.every((b,j)=>
             i===j||Math.hypot(a.anchor.x-b.anchor.x,a.anchor.y-b.anchor.y)>=20));
+        // Separate 13-view regression for authored manual quality and light toggles.
+        // Preserve the existing 14-view HDR comparison above.
+        const shadowManager=renderer.shadows;
+        const previousQuality={...shadowManager.qualitySettings};
+        const sun=game.engine.world.guids.get(lightIds[0]).getComponent('light');
+        const previousCascades=sun.shadowCascades;
+        const toggles=[];
+        try {
+            sun.shadowCascades=1;
+            shadowManager.configureQuality({...previousQuality,enabled:true,processPreset:'manual',maxViews:16,maxCascades:1,resolution:1024,cache:true});
+            const capture=async()=>{
+                await render();
+                return {views:renderer.stats.shadowViews,dropped:renderer.stats.shadowDroppedLights,
+                    cached:renderer.stats.shadowCachedViews,drawCalls:renderer.stats.shadowDrawCalls,
+                    mapBytes:renderer.stats.shadowMapBytes};
+            };
+            const initial=await capture();
+            const steady=await capture();
+            for(const id of lightIds){
+                const light=game.engine.world.guids.get(id).getComponent('light');
+                light.castShadows=false;
+                const off=await capture();
+                light.castShadows=true;
+                const on=await capture();
+                toggles.push({id,off,on});
+            }
+            const final=await capture();
+            row.thirteenViews={initial,steady,toggles,final,
+                passed:initial.views===13&&initial.dropped===0&&
+                    steady.views===13&&steady.cached===13&&steady.drawCalls===0&&
+                    initial.mapBytes===13*1024*1024*2&&
+                    toggles.every((t,i)=>t.off.views===(i===0?12:7)&&t.off.dropped===0&&
+                        t.on.views===13&&t.on.dropped===0&&t.on.mapBytes===initial.mapBytes)&&
+                    final.views===13&&final.cached===13&&final.drawCalls===0&&final.mapBytes===initial.mapBytes};
+        } finally {
+            sun.shadowCascades=previousCascades;
+            shadowManager.configureQuality(previousQuality);
+            for(const id of lightIds)game.engine.world.guids.get(id).getComponent('light').castShadows=true;
+        }
         row.passed=row.initialShadowViews===14&&row.initialShadowDroppedLights===0&&row.initialShadowDrawCalls>0&&
             row.cachedShadowViews===14&&row.cachedShadowDroppedLights===0&&row.cachedShadowDrawCalls===0&&
             row.cachedShadowCachedViews===14&&row.quality.maxViews===16&&
-            row.regions.length===3&&row.regions.every(region=>region.passed)&&row.distinct;
+            row.regions.length===3&&row.regions.every(region=>region.passed)&&row.distinct&&row.thirteenViews.passed;
     } catch(error){row.passed=false;row.error=String(error.stack??error);}
     finally {
         try{await game?.dispose();row.gpuTrackedBytes=game?.engine.renderer.resources.bytes??null;row.released=row.gpuTrackedBytes===0;}

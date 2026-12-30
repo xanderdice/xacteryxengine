@@ -1,3 +1,4 @@
+import {fitsTrackedBudget} from './resource-policy.js';
 import {checkedGPU} from './resources.js';
 import {CooperativeWork,adaptTransferBand} from '../core/cooperative-work.js';
 import {bc7WGSL,compressBC7,writeBC7KTX2,bc7KTX2Header,BC7_BAND_BYTES} from './bc7.js';
@@ -545,9 +546,9 @@ export class TextureManager {
         const check=()=>{
             work.check();
             if(this.closed||h.source!==source||h.texture!==old||old&&!this.handles.has(h))throw Error('Persistent texture upload cancelled');
-            if(bytes>this.budgetBytes-this.bytes+oldBytes||policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('Persistent texture exceeds budget');
+            if(bytes>this.budgetBytes-this.bytes+oldBytes||policy&&!fitsTrackedBudget(this.resources,policy))throw Error('Persistent texture exceeds budget');
         };
-        check();if(policy&&this.resources.bytes+policy.pendingLODBytes+bytes>policy.plan.trackedTarget)throw Error('Persistent texture exceeds tracked GPU budget');
+        check();if(policy&&!fitsTrackedBudget(this.resources,policy,bytes))throw Error('Persistent texture exceeds tracked GPU budget');
         let t=null,scratch=null;
         const capacity=Math.min(textureCacheRangeLimit,base.length),band={bytes:textureCacheRangeLimit/2,fast:0},stats=work.textureTransfers;
         try{
@@ -595,14 +596,14 @@ export class TextureManager {
         if(prepared){
             work.check();if(this.closed)throw Error('Texture manager disposed');
             const policy=work.engine.renderer?.resourcePolicy;
-            if(policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('Persistent texture exceeds tracked GPU budget');
+            if(policy&&!fitsTrackedBudget(this.resources,policy))throw Error('Persistent texture exceeds tracked GPU budget');
             h.texture=prepared;h.baseMip=m;h.bytes=this.sizeAt(h,m);
             this.uploadedBytes+=h.bytes;
         }else{
             try{
                 await this.uploadDisk(h,m,work);work.check();if(this.closed)throw Error('Texture manager disposed');
                 const policy=work.engine.renderer?.resourcePolicy;
-                if(h.bytes>this.budgetBytes-this.bytes||policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('Persistent texture budget changed during upload');
+                if(h.bytes>this.budgetBytes-this.bytes||policy&&!fitsTrackedBudget(this.resources,policy))throw Error('Persistent texture budget changed during upload');
             }catch(error){if(h.texture){try{await this.device.queue.onSubmittedWorkDone();}finally{this.resources.release(h.texture);}}throw error;}
         }
         this.publishCreated(h,key);this.diskEngine=work.engine;return h;
@@ -652,7 +653,7 @@ export class TextureManager {
         }
     }
     async uploadBC7ResidentBand(prepared,level,mip,offset,data,work,policy){
-        if(this.closed||policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('BC7 resident upload cancelled or over budget');
+        if(this.closed||policy&&!fitsTrackedBudget(this.resources,policy))throw Error('BC7 resident upload cancelled or over budget');
         const row=Math.ceil(level.width/4)*16,step=Math.max(1,Math.floor(BC7_KTX_WRITE_BYTES/row))*row;
         for(let start=0;start<data.byteLength;start+=step){
             const chunk=data.subarray(start,Math.min(start+step,data.byteLength));
@@ -693,7 +694,7 @@ export class TextureManager {
             const policy=work.engine.renderer?.resourcePolicy;
             const checkBudget=()=>{
                 if(!existing&&resident>this.budgetBytes-this.bytes)throw Object.assign(Error('Full-resolution BC7 exceeds texture budget; paged source required'),{code:'TEXTURE_PAGED_SOURCE_REQUIRED'});
-                if(!existing&&policy&&this.resources.bytes+policy.pendingLODBytes+resident>policy.plan.trackedTarget)throw Error('BC7 resident exceeds tracked GPU budget');
+                if(!existing&&policy&&!fitsTrackedBudget(this.resources,policy,resident))throw Error('BC7 resident exceeds tracked GPU budget');
             };
             checkBudget();
             const expectedSize=resident+Math.ceil((80+count*24+44)/16)*16,expected={size:expectedSize,format:f,width,height,count};
@@ -755,7 +756,7 @@ export class TextureManager {
                     // recoverable source; no serialization allocation is needed.
                     const cpuNeed=Math.max(decodedBytes+(decode.regions?2*Math.min(decodedBytes,RGBA_BAND_BYTES):0)+(regional?band*(existing?.source.disk?2:1):0),stream?band*2:Math.max(resident+band,cache?.write?resident+expectedSize:0));
                     if(policy&&policy.pendingDecodedBytes+cpuNeed>policy.decodedImportBudget())throw Object.assign(Error('BC7 native decode/cache exceeds CPU budget; paged source required'),{code:'TEXTURE_PAGED_SOURCE_REQUIRED'});
-                    if(policy&&this.resources.bytes+policy.pendingLODBytes+rawPeak+2*band+16>policy.plan.trackedTarget)throw Object.assign(Error('BC7 staging exceeds GPU budget; paged source required'),{code:'TEXTURE_PAGED_SOURCE_REQUIRED'});
+                    if(policy&&!fitsTrackedBudget(this.resources,policy,rawPeak+2*band+16))throw Object.assign(Error('BC7 staging exceeds GPU budget; paged source required'),{code:'TEXTURE_PAGED_SOURCE_REQUIRED'});
                     await checkedGPU(this.device,'BC7 staging allocation',()=>{
                         staging=work.run('textureBC7Allocate',()=>this.resources.texture('BC7 native mip staging',{size:[width,regional?stripeRows:height],format:rgba.name,mipLevelCount:rolling?1:count,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.RENDER_ATTACHMENT},firstRaw));
                     });
@@ -776,7 +777,7 @@ export class TextureManager {
                         }
                         if(i&&!(regional&&i===1)){
                             const l=levels[i],n=levelBytes(rgba,l.width,l.height),previous=staging;let next=null;
-                            if(policy&&this.resources.bytes+policy.pendingLODBytes+n>policy.plan.trackedTarget)throw Error('BC7 rolling mip exceeds tracked GPU budget');
+                            if(policy&&!fitsTrackedBudget(this.resources,policy,n))throw Error('BC7 rolling mip exceeds tracked GPU budget');
                             try{
                                 await this.submitBC7Mip(work,rgba.name,normal,()=>{
                                     next=this.resources.texture('BC7 native mip staging',{size:[l.width,l.height],format:rgba.name,mipLevelCount:1,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT},n);
@@ -809,7 +810,7 @@ export class TextureManager {
                             if(streamSame){if(this.closed||!this.handles.has(existing))throw Error('BC7 shared texture released during compression');const previous=existing.source,l=previous.levels[i];
                                 const equal=previous.disk?await this.readDiskRange(previous,{offset:l.offset+offset,length:data.byteLength},work,b=>bytesEqual(b,data)):bytesEqual(l.data.subarray(offset,offset+data.byteLength),data);
                                 if(!equal){
-                                    if(previous.disk||resident>this.budgetBytes-this.bytes||policy&&this.resources.bytes+policy.pendingLODBytes+resident>policy.plan.trackedTarget)throw Error('Recompressed texture differs from live source; release existing asset before replacement');
+                                    if(previous.disk||resident>this.budgetBytes-this.bytes||policy&&!fitsTrackedBudget(this.resources,policy,resident))throw Error('Recompressed texture differs from live source; release existing asset before replacement');
                                     streamSame=false;
                                 }
                             }
@@ -830,7 +831,7 @@ export class TextureManager {
                         handle=await this.createDisk(diskSource,options,key,work,prepared);prepared=null;handle.compressionRecipe=key;handle.compressionCacheHit=false;return handle;
                     }
                     same=!!existing&&(existing.source.disk?await this.equalDisk(existing.source,source,work):equal(existing.source,source));
-                    if(existing&&!same&&(existing.source.disk||resident>this.budgetBytes-this.bytes||policy&&this.resources.bytes+policy.pendingLODBytes+resident>policy.plan.trackedTarget))throw Error('Recompressed texture differs from live source; release existing asset before replacement');
+                    if(existing&&!same&&(existing.source.disk||resident>this.budgetBytes-this.bytes||policy&&!fitsTrackedBudget(this.resources,policy,resident)))throw Error('Recompressed texture differs from live source; release existing asset before replacement');
                     if(cache?.write){
                         work.reserveDecoded(expectedSize);
                         {
@@ -855,7 +856,7 @@ export class TextureManager {
                     existing.compressionCacheHit=false;
                     return existing;
                 }
-                if(existing&&(resident>this.budgetBytes-this.bytes||policy&&this.resources.bytes+policy.pendingLODBytes+resident>policy.plan.trackedTarget))throw Error('Recompressed texture differs and replacement exceeds budget');
+                if(existing&&(resident>this.budgetBytes-this.bytes||policy&&!fitsTrackedBudget(this.resources,policy,resident)))throw Error('Recompressed texture differs and replacement exceeds budget');
                 checkBudget();
                 await checkedGPU(this.device,'BC7 upload validation',()=>{
                     this._create(source,options,key,true,work,staged);
@@ -864,7 +865,7 @@ export class TextureManager {
                 work.check();if(this.closed)throw Error('Texture manager disposed');
                 const candidate=staged.handle;
                 if(staged.newHandle){
-                    if(candidate.bytes>this.budgetBytes-this.bytes||policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('BC7 budget changed during upload');
+                    if(candidate.bytes>this.budgetBytes-this.bytes||policy&&!fitsTrackedBudget(this.resources,policy))throw Error('BC7 budget changed during upload');
                     this.publishCreated(candidate,key);
                 }else{
                     if(!this.handles.has(candidate))throw Error('BC7 shared texture released during upload');
@@ -898,7 +899,7 @@ export class TextureManager {
         try{
             if(mip1){
                 const n=levelBytes(format,mip1.width,mip1.height),scratchBytes=raw/4;
-                if(policy&&this.resources.bytes+policy.pendingLODBytes+n+scratchBytes>policy.plan.trackedTarget)throw Error('BC7 regional mip exceeds tracked GPU budget');
+                if(policy&&!fitsTrackedBudget(this.resources,policy,n+scratchBytes))throw Error('BC7 regional mip exceeds tracked GPU budget');
                 await checkedGPU(this.device,'BC7 regional mip allocation',()=>work.run('textureBC7Allocate',()=>{
                     next=this.resources.texture('BC7 native mip staging',{size:[mip1.width,mip1.height],format:format.name,mipLevelCount:1,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.RENDER_ATTACHMENT},n);
                     half=this.resources.texture('BC7 native mip staging',{size:[mip1.width,stripeRows/2],format:format.name,mipLevelCount:1,usage:GPUTextureUsage.COPY_SRC|GPUTextureUsage.RENDER_ATTACHMENT},scratchBytes);
@@ -1000,7 +1001,7 @@ export class TextureManager {
         const check=()=>{work.check();if(this.closed||restore&&(!this.handles.has(h)||h.texture!==old))throw Error('Texture residency changed during decode');};
         const plan=()=>{
             const m=this.choose(h,requested,this.budgetBytes-this.bytes+oldBytes),resident=this.sizeAt(h,m),staging=m?levels.slice(0,m+1).reduce((n,l)=>n+levelBytes(f,l.width,l.height),0):0;
-            if(policy&&this.resources.bytes+policy.pendingLODBytes+resident+staging>policy.plan.trackedTarget)throw Object.assign(Error('Texture native staging exceeds tracked GPU budget; paged source required'),{code:'TEXTURE_PAGED_SOURCE_REQUIRED'});
+            if(policy&&!fitsTrackedBudget(this.resources,policy,resident+staging))throw Object.assign(Error('Texture native staging exceeds tracked GPU budget; paged source required'),{code:'TEXTURE_PAGED_SOURCE_REQUIRED'});
             return {m,resident,staging};
         };
         check();const admission=plan();if(restore&&admission.m>=oldMip)return oldMip;
@@ -1107,7 +1108,7 @@ export class TextureManager {
         if(h.source.encoded||h.source.disk){
             if(!copyable||!old||m<oldMip)throw Error('Recoverable mip requires setMipAsync');
             const policy=(h.source.disk?this.diskEngine:this.encodedEngine)?.renderer?.resourcePolicy;
-            if(policy&&this.resources.bytes+policy.pendingLODBytes+bytes>policy.plan.trackedTarget)throw Error('Texture mip replacement exceeds tracked GPU budget');
+            if(policy&&!fitsTrackedBudget(this.resources,policy,bytes))throw Error('Texture mip replacement exceeds tracked GPU budget');
         }
         if(levels.some((l,i)=>l.archived&&!(copyable&&old&&(old.usage&GPUTextureUsage.COPY_SRC)&&m+i>=oldMip)))throw Error('Mip CPU archivado; usar setMipAsync');
         const t=this.resources.texture('material texture '+f.name,{size:[base.width,base.height],format:f.name,mipLevelCount:levels.length,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|(copyable?GPUTextureUsage.COPY_SRC:0)},bytes);

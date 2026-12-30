@@ -153,19 +153,50 @@ export class SkinningManager{
      return level;
  }
  // Logical meshes opt in to exact pose sharing. GPU outputs belong to slots, not actors.
- createMesh(asset,actor,morphState=null,{sharePose=false}={}){const r=this.r;if(!this.assets.has(asset)||actor?.world!==r.world||actor.destroyed||actor.getComponent('animator')?.skeleton!==asset.skeleton)throw Error('Skin needs compatible animator');if(!!asset.morph!==!!morphState||morphState&&morphState.defaults.length!==asset.morph.targetCount)throw Error('Skin needs compatible morph state');let actorMeshes=this.byActor.get(actor);if(!actorMeshes)this.byActor.set(actor,actorMeshes=new Set());for(const m of actorMeshes)if(m.skinAsset===asset&&m.morphState===morphState&&!!m.sharePose===!!sharePose)return m;
- const m=this.descriptor(asset,actor,morphState);
- if(sharePose){
-     m.sharePose=true;
-     m.slot=null;
-     for(const k of ['vertex','palette','morphWeights','lastPose','lastWeights','radius']){
-         delete m[k];
-         Object.defineProperty(m,k,{get:()=>m.slot?.[k]??(k==='radius'?asset.radius:undefined)});
+ createMesh(asset, actor, morphState = null, {sharePose = false} = {}) {
+     const renderer = this.r;
+     if (!this.assets.has(asset) || actor?.world !== renderer.world || actor.destroyed ||
+         actor.getComponent('animator')?.skeleton !== asset.skeleton) {
+         throw Error('Skin needs compatible animator');
      }
-     this.shared.add(m);
- }else this.allocateOutput(m);
- // A newly attached mesh invalidates any closed-world compact dependency plan.
- actor.getComponent('animator')._skinJointPlan=null;asset.refs++;actorMeshes.add(m);this.meshes.add(m);r.meshes.add(m);r.world.touch();return m;}
+     if (!!asset.morph !== !!morphState ||
+         morphState && morphState.defaults.length !== asset.morph.targetCount) {
+         throw Error('Skin needs compatible morph state');
+     }
+     let actorMeshes = this.byActor.get(actor);
+     if (!actorMeshes) {
+         actorMeshes = new Set();
+         this.byActor.set(actor, actorMeshes);
+     }
+     for (const mesh of actorMeshes) {
+         if (mesh.skinAsset === asset && mesh.morphState === morphState &&
+             !!mesh.sharePose === !!sharePose) {
+             return mesh;
+         }
+     }
+     const mesh = this.descriptor(asset, actor, morphState);
+     if (sharePose) {
+         mesh.sharePose = true;
+         mesh.slot = null;
+         for (const key of ['vertex', 'palette', 'morphWeights', 'lastPose', 'lastWeights', 'radius']) {
+             delete mesh[key];
+             Object.defineProperty(mesh, key, {
+                 get: () => mesh.slot?.[key] ?? (key === 'radius' ? asset.radius : undefined)
+             });
+         }
+         this.shared.add(mesh);
+     } else {
+         this.allocateOutput(mesh);
+     }
+     // A newly attached mesh invalidates any closed-world compact dependency plan.
+     actor.getComponent('animator')._skinJointPlan = null;
+     asset.refs++;
+     actorMeshes.add(mesh);
+     this.meshes.add(mesh);
+     renderer.meshes.add(mesh);
+     renderer.world.touch();
+     return mesh;
+ }
  // An explicitly remote actor must not run a second Animator. The producer
  // and caller bind the same rig identity; the snapshot buffer can be returned
  // to the worker immediately after publishing because we own this small copy.
@@ -231,34 +262,9 @@ export class SkinningManager{
  // Prefer a previous slot for each group, so synchronized animation keeps its batch and buffers.
  // Bounds are evaluated from the CURRENT pose and morph weights, never a stale GPU output.
  // A mesh used by several render components is retained if any use needs it.
- resolveShared(camera=null,visibility=null){
-  const lodStats=this.lodStats={skinLODLevels:[0,0,0,0],skinLODBaseTriangles:0,skinLODSelectedTriangles:0,skinLODAssetBytes:this.lodAssetBytes,skinCullingCandidates:0,skinCulledMeshes:0,skinCulledBaseVertices:0,skinShadowOnlyMeshes:0,skinMorphLODMeshes:0,skinCPUEarlyRejected:0,skinWallRejected:0,skinWallOccluders:0};
-  if(!this.meshes.size)return false;
-  const r=this.r,groups=new Map(),used=new Set(),itemsByMesh=new Map(),bounds=new Map(),thresholdCache=new Map(),active=new Set();let changed=false;
-  const geometryLOD=this.lodAssetBytes&&this.lodEnabled&&r.lod?.enabled!==false;
-  const morphLOD=this.morphAssetCount&&this.morphLODEnabled&&r.lod?.mode!=='manual';
-  const cam=geometryLOD||morphLOD?skinLODCamera(camera,r.height):null;
-  const main=visibility?.main,wallCam=main&&this.boxOcclusionEnabled&&r.occlusion?.enabled?(cam??skinLODCamera(camera,r.height)):null,wallCones=[],shadowPlanes=main?(visibility.shadows??[]).map(v=>frustumPlanes(v.vp)):[];
-  if(!main&&!this.shared.size){for(const m of this.meshes)if(m.culled){m.culled=false;changed=true;}return changed;}
-  for(const c of r.world.query('render')){
-   if(wallCam&&wallCones.length<8&&c.mesh?.solidBox&&(!r.renderFilter||r.renderFilter(c.actant))&&r.meshes.has(c.mesh)&&r.materials.has(c.material)&&depthSourceEnabled(r,c)&&canOcclude(c)){
-       const mat=(c.mesh.skinRoot??c.actant).transform.update();
-       if(skinSphereVisible(main,mat,skinWorldScale(mat)*c.mesh.radius)){
-           const cone=boxOcclusionCone(mat,[wallCam.x,wallCam.y,wallCam.z],main,wallCam.scale);
-           if(cone)wallCones.push(cone);
-       }
-   }
-   if(!this.meshes.has(c.mesh)||!r.materials.has(c.material))continue;
-   if(!main&&!c.mesh.sharePose)continue;
-   let items=itemsByMesh.get(c.mesh);if(!items)itemsByMesh.set(c.mesh,items=[]);items.push(c);
-  }
-  lodStats.skinWallOccluders=wallCones.length;
-  for(const [m,items] of itemsByMesh){
-   const base=m.skinAsset,c=m.skinActor.getComponent('animator');if(c?.enabled&&c.skeleton!==base.skeleton)throw Error('Skin skeleton changed');
-   const weights=m.morphState?.sample(c?.enabled?c.clip:null,r.animation?.getSampleTime(m.skinActor)??0,r.animation?.getBlendSample?.(m.skinActor));
-   // Only render-only animators are deferred. A conservative clip-wide
-   // envelope rejects all users of this mesh before any matrix evaluation, including a proven opaque box occlusion.
-   const blend=r.animation?.getBlendSample?.(m.skinActor);
+ // An early cull must use the clip-wide envelope, not the current pose.
+ #isDeferredSkinCulled(m, items, base, c, weights, blend, main, wallCones, shadowPlanes, lodStats) {
+     const r = this.r;
    if(main&&r.animation?.isDeferred?.(m.skinActor)&&items.every(item=>{
        const mat=(item.mesh.skinRoot??item.actant).transform.update();
        return !skinSphereVisible(main,mat,0)||(wallCones.length&&sphereOccludedByBoxCones(wallCones,mat,0));
@@ -305,10 +311,45 @@ export class SkinningManager{
          lodStats.skinCulledBaseVertices+=base.vertexCount;
          lodStats.skinCPUEarlyRejected++;
          if(wallRejected)lodStats.skinWallRejected++;
-         if(!m.culled){m.culled=true;changed=true;}
-         continue;
+         return true;
      }
     }
+   }
+     return false;
+ }
+ resolveShared(camera=null,visibility=null){
+  const lodStats=this.lodStats={skinLODLevels:[0,0,0,0],skinLODBaseTriangles:0,skinLODSelectedTriangles:0,skinLODAssetBytes:this.lodAssetBytes,skinCullingCandidates:0,skinCulledMeshes:0,skinCulledBaseVertices:0,skinShadowOnlyMeshes:0,skinMorphLODMeshes:0,skinCPUEarlyRejected:0,skinWallRejected:0,skinWallOccluders:0};
+  if(!this.meshes.size)return false;
+  const r=this.r,groups=new Map(),used=new Set(),itemsByMesh=new Map(),bounds=new Map(),thresholdCache=new Map(),active=new Set();let changed=false;
+  const geometryLOD=this.lodAssetBytes&&this.lodEnabled&&r.lod?.enabled!==false;
+  const morphLOD=this.morphAssetCount&&this.morphLODEnabled&&r.lod?.mode!=='manual';
+  const cam=geometryLOD||morphLOD?skinLODCamera(camera,r.height):null;
+  const main=visibility?.main,wallCam=main&&this.boxOcclusionEnabled&&r.occlusion?.enabled?(cam??skinLODCamera(camera,r.height)):null,wallCones=[],shadowPlanes=main?(visibility.shadows??[]).map(v=>frustumPlanes(v.vp)):[];
+  if(!main&&!this.shared.size){for(const m of this.meshes)if(m.culled){m.culled=false;changed=true;}return changed;}
+  for(const c of r.world.query('render')){
+   if(wallCam&&wallCones.length<8&&c.mesh?.solidBox&&(!r.renderFilter||r.renderFilter(c.actant))&&r.meshes.has(c.mesh)&&r.materials.has(c.material)&&depthSourceEnabled(r,c)&&canOcclude(c)){
+       const mat=(c.mesh.skinRoot??c.actant).transform.update();
+       if(skinSphereVisible(main,mat,skinWorldScale(mat)*c.mesh.radius)){
+           const cone=boxOcclusionCone(mat,[wallCam.x,wallCam.y,wallCam.z],main,wallCam.scale);
+           if(cone)wallCones.push(cone);
+       }
+   }
+   if(!this.meshes.has(c.mesh)||!r.materials.has(c.material))continue;
+   if(!main&&!c.mesh.sharePose)continue;
+   let items=itemsByMesh.get(c.mesh);if(!items)itemsByMesh.set(c.mesh,items=[]);items.push(c);
+  }
+  lodStats.skinWallOccluders=wallCones.length;
+  for(const [m,items] of itemsByMesh){
+   const base=m.skinAsset,c=m.skinActor.getComponent('animator');if(c?.enabled&&c.skeleton!==base.skeleton)throw Error('Skin skeleton changed');
+   const weights=m.morphState?.sample(c?.enabled?c.clip:null,r.animation?.getSampleTime(m.skinActor)??0,r.animation?.getBlendSample?.(m.skinActor));
+   // Reject only when the deferred clip envelope proves every use invisible.
+   const blend = r.animation?.getBlendSample?.(m.skinActor);
+   if (this.#isDeferredSkinCulled(m, items, base, c, weights, blend, main, wallCones, shadowPlanes, lodStats)) {
+       if (!m.culled) {
+           m.culled = true;
+           changed = true;
+       }
+       continue;
    }
    const pose=this.poseFor(m),rawKey=weights?weights.join(','):'';let key=rawKey;
    const allowLOD=!!(cam&&m.sharePose&&(geometryLOD&&base.levels?.length||main&&morphLOD&&weights)&&!items.some(c=>c.lod===false||c.occluder===true));
@@ -406,7 +447,10 @@ export class SkinningManager{
      return true;
  }
  prune(){for(const m of this.meshes)if(m.skinActor.destroyed)this.releaseMesh(m);}
- prepare(){const r=this.r;this.pending.length=0;if(!this.assets.size&&!this.meshes.size){
+ prepare(){
+     const r = this.r;
+     this.pending.length = 0;
+     if (!this.assets.size && !this.meshes.size) {
      if(this.stats.skinBytes)this.stats={skinMeshes:0,skinDispatches:0,skinVertices:0,skinUploadBytes:0,skinPaletteBytes:0,skinFullPaletteEquivalentBytes:0,skinPaletteUploadBytes:0,skinFullPaletteUploadEquivalentBytes:0,skinBytes:0,morphMeshes:0,morphBytes:0,skinSharedActors:0,skinSharedSlots:0,skinSharedOutputBytes:0,skinSharedIndependentBytes:0,skinMorphLODDispatches:0,skinMorphLODSkippedEntries:0,...this.lodStats};
      return;
  }let upload=0,paletteUpload=0,fullPaletteUpload=0,vertices=0,morphLODDispatches=0,morphLODSkippedEntries=0;const seen=new Set();for(const b of r.batches.values()){

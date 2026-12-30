@@ -6,7 +6,7 @@ import {join,win32} from 'node:path';
 import {inspectProductFixtures,fixturesForFailure,withExternalProductFixtures,productFixtureDirectory} from '../tools/product-fixtures.js';
 
 test('fixture preflight groups missing GLBs by path and dependent tests without suppressing tests',async()=>{
-    const root=await mkdtemp(join(tmpdir(),'xactora-fixtures-'));
+    const root=await mkdtemp(join(tmpdir(),'xacteryx-fixtures-'));
     try{
         await mkdir(join(root,'tests'));
         const ref="new " + "URL('../assets/robot.glb',import.meta.url)";
@@ -41,8 +41,8 @@ test('fixture reports use portable paths and exact test attribution',()=>{
 
 
 test('external GLB fixtures are temporary, preserve existing files and clean up after failures',async()=>{
-    const root=await mkdtemp(join(tmpdir(),'xactora-external-fixtures-'));
-    const external=await mkdtemp(join(tmpdir(),'xactora-external-source-'));
+    const root=await mkdtemp(join(tmpdir(),'xacteryx-external-fixtures-'));
+    const external=await mkdtemp(join(tmpdir(),'xacteryx-external-source-'));
     try{
         await mkdir(join(root,'tests'));
         await mkdir(join(external,'assets'));
@@ -69,8 +69,8 @@ test('external GLB fixtures are temporary, preserve existing files and clean up 
 
 
 test('modified temporary fixtures are preserved instead of deleted',async()=>{
-    const root=await mkdtemp(join(tmpdir(),'xactora-modified-fixtures-'));
-    const external=await mkdtemp(join(tmpdir(),'xactora-modified-source-'));
+    const root=await mkdtemp(join(tmpdir(),'xacteryx-modified-fixtures-'));
+    const external=await mkdtemp(join(tmpdir(),'xacteryx-modified-source-'));
     try{
         await mkdir(join(root,'tests'));
         await mkdir(join(external,'assets'));
@@ -88,13 +88,13 @@ test('modified temporary fixtures are preserved instead of deleted',async()=>{
 });
 
 test('default fixture directory is a sibling of the source distribution',()=>{
-    const root=join(tmpdir(),'xactora-fixture-root','xactora-engine-0.10.127');
-    const configured=process.env.XACTORA_TEST_ASSETS;
+    const root=join(tmpdir(),'xacteryx-fixture-root','xacteryx-engine-0.10.127');
+    const configured=process.env.XACTORYX_TEST_ASSETS;
     try{
-        delete process.env.XACTORA_TEST_ASSETS;
-        assert.equal(productFixtureDirectory(root),join(tmpdir(),'xactora-fixture-root','xactora-test-assets'));
+        delete process.env.XACTORYX_TEST_ASSETS;
+        assert.equal(productFixtureDirectory(root),join(tmpdir(),'xacteryx-fixture-root','xacteryx-test-assets'));
     }finally{
-        if(configured===undefined)delete process.env.XACTORA_TEST_ASSETS;
-        else process.env.XACTORA_TEST_ASSETS=configured;
+        if(configured===undefined)delete process.env.XACTORYX_TEST_ASSETS;
+        else process.env.XACTORYX_TEST_ASSETS=configured;
     }
 });

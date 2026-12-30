@@ -1,11 +1,11 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
 import {editorStyles} from './editor-styles.js';
 import {configureViewportLayout,geometryStatDisplay} from '../editor/public/visual-tools.js';
-const {openProjectGame}=__xactoraModule('src/assets/project-game.js');
+const {openProjectGame}=__xacteryxModule('src/assets/project-game.js');
 import {nodeDocument,insertNode} from '../editor/public/authoring.js';
 import {proceduralSource} from './procedural-source.js';
-const {releaseStaticMesh}=__xactoraModule('src/gpu/resources.js');
-const {transitionDepth,LOD_COLORS}=__xactoraModule('src/renderer/lod-policy.js');
+const {releaseStaticMesh}=__xacteryxModule('src/gpu/resources.js');
+const {transitionDepth,LOD_COLORS}=__xacteryxModule('src/renderer/lod-policy.js');
 
 // Exercise the actual editor stylesheet in a separate layout; never resize
 // the operator's scene or change its settings.

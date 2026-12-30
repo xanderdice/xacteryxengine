@@ -6,9 +6,9 @@ import {fileURLToPath} from 'node:url';
 import {buildFingerprint} from './build-fingerprint.js';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
-const runtime=resolve(root,'build/xactora-engine.min.js');
+const runtime=resolve(root,'build/xacteryx-engine.min.js');
 const editor=resolve(root,'build/editor.html');
-const signature=`// Xactora Engine — generated; do not edit.\n// Xactora source SHA256: ${buildFingerprint(root)}\n`;
+const signature=`// Xacteryx Engine — generated; do not edit.\n// Xacteryx source SHA256: ${buildFingerprint(root)}\n`;
 
 function validFile(path){
     try{return statSync(path).isFile();}catch{return false;}

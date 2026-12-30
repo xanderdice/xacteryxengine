@@ -71,7 +71,7 @@ test('video GUID, streamed import and authenticated byte ranges, standalone expo
  const wrong=structuredClone(doc);wrong.settings.environment.background.type='hdr';await assert.rejects(call('sceneSave',{name:'Main.json',document:wrong}),/type mismatch/);
  const result=await call('projectBuild',{trustedScripts:true});
  assert.ok((await stat(join(result.path,'run.bat'))).isFile());
- const manifest=JSON.parse((await readFile(join(result.path,'index.html'),'utf8')).match(/window\.__XACTORA_CONFIG__=(.*);<\/script>/)?.[1]??'null');assert.equal(manifest.assets[item.id],'Sky.webm');assert.deepEqual(await readFile(join(result.path,'assets','Sky.webm')),bytes);
+ const manifest=JSON.parse((await readFile(join(result.path,'index.html'),'utf8')).match(/window\.__XACTORYX_CONFIG__=(.*);<\/script>/)?.[1]??'null');assert.equal(manifest.assets[item.id],'Sky.webm');assert.deepEqual(await readFile(join(result.path,'assets','Sky.webm')),bytes);
  const saved=JSON.parse(await readFile(join(result.path,'assets','scenes','Main.json')));assert.equal(saved.settings.environment.background.type,'video');assert.equal(saved.settings.environment.background.videoLoop,false);assert.equal(saved.settings.environment.background.videoUpdateHz,2);await assert.rejects(stat(join(result.path,'editor')),{code:'ENOENT'});
  const hdr=constantHDR();
  const light=await call('assetImport',{name:'Light.hdr',base64:hdr.toString('base64')});
@@ -79,7 +79,7 @@ test('video GUID, streamed import and authenticated byte ranges, standalone expo
  await call('sceneSave',{name:'Main.json',document:hybrid});
  const invalid=structuredClone(hybrid);invalid.settings.environment.lighting.asset=item.id;await assert.rejects(call('sceneSave',{name:'Main.json',document:invalid}),/static/);
  const exported=await call('projectBuild',{trustedScripts:true});
- const hybridManifest=JSON.parse((await readFile(join(exported.path,'index.html'),'utf8')).match(/window\.__XACTORA_CONFIG__=(.*);<\/script>/)?.[1]??'null');assert.equal(hybridManifest.assets[light.id],'Light.hdr');assert.equal(hybridManifest.assets[item.id],'Sky.webm');
+ const hybridManifest=JSON.parse((await readFile(join(exported.path,'index.html'),'utf8')).match(/window\.__XACTORYX_CONFIG__=(.*);<\/script>/)?.[1]??'null');assert.equal(hybridManifest.assets[light.id],'Light.hdr');assert.equal(hybridManifest.assets[item.id],'Sky.webm');
  assert.deepEqual(await readFile(join(exported.path,'assets','Light.hdr')),hdr);assert.deepEqual(await readFile(join(exported.path,'assets','Sky.webm')),bytes);
 });
 

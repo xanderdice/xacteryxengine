@@ -371,17 +371,17 @@ export function renderSceneSettings(form,info,settings,change,listHDR,background
 const resolutionChoices=['auto','360x640','640x360','720x1280','1280x720'];
 // Shared runtime schema, same native controls as scene settings.
 export function renderProjectRuntimeSettings(form,settings,change){
- const doc=form.ownerDocument;
- for(const [name,fields] of Object.entries(runtimeSettingsSchema)){
-  const body=componentSection(form,name,true),icon=doc.createElement('span');
-  icon.dataset.icon=name==='runtime'?'play':'settings';
-  icon.setAttribute('aria-hidden','true');
-  body.previousElementSibling.prepend(icon);
-  for(const [key,d] of Object.entries(fields)){
-   const nativeValue=runtimeFieldValue(settings,key),value=key==='resolution'?nativeValue?.join('x')??'auto':nativeValue;
-   const choices=key==='resolution'?(resolutionChoices.includes(value)?resolutionChoices:[...resolutionChoices,value]):d.options;
-   const input=choices?selectControl(doc,choices.map(v=>[String(v),String(v)]),String(value)):doc.createElement('input');
-   if(!choices){
+    const doc=form.ownerDocument;
+    for(const [name,fields] of Object.entries(runtimeSettingsSchema)){
+        const body=componentSection(form,name,true),icon=doc.createElement('span');
+        icon.dataset.icon=name==='runtime'?'play':'settings';
+        icon.setAttribute('aria-hidden','true');
+        body.previousElementSibling.prepend(icon);
+        for(const [key,d] of Object.entries(fields)){
+            const nativeValue=runtimeFieldValue(settings,key),value=key==='resolution'?nativeValue?.join('x')??'auto':nativeValue;
+            const choices=key==='resolution'?(resolutionChoices.includes(value)?resolutionChoices:[...resolutionChoices,value]):d.options;
+            const input=choices?selectControl(doc,choices.map(v=>[String(v),String(v)]),String(value)):doc.createElement('input');
+            if(!choices){
        input.type=typeof value==='boolean'?'checkbox':'number';
        if(input.type==='checkbox')input.checked=value;else{
            input.min=d.min;
@@ -390,34 +390,34 @@ export function renderProjectRuntimeSettings(form,settings,change){
            input.value=value;
            input.required=true;
        }
-   }
-   input.dataset.projectSetting=key;labelControl(body,key,input);
-   if(key==='runtimePolicy'){
-    const info=doc.createElement('p');info.className='readonly';
-    info.textContent=t('continuity conserva el tiempo ante retrasos breves. best-effort limita el trabajo y puede descartar tiempo. Se aplica al abrir el juego.');
-    body.append(info);
-   }
-   if(key==='resolutionScale'){
-    const presets=doc.createElement('datalist');presets.id='projectResolutionScalePresets';
-    for(const [scale,label] of [[1,t('100% · nativa')],[.85,'85%'],[.75,'75%'],[Math.SQRT1_2,t('70,71% · mitad de píxeles')],[2/3,'66,67%'],[.5,t('50% · cuarto de píxeles')],[.25,'25%']]){
+            }
+            input.dataset.projectSetting=key;labelControl(body,key,input);
+            if(key==='runtimePolicy'){
+                const info=doc.createElement('p');info.className='readonly';
+                info.textContent=t('continuity conserva el tiempo ante retrasos breves. best-effort limita el trabajo y puede descartar tiempo. Se aplica al abrir el juego.');
+                body.append(info);
+            }
+            if(key==='resolutionScale'){
+                const presets=doc.createElement('datalist');presets.id='projectResolutionScalePresets';
+                for(const [scale,label] of [[1,t('100% · nativa')],[.85,'85%'],[.75,'75%'],[Math.SQRT1_2,t('70,71% · mitad de píxeles')],[2/3,'66,67%'],[.5,t('50% · cuarto de píxeles')],[.25,'25%']]){
         const option=doc.createElement('option');
         option.value=scale;
         option.label=label;
         presets.append(option);
-    }
-    input.setAttribute('list',presets.id);body.append(presets);
-    const info=doc.createElement('p');
-    info.className='readonly';
-    info.textContent=t('Escala interna del proyecto (0.25–1). 0.70710678 = mitad de píxeles; 0.5 = cuarto de píxeles. La salida no cambia. La calidad adaptativa puede reducirla más. El editor y el juego comparten esta configuración. El método depende del AA de escena y del presupuesto.');
-    body.append(info);
-   }
-   input.onchange=()=>{
+                }
+                input.setAttribute('list',presets.id);body.append(presets);
+                const info=doc.createElement('p');
+                info.className='readonly';
+                info.textContent=t('Escala interna del proyecto (0.25–1). 0.70710678 = mitad de píxeles; 0.5 = cuarto de píxeles. La salida no cambia. La calidad adaptativa puede reducirla más. El editor y el juego comparten esta configuración. El método depende del AA de escena y del presupuesto.');
+                body.append(info);
+            }
+            input.onchange=()=>{
        if(!input.checkValidity())return;
        const v=key==='resolution'?(input.value==='auto'?null:input.value.split('x').map(Number)):typeof value==='boolean'?input.checked:typeof value==='number'?Number(input.value):input.value;
        change(key,v);
-   };
-  }
- }
+            };
+        }
+    }
 }
 
 // On-demand XZ inspection. The scene remains untouched and the diagram

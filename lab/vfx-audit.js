@@ -1,8 +1,8 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-const {openProjectGame}=__xactoraModule('src/assets/project-game.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+const {openProjectGame}=__xacteryxModule('src/assets/project-game.js');
 import {proceduralSource} from './procedural-source.js';
-const {PARTICLE_BYTES}=__xactoraModule('src/renderer/particles.js');
-const {vfxPresetNames}=__xactoraModule('src/renderer/particle-settings.js');
+const {PARTICLE_BYTES}=__xacteryxModule('src/renderer/particles.js');
+const {vfxPresetNames}=__xacteryxModule('src/renderer/particle-settings.js');
 // Real shader compilation and raster output, not a visual realism score.
 export async function auditVFX(){
  const canvas=document.createElement('canvas');canvas.style.cssText='width:480px;height:270px;display:block';document.body.append(canvas);

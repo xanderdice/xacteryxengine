@@ -1,10 +1,10 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
 import {EffectsEditor} from '../editor/public/effects-editor.js';
-const {volumePresetNames,volumeDefaultPreset}=__xactoraModule('src/renderer/volume-settings.js');
-const {vfxPresetNames}=__xactoraModule('src/renderer/particle-settings.js');
-const {PARTICLE_BYTES}=__xactoraModule('src/renderer/particles.js');
-const {viewAngles}=__xactoraModule('src/core/camera.js');
-const {openProjectGame}=__xactoraModule('src/assets/project-game.js');
+const {volumePresetNames,volumeDefaultPreset}=__xacteryxModule('src/renderer/volume-settings.js');
+const {vfxPresetNames}=__xacteryxModule('src/renderer/particle-settings.js');
+const {PARTICLE_BYTES}=__xacteryxModule('src/renderer/particles.js');
+const {viewAngles}=__xacteryxModule('src/core/camera.js');
+const {openProjectGame}=__xacteryxModule('src/assets/project-game.js');
 import {proceduralSource} from './procedural-source.js';
 
 // Real workspace markup, Worker transactions and captured native shader output.

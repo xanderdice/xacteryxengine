@@ -1,6 +1,6 @@
 {
-  "name": "xactora-engine",
-  "version": "0.10.180",
+  "name": "xacteryx-engine",
+  "version": "0.10.195",
   "private": true,
   "type": "module",
   "scripts": {

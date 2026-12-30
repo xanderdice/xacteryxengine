@@ -36,14 +36,14 @@ test('shadow manager allocates on demand, caches, invalidates and releases maps;
     const pipeline={getBindGroupLayout:()=>({})};const r={device,resources:new Resources(device),batches:new Map(),pipeline,shadowPipeline:pipeline,compute:pipeline};const sh=new ShadowManager(r);sh.resolution=512;sh.maxViews=8;
     const sun={actant:{id:1},type:'directional',castShadows:true};const point={actant:{id:2},type:'point',range:8,castShadows:true};const spot={actant:{id:3},type:'spot',range:10,castShadows:true};
     function plan(rev){sh.begin([0,0,0],100);assert.equal(sh.register(sun,[0,0,0],[0,-1,0]),1);assert.equal(sh.register(point,[0,2,0],[0,-1,0]),2);assert.equal(sh.register(spot,[0,5,0],[0,-1,0]),8);assert.equal(sh.register(spot,[0,5,0],[0,-1,0]),0);sh.prepare(rev);}
-    plan(1);assert.equal(sh.views.length,8);assert.equal(sh.stats().shadowMapBytes,8*512*512*4);assert.equal(sh.dropped,1);assert.equal(sh.cached,0);
+    plan(1);assert.equal(sh.views.length,8);assert.equal(sh.stats().shadowMapBytes,8*512*512*2);assert.equal(sh.dropped,1);assert.equal(sh.cached,0);
     const enc={beginRenderPass:()=>({setPipeline(){},end(){}})};
     // A completed command buffer can be discarded before queue.submit.
     sh.render(enc);assert.ok(sh.views.every(v=>!v.valid));plan(1);assert.equal(sh.cached,0);
     sh.render(enc);sh.submitted();plan(1);assert.equal(sh.cached,8);plan(2);assert.equal(sh.cached,0);
     // The same failure after a previously valid frame must invalidate the new revision.
     sh.render(enc);plan(2);assert.equal(sh.cached,0);sh.render(enc);sh.submitted();plan(2);assert.equal(sh.cached,8);
-    const old=sh.texture;sh.enabled=false;sh.begin([0,0,0],100);assert.equal(sh.register(sun,[0,0,0],[0,-1,0]),0);sh.prepare(2);assert.equal(sh.views.length,0);assert.equal(sh.stats().shadowMapBytes,4);assert.ok(old.dead);r.resources.dispose();assert.equal(r.resources.bytes,0);
+    const old=sh.texture;sh.enabled=false;sh.begin([0,0,0],100);assert.equal(sh.register(sun,[0,0,0],[0,-1,0]),0);sh.prepare(2);assert.equal(sh.views.length,0);assert.equal(sh.stats().shadowMapBytes,2);assert.ok(old.dead);r.resources.dispose();assert.equal(r.resources.bytes,0);
 });
 
 test('Opaque shadow groups reuse live impostor policy and rebind to rigid fallback after removal',()=>{
@@ -100,7 +100,7 @@ test('City initial shadow fixture uses one spot plus selected 1/2/3 solar cascad
   assert.equal(sh.register(sun,[0,0,0],[-.4,-.9,-.2]),1);
   assert.equal(sh.register(point,[0,3,0],[0,-1,0]),0);
   assert.equal(sh.register(spot,[5,7,3],[-.55,-1,-.3]),n+1);
-  sh.prepare(1);const stats=sh.stats();assert.equal(stats.shadowCascades,n);assert.equal(stats.shadowViews,n+1);assert.equal(stats.shadowMapBytes,(n+1)*1024*1024*4);
+  sh.prepare(1);const stats=sh.stats();assert.equal(stats.shadowCascades,n);assert.equal(stats.shadowViews,n+1);assert.equal(stats.shadowMapBytes,(n+1)*1024*1024*2);
  }
  r.resources.dispose();assert.equal(r.resources.bytes,0);
 });
@@ -323,4 +323,40 @@ test('static light shadow views cache while dynamic mobility refreshes depth',()
     assert.equal(frame().shadowCachedViews,1);
     r.resources.dispose();
     assert.equal(r.resources.bytes,0);
+});
+
+test('13 shadow views: Sun and two point lights retain slots, cache and release tracked depth memory across toggles',()=>{
+ globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4,INDIRECT:8};
+ globalThis.GPUTextureUsage={RENDER_ATTACHMENT:1,TEXTURE_BINDING:2};
+ const textureDescriptors=[];
+ const resource=()=>({destroy(){this.dead=true;},createView(){return {};}});
+ const device={limits:{maxTextureDimension2D:4096,maxTextureArrayLayers:256},createBuffer:resource,createTexture:d=>{textureDescriptors.push(d);return resource();},createSampler:()=>({}),createBindGroup:()=>({}),queue:{writeBuffer(){}}};
+ const pipeline={getBindGroupLayout:()=>({})};
+ const r={device,resources:new Resources(device),batches:new Map(),pipeline,shadowPipeline:pipeline,compute:pipeline};
+ const sh=new ShadowManager(r);sh.resolution=512;sh.maxViews=16;sh.cache=true;
+ const lights=[{actant:{id:'Sun'},type:'directional',castShadows:true},{actant:{id:'PointA'},type:'point',range:12,castShadows:true},{actant:{id:'PointB'},type:'point',range:12,castShadows:true}];
+ const encoder={beginRenderPass:()=>({end(){}})};
+ const frame=()=>{
+   sh.begin([0,0,0],30);
+   const slots=lights.map((light,i)=>sh.register(light,[i,3,0],[0,-1,0]));
+   sh.prepare(1);sh.render(encoder);sh.submitted();
+   return {slots,stats:sh.stats(),tracked:r.resources.bytes};
+ };
+ let result=frame();assert.deepEqual(result.slots,[1,2,8]);assert.equal(result.stats.shadowViews,13);
+ assert.equal(result.stats.shadowDroppedLights,0);assert.equal(result.stats.shadowMapBytes,13*512*512*2);
+ assert.equal(textureDescriptors.at(-1).format,'depth16unorm');
+ const firstBytes=result.tracked;
+ result=frame();assert.equal(result.stats.shadowCachedViews,13);assert.equal(result.stats.shadowDrawCalls,0);
+ assert.equal(result.tracked,firstBytes);
+ for(let i=0;i<3;i++){
+   lights[0].castShadows=false;result=frame();assert.deepEqual(result.slots,[0,1,7]);assert.equal(result.stats.shadowViews,12);assert.equal(result.stats.shadowDroppedLights,0);
+   lights[0].castShadows=true;result=frame();assert.deepEqual(result.slots,[1,2,8]);assert.equal(result.stats.shadowViews,13);assert.equal(result.stats.shadowDroppedLights,0);
+   lights[1].castShadows=false;result=frame();assert.deepEqual(result.slots,[1,0,2]);assert.equal(result.stats.shadowViews,7);
+   lights[1].castShadows=true;result=frame();assert.deepEqual(result.slots,[1,2,8]);assert.equal(result.stats.shadowViews,13);
+   lights[2].castShadows=false;result=frame();assert.deepEqual(result.slots,[1,2,0]);assert.equal(result.stats.shadowViews,7);
+   lights[2].castShadows=true;result=frame();assert.deepEqual(result.slots,[1,2,8]);assert.equal(result.stats.shadowViews,13);
+   assert.equal(result.tracked,firstBytes);
+ }
+ result=frame();assert.equal(result.stats.shadowCachedViews,13);assert.equal(result.stats.shadowDrawCalls,0);
+ r.resources.dispose();assert.equal(r.resources.bytes,0);
 });

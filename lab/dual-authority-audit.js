@@ -1,5 +1,5 @@
 import {renderDualTelemetry} from '../editor/public/dual-telemetry.js';
-import {NetworkSession} from '../build/xactora-engine.min.js';
+import {NetworkSession} from '../build/xacteryx-engine.min.js';
 
 const SERVER_ASSET = 'asset-00000000-0000-4000-8000-000000000101';
 const SHARED_ASSET = 'asset-00000000-0000-4000-8000-000000000102';

@@ -1,6 +1,6 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-import {openProjectGame} from '../build/xactora-engine.min.js';
-const {prepareEnvironmentImages,releaseEnvironmentSky}=__xactoraModule('src/renderer/environment.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+import {openProjectGame} from '../build/xacteryx-engine.min.js';
+const {prepareEnvironmentImages,releaseEnvironmentSky}=__xacteryxModule('src/renderer/environment.js');
 
 // The browser creates the fixture in memory. No project assets or GLB files are required.
 export async function auditBackgroundPanorama(){

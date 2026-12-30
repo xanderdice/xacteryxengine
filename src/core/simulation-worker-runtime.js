@@ -3,7 +3,8 @@ import {readSceneAnimation, getSceneMorphs} from '../assets/glb-instance-nodes.j
 import {chunkSizeField,resolveChunkSize} from '../streaming/world-grid.js';
 import {World,validGuid} from './world.js';
 import {Clock} from './clock.js';
-import {ScriptSystem,registerModuleScripts} from './scripts.js';
+import {ScriptSystem,registerModuleScripts,bindAnimatorGraphScripts} from './scripts.js';
+import {parseAnimGraph,compileAnimGraph} from '../animation/anim-graph.js';
 import {collectAuthorityAssets} from './scene-authority.js';
 import {Physics,physicsGridRangeBytes} from '../physics/physics.js';
 import {ParallelContacts} from '../physics/parallel-contacts.js';
@@ -49,7 +50,8 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
     let deltaBase=null,deltaScratch=null,deltaId=null,deltaTopology=-1,deltaCooldown=0;
     // Shared admission for initial definitions and subsequently prepared assets.
     // A failed prefab registration never publishes a partial logical registry.
-    function stageAssets(assets,renders,animationAssets){
+    function stageAssets(assets,renders,animationAssets,graphAssets=[]){
+        if (!Array.isArray(graphAssets) || graphAssets.length > sceneLimits.maxActants) throw Error('Invalid worker graph definitions');
         if(!Array.isArray(renders)||!Array.isArray(animationAssets)||workerRenderCount+renders.length>3*sceneLimits.maxActants||workerAnimationAssets + animationAssets.length > sceneLimits.maxActants)throw Error('Invalid worker asset definitions');
         const staged = new Map();
         for(const definition of renders){
@@ -66,7 +68,12 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             }
             staged.set(key, readSceneAnimation(definition));
         }
-        return {staged, animationCount: animationAssets.length, renderCount: renders.length};
+        for (const [id, definition] of graphAssets) {
+            if (typeof id !== 'string' || !/\.animgraph\.json$/i.test(id) || assets.has(id) || staged.has(id))
+                throw Error('Invalid worker graph asset');
+            staged.set(id, compileAnimGraph(parseAnimGraph(definition)));
+        }
+        return {staged, animationCount: animationAssets.length + graphAssets.length, renderCount: renders.length};
     }
     function installAssets(assets, {staged, animationCount, renderCount}, validate) {
         for(const [id,asset] of staged)assets.set(id,asset);
@@ -179,7 +186,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
     }
     function hasPoseTarget(a){
         const animator=a.getComponent('animator');
-        return animator&&animator._scenePose!==false&&(!animator._sceneRenders||animator._sceneRenders.some(liveRender));
+        return animator&&animator._scenePose!==false&&(!animator._sceneRenders||animator._sceneRenders.some(liveRender)||!!animator._animGraph);
     }
     function buildDeformationLayout(poseActors,authored,previous=new Map()){
         snapshotFloats=targets.length*17;
@@ -535,7 +542,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
             if(closed)return;
             const assets=new Map(),animationAssets=message.options?.animationAssets??[];
             engine.workerRenderAssets=assets;
-            installAssets(assets,stageAssets(assets,message.options?.renderAssets??[],animationAssets));
+            installAssets(assets,stageAssets(assets,message.options?.renderAssets??[],animationAssets,message.options?.graphAssets??[]));
             const deferred=runtimePrefabSelection(message.options?.deferredPrefabs);
             if(message.options?.prefabs?.length||deferred.length){
                 engine.scenes.setPrefabCatalog(message.options?.prefabs??[],assets,{deferred,request:id=>{
@@ -543,7 +550,8 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                     prefabRequest=id;
                 }});
             }
-            engine.scenes.load(message.scene,{assets,prepareScripts:systems.scripts,validateGameplay:true});settingsRevision=engine.scenes.settingsRevision;
+            engine.scenes.load(message.scene,{assets,prepareScripts:systems.scripts,validateGameplay:true});
+            bindAnimatorGraphScripts(world);settingsRevision=engine.scenes.settingsRevision;
             targets=[...world.actants.values()].filter(a=>a!==world.root);
             poseActors=targets.filter(hasPoseTarget);
             if(engine.remoteAudio){
@@ -769,7 +777,7 @@ export function createSimulationEndpoint(post,{createContactWorker=null,register
                     post({id,ok:true,inspection:{fixedFrame:engine.clock.fixedFrame,actant:inspection(actant)}});
                 }else if(type==='registerPrefab'){
                     if(!sceneShape)throw Error('Deferred worker prefab unavailable');
-                    const assets=engine.workerRenderAssets,stage=stageAssets(assets,message.renderAssets,message.animationAssets);
+                    const assets=engine.workerRenderAssets,stage=stageAssets(assets,message.renderAssets,message.animationAssets,message.graphAssets??[]);
                     installAssets(assets,stage,()=>engine.scenes.registerPreparedPrefab(message.prefab,message.document,assets));
                     post({id,ok:true});
                 }else if(type==='prefabFailed'){

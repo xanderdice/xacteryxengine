@@ -2,7 +2,7 @@ import {CAMERA_TYPE,fogWGSL} from './fog.js';
 import {shadowSampling} from './shaders.js';
 import {buf,makeGroup} from '../gpu/bindings.js';
 import {sphereVisible,frustumPlanes,matrixScaleBound} from '../core/math.js';
-import {resolveProcessPreset} from '../gpu/resource-policy.js';
+import {fitsTrackedBudget,resolveProcessPreset} from '../gpu/resource-policy.js';
 import {SPLAT_WORDS,SPLAT_DISTANCE_LEVELS,SPLAT_ANTIALIAS_FLAG} from '../assets/gaussian-splat.js';
 import {gaussianSplatSettings,splatModelMatrix} from './gaussian-splat-settings.js';
 import {gaussianSortWGSL,splatRadixStages,encodeSplatRadix,SPLAT_RADIX_GROUP,SPLAT_RADIX_BINS} from './gaussian-radix.js';
@@ -204,7 +204,7 @@ export class GaussianSplatRenderer{
     {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform',hasDynamicOffset:true,minBindingSize:16}}
    ]});const layout=d.createPipelineLayout({bindGroupLayouts:[sortLayout]});
    const compute=entryPoint=>d.createComputePipelineAsync({layout,compute:{module:sort,entryPoint}});
-   const [project,countDigits,scanDigits,scatterDigits,pipeline,shadowPipeline]=await Promise.all([d.createComputePipelineAsync({layout:'auto',compute:{module:proj,entryPoint:'project'}}),compute('countDigits'),compute('scanDigits'),compute('scatterDigits'),d.createRenderPipelineAsync({layout:'auto',vertex:{module:draw,entryPoint:'vs'},fragment:{module:draw,entryPoint:'fs',targets:[{format:'rgba16float',blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha',operation:'add'},alpha:{srcFactor:'zero',dstFactor:'one',operation:'add'}}}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth32float',depthWriteEnabled:false,depthCompare:'less'}}),d.createRenderPipelineAsync({layout:'auto',vertex:{module:shadow,entryPoint:'vs'},fragment:{module:shadow,entryPoint:'fs',targets:[]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'less'}})]);
+   const [project,countDigits,scanDigits,scatterDigits,pipeline,shadowPipeline]=await Promise.all([d.createComputePipelineAsync({layout:'auto',compute:{module:proj,entryPoint:'project'}}),compute('countDigits'),compute('scanDigits'),compute('scatterDigits'),d.createRenderPipelineAsync({layout:'auto',vertex:{module:draw,entryPoint:'vs'},fragment:{module:draw,entryPoint:'fs',targets:[{format:'rgba16float',blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha',operation:'add'},alpha:{srcFactor:'zero',dstFactor:'one',operation:'add'}}}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth32float',depthWriteEnabled:false,depthCompare:'less'}}),d.createRenderPipelineAsync({layout:'auto',vertex:{module:shadow,entryPoint:'vs'},fragment:{module:shadow,entryPoint:'fs',targets:[]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth16unorm',depthWriteEnabled:true,depthCompare:'less'}})]);
    if(r.disposed)throw Error('Gaussian renderer disposed');Object.assign(this,{project,countDigits,scanDigits,scatterDigits,pipeline,shadowPipeline,sortLayout});
   })();try{await this.initializing;}finally{this.initializing=null;}
  }
@@ -268,7 +268,7 @@ export class GaussianSplatRenderer{
   if(this.capacity>=capacity&&this.actorCapacity>=actors)return false;
   const alignment=d.limits.minUniformBufferOffsetAlignment??256,bytes=splatWorkingBytes(capacity,actors,alignment);
   // Old buffers still count until their GPU fence; admission includes them.
-  if(r.resources.bytes+r.resourcePolicy.pendingLODBytes+bytes>r.resourcePolicy.plan.trackedTarget)throw Error('Gaussian GPU working set exceeds resource budget');
+  if(!fitsTrackedBudget(r.resources,r.resourcePolicy,bytes))throw Error('Gaussian GPU working set exceeds resource budget');
   this.release();const b={};
   try{const make=(name,size,usage,data)=>b[name]=r.resources.buffer('Gaussian '+name,size,usage,data);
    make('input',capacity*RECORD_WORDS*4,u.STORAGE|u.COPY_DST);make('actors',actors*ACTOR_WORDS*4,u.STORAGE|u.COPY_DST);make('projected',capacity*PROJECTED_BYTES,u.STORAGE);

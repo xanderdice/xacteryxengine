@@ -68,7 +68,7 @@ test('one resident GLB supplies two independent Actant hierarchies in either cli
 
 test('animator defaults, validation and dependencies work in both scene formats',()=>{
     const config=createSceneComponent('animator');
-    assert.deepEqual(config,{enabled:true,asset:'',clip:0,playing:true,loop:true,speed:1,fadeDuration:0});
+    assert.deepEqual(config,{enabled:true,asset:'',graph:'',clip:0,playing:true,loop:true,speed:1,fadeDuration:0});
     assert.deepEqual(validateSceneComponent('animator',{enabled:true,asset:id}),{...config,asset:id});
     for(const invalid of [{clip:1.5},{clip:-1},{fadeDuration:-.01},{speed:Infinity},{asset:{}},{playing:'yes'}])
         assert.throws(()=>validateSceneComponent('animator',{...animator,...invalid}),/animator/);

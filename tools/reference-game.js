@@ -1,4 +1,4 @@
-import { Script } from 'xactora';
+import { Script } from 'xacteryx';
 // Trusted example, executed exclusively in the simulation Worker.
 export default class CrystalRun extends Script {
     onInitialize(){this.score=0;this.won=false;}

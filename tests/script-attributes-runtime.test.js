@@ -85,7 +85,7 @@ import {EditorProjects} from '../editor/editor-projects.js';
 import {openProjectDualSession, inspectDualScript, editDualScript} from '../editor/dual-project.js';
 
 test('authoritative Dual session inspects and edits live script without mutating authored scene', async t => {
-    const base = await mkdtemp(join(tmpdir(), 'xactora-script-live-'));
+    const base = await mkdtemp(join(tmpdir(), 'xacteryx-script-live-'));
     t.after(() => rm(base, {recursive:true, force:true}));
     const world = new World();
     const root = world.createActant('Room');

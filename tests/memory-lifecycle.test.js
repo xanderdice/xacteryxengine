@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readAssetBytes} from '../src/assets/asset-input.js';
 import {CooperativeWork} from '../src/core/cooperative-work.js';
 import {observeMemoryRelease} from '../editor/public/memory-trace.js';
-import {xactoraengine} from '../src/engine.js';
+import {xacteryxengine} from '../src/engine.js';
 
 test('known HTTP length assembles once; mismatched and encoded lengths preserve bytes',async()=>{
  const original=globalThis.fetch;
@@ -27,7 +27,7 @@ test('idle observation uses absolute offsets and preserves unavailable heap with
 
 test('memory inventory counts shared snapshot buffer once and distinguishes native logical fields',()=>{
  const buffer=new ArrayBuffer(32),engine={renderer:{textureManager:{report:()=>({})},resourcePolicy:{},resources:{},environment:{iblCPUBytes:4,hdrSourceCPUBytes:8},skinning:{paletteScratch:new Float32Array(16)}},staticStreaming:{},visualStreaming:{},audio:{},_workerScene:{buffer,client:{deltaBuffer:buffer},deltaWorkerBytes:96},presentationPhysics:{grid:{orderedRanges:new Float64Array(7)},solver:{grid:{orderedRanges:new Float64Array(14)}}}};
- const report=()=>xactoraengine.prototype.memoryReport.call(engine);
+ const report=()=>xacteryxengine.prototype.memoryReport.call(engine);
  assert.equal(report().workerSnapshotMainBytes,32);assert.equal(report().workerDeltaLastReportedBytes,96);assert.equal(report().physicsGridRangeBytes,168);assert.equal(report().skinPaletteScratchBytes,64);assert.equal(report().environmentHDRSourceCPUBytes,8);assert.equal(report().animationFrameAssetBytes,0);assert.equal(report().animationFramePoseBytes,0);
  engine._workerScene.client.deltaBuffer=new ArrayBuffer(16);assert.equal(report().workerSnapshotMainBytes,48);
  assert.equal(report().workerTimingBufferBytes,null);engine._workerScene.timing={workerTimingBufferBytes:1920,workerSnapshotRetainedBytes:96,workerAnimationFrameAssetBytes:128,workerAnimationFramePoseBytes:64};assert.equal(report().workerAnimationFrameAssetBytes,128);assert.equal(report().workerAnimationFramePoseBytes,64);assert.equal(report().workerTimingBufferBytes,1920);assert.equal(report().workerSnapshotRetainedBytes,96);engine._workerScene=null;assert.equal(report().workerTimingBufferBytes,null);

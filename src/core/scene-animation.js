@@ -1,3 +1,5 @@
+import {createAnimGraphInstance} from '../animation/anim-graph.js';
+import {retargetAnimationClip} from '../animation/retarget.js';
 import {sceneGLB,registerSceneMorphs} from '../assets/glb-instance-nodes.js';
 import {MorphState} from '../animation/morph.js';
 
@@ -121,7 +123,7 @@ export function planSceneAnimations(plan,assets){
     return groups;
 }
 
-function attachAnimator(actor,group,part,primary){
+function attachAnimator(actor,group,part,primary,assets){
     const {data,model,slot}=group,{skeleton,clips}=part.rig;
     const c=actor.addComponent('animator',{...data,skeleton,clips,clip:clips[slot]??null});
     let current=slot;
@@ -138,7 +140,34 @@ function attachAnimator(actor,group,part,primary){
             }
         }
     });
-    c._scenePose=part.renders.length>0;
+    if (data.graph && !primary && assets) {
+        const graph = assets.get(data.graph);
+        if (!graph?.layers) throw Error('Scene: missing animator graph ' + data.graph);
+        const resolved = new Map();
+        const resolve = (name, asset, targetRig) => {
+            const key = `${asset}:${name}`;
+            if (resolved.has(key)) return resolved.get(key);
+            let found;
+            if (!asset || asset === data.asset) {
+                found = clips.find(clip => clip.name === name);
+            } else {
+                const external = sceneGLB(assets.get(asset));
+                if (!external) throw Error('Scene: missing external animation ' + asset);
+                for (const sourceRig of external.rigs.values()) {
+                    found = sourceRig.clips.find(clip => clip.name === name);
+                    if (found) break;
+                }
+            }
+            if (!found) throw Error('Scene: missing graph clip ' + key);
+            const clip = found.skeleton === targetRig ? found : retargetAnimationClip(found, targetRig).clip;
+            resolved.set(key, clip);
+            return clip;
+        };
+        c._animGraph = createAnimGraphInstance(graph, skeleton, resolve);
+        c._animGraphAsset = graph;
+    }
+    if (primary?._animGraph) c._animGraph = primary._animGraph;
+    c._scenePose=part.renders.length>0 || !!c._animGraph;
     if(primary){
         c._scenePrimary=primary;
         for(const key of ['enabled','playing','loop','speed','fadeDuration','seek','playRevision']){
@@ -150,7 +179,7 @@ function attachAnimator(actor,group,part,primary){
 
 // Shared by direct scene instantiation, the authoritative Worker and the
 // graphics projection. The projection keeps no ticking Animator.
-export function bindSceneAnimations(groups,entities,renderer,external=null,driveNodes=true){
+export function bindSceneAnimations(groups,entities,renderer,external=null,driveNodes=true,assets=null){
     for(const group of groups){
         const root=entities[group.i],morphs=[];
         if(!group.primary){
@@ -161,7 +190,7 @@ export function bindSceneAnimations(groups,entities,renderer,external=null,drive
         for(const part of group.parts.values()){
             if(part.owner===undefined||external&&!part.renders.length)continue;
             const actor=entities[part.owner];
-            const c=attachAnimator(actor,group,part,primary);
+            const c=attachAnimator(actor,group,part,primary,assets);
             primary??=c;
             if(!external&&driveNodes&&part.joints.length){
                 c._sceneJoints=part.joints.map(({joint,target})=>{

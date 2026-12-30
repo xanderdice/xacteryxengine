@@ -13,7 +13,7 @@ test('laboratory and its asset audits use compiled engine, never browser source 
  for(const file of [...files,...auditFiles]){
   const code=await readFile(file,'utf8');
   assert.doesNotMatch(code,/^\s*import\s+[^;]*?from\s*['"][^'"]*\/src\//m,fileURLToPath(file));
-  if(code.includes('__xactoraModule('))assert.match(code,/import\s*\{__xactoraModule\}\s*from\s*['"][^'"]*\/build\/xactora-engine\.min\.js['"]/,fileURLToPath(file));
+  if(code.includes('__xacteryxModule('))assert.match(code,/import\s*\{__xacteryxModule\}\s*from\s*['"][^'"]*\/build\/xacteryx-engine\.min\.js['"]/,fileURLToPath(file));
  }
  const server=await readFile(new URL('../editor/server.js',import.meta.url),'utf8');
  assert.match(server,/if\(path\.startsWith\('\/src\/'\)\)throw Error/);

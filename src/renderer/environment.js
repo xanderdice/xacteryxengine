@@ -1,6 +1,6 @@
 import {VideoIBL,openEnvironmentVideo,videoOptions,videoRadianceWGSL} from './environment-video.js';
 import {number,integer,choice,color,manual,freezeSchema,fieldValid} from '../core/settings-schema.js';
-import {resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
+import {fitsTrackedBudget,resolveProcessPreset,processPresetField} from '../gpu/resource-policy.js';
 import {WindField} from './wind.js';
 import {captureBakeLighting,matchesBakeLighting} from './mobility.js';
 import { CAMERA_TYPE, fogWGSL } from './fog.js';
@@ -8,7 +8,7 @@ import { buf } from '../gpu/bindings.js';
 import {checkedGPU} from '../gpu/resources.js';
 import {bc6hBytes,supportsBC6H,createBC6HEncoder} from '../gpu/bc6h.js';
 import {CooperativeWork} from '../core/cooperative-work.js';
-import {ASSET_LIMIT,readAssetBytes} from '../assets/asset-input.js';
+import {ASSET_LIMIT,readAssetBytes,decodeExactBase64} from '../assets/asset-input.js';
 import {toLinear} from '../gpu/textures.js';
 import {openRaster,rasterDimensions} from '../assets/raster.js';
 import {ENVIRONMENT_FACES,validateEnvironmentFaces} from '../assets/environment-document.js';
@@ -249,8 +249,7 @@ export function decodeProbeBake(json){
     const reflection=cube?.levels.map((faces,mip)=>{
         const size=cube.size>>mip;
         return {size,faces:faces.map(value=>{
-            const binary=atob(value),bytes=new Uint8Array(binary.length);
-            for(let i=0;i<bytes.length;i++)bytes[i]=binary.charCodeAt(i);
+            const bytes = decodeExactBase64(value, size * size * 8, 'lightProbe reflection base64');
             return new Uint16Array(bytes.buffer);
         })};
     })??null;
@@ -514,7 +513,7 @@ export async function prepareEnvironmentHDRStream(stream,size=32,{maxSourceBytes
         let background=null,band=null,bandRows=0,encoder=null,compressed=null;
         if(gpu&&resources){
             const bc=supportsBC6H(gpu,width,height),bytes=bc?bc6hBytes(width,height):width*height*4,limit=gpu.limits.maxTextureDimension2D;
-            const reason=!includeSky?'not-required':width>limit||height>limit?'device-limit':resources.bytes+bytes+(policy?.pendingLODBytes??0)>(policy?.plan.trackedTarget??Infinity)?'tracked-budget':null;
+            const reason=!includeSky?'not-required':width>limit||height>limit?'device-limit':!fitsTrackedBudget(resources,policy,bytes)?'tracked-budget':null;
             background={width,height,bytes:reason?0:bytes,status:reason??'native'};
             if(!reason){
                 bandRows=Math.min(height,bc?Math.max(4,Math.floor(262144/(width*16))*4):Math.max(1,Math.floor(262144/(width*4))));
@@ -659,7 +658,7 @@ export async function prepareEnvironmentImages(read,size=32,{projection='panoram
                 if(face===0){
                     expectedHDR=hdr;gridWidth=Math.min(width,cube?256:512);gridHeight=Math.min(height,256);
                     const compressed=!!gpu&&supportsBC6H(gpu,width,height),format=compressed?'bc6h-rgb-ufloat':hdr?'rgba16float':'rgba8unorm-srgb',skyBytes=names.length*(compressed?bc6hBytes(width,height):width*height*(hdr?8:4));
-                    const reason=!includeSky||!gpu||!resources?'not-required':width>gpu.limits.maxTextureDimension2D||height>gpu.limits.maxTextureDimension2D?'device-limit':resources.bytes+skyBytes+(policy?.pendingLODBytes??0)>(policy?.plan.trackedTarget??Infinity)?'tracked-budget':null;
+                    const reason=!includeSky||!gpu||!resources?'not-required':width>gpu.limits.maxTextureDimension2D||height>gpu.limits.maxTextureDimension2D?'device-limit':!fitsTrackedBudget(resources,policy,skyBytes)?'tracked-budget':null;
                     background={width,height,projection,range:hdr?'HDR':'LDR',format,bytes:reason?0:skyBytes,status:reason??'native'};
                     if(!reason)await checkedGPU(gpu,'Environment background allocation',()=>{
                         sky=resources.texture('environment image background',{size:[width,height,names.length],format,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST},skyBytes);
@@ -891,7 +890,7 @@ export class EnvironmentManager {
             if(source!==prepared&&!sameEnvironmentSource(prepared,source))throw Error('Independent background source changed');
             await checkedGPU(this.device,'Independent background fallback',()=>this.stageCube(next,source,size,source,false));
             if(!current())return;
-            const policy=this.r.resourcePolicy;if(policy&&this.resources.bytes+(policy.pendingLODBytes??0)>policy.plan.trackedTarget)throw Error('Independent background exceeds tracked GPU budget');
+            const policy=this.r.resourcePolicy;if(policy&&!fitsTrackedBudget(this.resources,policy))throw Error('Independent background exceeds tracked GPU budget');
             this.independentSky=next;attempt.status='reduced';
         }).catch(error=>{if(current()){attempt.status='failed';attempt.error=String(error.message??error);console.error('Independent background fallback failed',error);}}).finally(()=>{
             if(next.texture&&this.independentSky!==next)this.resources.releaseAfterQueue(next.texture,console.error);
@@ -950,10 +949,21 @@ export class EnvironmentManager {
     get skyVisible(){return this.background&&(this.enabled||this.backgroundOnly);}
     get hdrSourceCPUBytes(){return this.source?.hdrSourceBytes??0;}
     get iblCPUBytes(){return this.preparedHDR?.iblCPUBytes??this.preparedHDR?.cube?.reduce((n,l)=>n+l.faces.reduce((sum,f)=>sum+f.byteLength,0),0)??0;}
-    get skyView(){const p=this.skyPrepared;return p?.background?.projection==='cube'||p?.background?.format&&p.background.format!=='rgba8uint'?this.skyFallback:p?.skyView??this.skyFallback;}
+    get skyView(){
+        const prepared = this.skyPrepared;
+        if (prepared?.background?.projection === 'cube' ||
+            prepared?.background?.format && prepared.background.format !== 'rgba8uint') {
+            return this.skyFallback;
+        }
+        return prepared?.skyView ?? this.skyFallback;
+    }
     get skyFloatView(){
         const p=this.skyPrepared;
-        return p?.background?.projection!=='cube'&&['bc6h-rgb-ufloat','rgba8unorm-srgb','rgba16float'].includes(p?.background?.format)?p.skyView??this.skyFloatFallback:this.skyFloatFallback;
+        if (p?.background?.projection !== 'cube' &&
+            ['bc6h-rgb-ufloat', 'rgba8unorm-srgb', 'rgba16float'].includes(p?.background?.format)) {
+            return p.skyView ?? this.skyFloatFallback;
+        }
+        return this.skyFloatFallback;
     }
     get skyCubeView(){return this.skyPrepared?.background?.projection==='cube'&&this.skyPrepared.skyView||this.independentSky?.view||this.view;}
     get skyDrawable(){return this.skyVisible&&(this.backgroundPrepared===undefined||!!this.skyPrepared?.skyView||!!this.independentSky);}
@@ -1121,8 +1131,7 @@ export class EnvironmentManager {
         const lighting=baked&&next.length?captureBakeLighting(this.r):null;
         // Validation copies the baked cube. Reuse it while the source capture identity
         // is unchanged so both GPU layer identity and BC6H cache remain stable.
-        this.probeSourceReflections??=[];
-        this.probePreparedReflections??=new WeakMap();
+        this.probePreparedReflections ??= new WeakMap();
         for(let i=0;i<next.length;i++){
             const source=probes[i].reflection;
             if(!source)continue;
@@ -1157,7 +1166,12 @@ export class EnvironmentManager {
     }
     stageCube(next,sample,size,prepared,includeProbes=true){
         const samples=sample===this.proceduralSource&&this.atmosphereSettings?.enabled?atmosphereProcessing(this.atmosphereSettings,this.r.resourcePolicy).samples:64;
-        const precompressed=prepared?.compressedCubes?.[size],baked=precompressed??(prepared?selectIBLCube(prepared.cube,size):bakeCube(sample,size,samples)),compressedCandidate=(!!prepared || (includeProbes && this.probes.some(p=>p.reflection?.[0]?.size===size))) && supportsBC6H(this.device,size,size),cubeBytes=baked.reduce((n,l)=>n+6*(compressedCandidate?bc6hBytes(l.size,l.size):l.size*l.size*8),0),cubes=[baked],layers=[];
+        const precompressed = prepared?.compressedCubes?.[size];
+        const baked = precompressed ?? (prepared ? selectIBLCube(prepared.cube, size) : bakeCube(sample, size, samples));
+        const compressedCandidate = (!!prepared || (includeProbes && this.probes.some(p => p.reflection?.[0]?.size === size))) && supportsBC6H(this.device, size, size);
+        const cubeBytes = baked.reduce((total, level) => total + 6 * (compressedCandidate ? bc6hBytes(level.size, level.size) : level.size * level.size * 8), 0);
+        const cubes = [baked];
+        const layers = [];
         const limit=this.device.limits?.maxTextureArrayLayers??256,target=this.r.resourcePolicy?.plan.trackedTarget??Infinity,constrained=!!prepared?.reopenIBL||!includeProbes,pending=constrained?(this.r.resourcePolicy?.pendingLODBytes??0):0;
         const probes=includeProbes&&(this.enabled||this.probes.some(p=>p.reflection))?this.probes:[];
         for(const p of probes){
@@ -1221,7 +1235,7 @@ export class EnvironmentManager {
             });
             if(!current())return;
             const policy=this.r.resourcePolicy;
-            if(policy&&this.resources.bytes+policy.pendingLODBytes>policy.plan.trackedTarget)throw Error('HDR IBL budget changed during upload');
+            if(policy&&!fitsTrackedBudget(this.resources,policy))throw Error('HDR IBL budget changed during upload');
             this.publishCube(next);next.texture=null;
             this.data.set(prepared.sh);this.dirty=false;this.iblAttempt=null;
         }).catch(error=>{

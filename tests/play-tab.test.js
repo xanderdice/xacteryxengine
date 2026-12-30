@@ -10,7 +10,7 @@ import {World} from '../src/core/world.js';
 import {serializeScene} from '../src/core/scene.js';
 
 async function fixture(t){
-    const base=await mkdtemp(join(tmpdir(),'xactora-play-'));
+    const base=await mkdtemp(join(tmpdir(),'xacteryx-play-'));
     t.after(()=>rm(base,{recursive:true,force:true}));
     const world=new World(),root=world.createActant('Game'),camera=world.createActant('Camera');
     root.addChild(camera);camera.addComponent('camera');
@@ -42,12 +42,12 @@ test('Play reads saved scene and assets without exporting or modifying source',a
     assert.equal(module.status,200);assert.match(module.headers.get('content-type'),/javascript/);
     const registrationSource=await module.text();
     assert.match(registrationSource,/registerSimulationScripts/);
-    assert.match(registrationSource,/from '\/build\/xactora-engine\.min\.js'/);
+    assert.match(registrationSource,/from '\/build\/xacteryx-engine\.min\.js'/);
     assert.doesNotMatch(registrationSource,/['"]\/src\//);
     const scriptResponse=await fetch(prefix+'/assets/'+manifest.assets[script.id]);
     assert.equal(scriptResponse.status,200);assert.match(scriptResponse.headers.get('content-type'),/javascript/);
-    assert.match(await scriptResponse.text(),/\/build\/xactora-engine\.min\.js/);
-    assert.doesNotMatch(await (await readFile(join(project.path,'assets',manifest.assets[script.id]),'utf8')),/\/build\/xactora-engine\.min\.js/);
+    assert.match(await scriptResponse.text(),/\/build\/xacteryx-engine\.min\.js/);
+    assert.doesNotMatch(await (await readFile(join(project.path,'assets',manifest.assets[script.id]),'utf8')),/\/build\/xacteryx-engine\.min\.js/);
     assert.equal((await fetch(prefix+'/assets/secret.js')).status,404);
     assert.deepEqual(await readFile(join(project.path,'scenes','Main.json')),original);
     await assert.rejects(readFile(join(project.path,'exports','Preview','game.json')));
@@ -64,7 +64,7 @@ test('Play rejects unregistered scenes and unauthorized asset paths',async t=>{
 test('Play script registration uses the shared compiled runtime and executes authored code in a Worker',async t=>{
     const {call,project,document,base}=await fixture(t);
     const script=await call('assetCreate',{kind:'script',name:'WorkerLogic'});
-    const original='import { Script } from "xactora"; export default class WorkerLogic extends Script { onInitialize(){ this.actant.name="Worker executed"; } }';
+    const original='import { Script } from "xacteryx"; export default class WorkerLogic extends Script { onInitialize(){ this.actant.name="Worker executed"; } }';
     await (await import('node:fs/promises')).writeFile(join(project.path,'assets','WorkerLogic.js'),original);
     document.entities[document.root].components.script={asset:script.id};
     await call('sceneSave',{name:'Main.json',document});
@@ -72,18 +72,18 @@ test('Play script registration uses the shared compiled runtime and executes aut
     const prefix=`${base}/__play/${id}`;
     const registration=await (await fetch(prefix+'/game-scripts.js')).text();
     const authored=await (await fetch(prefix+'/assets/WorkerLogic.js')).text();
-    assert.match(registration,/from '\/build\/xactora-engine\.min\.js'/);
-    assert.match(authored,/from '\/build\/xactora-engine\.min\.js'/);
+    assert.match(registration,/from '\/build\/xacteryx-engine\.min\.js'/);
+    assert.match(authored,/from '\/build\/xacteryx-engine\.min\.js'/);
     assert.doesNotMatch(registration+authored,/['"]\/src\//);
     assert.equal((await fetch(`${base}/src/engine.js`)).status,404);
     const {Worker}=await import('node:worker_threads');
     const {pathToFileURL}=await import('node:url');
     const {writeFile,mkdtemp:temp,rm:remove}=await import('node:fs/promises');
-    const folder=await temp(join(tmpdir(),'xactora-play-worker-'));
+    const folder=await temp(join(tmpdir(),'xacteryx-play-worker-'));
     t.after(()=>remove(folder,{recursive:true,force:true}));
-    const bundle=pathToFileURL(join(process.cwd(),'build','xactora-engine.min.js')).href;
+    const bundle=pathToFileURL(join(process.cwd(),'build','xacteryx-engine.min.js')).href;
     const moduleFile=join(folder,'WorkerLogic.mjs');
-    await writeFile(moduleFile,authored.replaceAll('/build/xactora-engine.min.js',bundle));
+    await writeFile(moduleFile,authored.replaceAll('/build/xacteryx-engine.min.js',bundle));
     const workerCode=`import {parentPort} from 'node:worker_threads';
         import {registerModuleScripts,Script} from ${JSON.stringify(bundle)};
         const registry={register(id,Type){const actant={name:'Before'};const instance=new Type({actant,engine:{},attributes:{}});instance.onInitialize();parentPort.postMessage({id,name:actant.name,extendsScript:instance instanceof Script});}};
@@ -101,7 +101,7 @@ test('Play script registration uses the shared compiled runtime and executes aut
 test('Play disposes listeners, Worker-owned game and canvas on startup failure and tab close',async()=>{
     const {runInNewContext}=await import('node:vm');
     const source=(await readFile(new URL('../editor/public/play.js',import.meta.url),'utf8'))
-        .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xactora-engine\.min\.js['"];\s*/gm,'');
+        .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xacteryx-engine\.min\.js['"];\s*/gm,'');
     async function scenario(failAt,closeEarly=false){
         const windowListeners=new Map(),canvasListeners=new Map();
         const messages=[];
@@ -124,7 +124,7 @@ test('Play disposes listeners, Worker-owned game and canvas on startup failure a
         assert.equal(removed,1);
         assert.equal(windowListeners.size,0);
         assert.equal(canvasListeners.size,0);
-        await messageHandler({origin:'http://127.0.0.1:8918',source:opener,data:{channel:'xactora-play-inspection',session:'12345678-1234-1234-1234-123456789abc',id:1,type:'inspect',guid:'actant'}});
+        await messageHandler({origin:'http://127.0.0.1:8918',source:opener,data:{channel:'xacteryx-play-inspection',session:'12345678-1234-1234-1234-123456789abc',id:1,type:'inspect',guid:'actant'}});
         assert.equal(messages.length,0,'Closed Play must ignore late inspector requests');
         if(!closeEarly)assert.match(overlay.textContent,/failed/);
     }
@@ -137,7 +137,7 @@ test('Play disposes listeners, Worker-owned game and canvas on startup failure a
 test('Play inspection bridge ignores in-flight responses after tab close',async()=>{
     const {runInNewContext}=await import('node:vm');
     const source=(await readFile(new URL('../editor/public/play.js',import.meta.url),'utf8'))
-        .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xactora-engine\.min\.js['"];\s*/gm,'');
+        .replace(/^import \{[^}]+\} from ['"]\.\.\/\.\.\/build\/xacteryx-engine\.min\.js['"];\s*/gm,'');
     const listeners=new Map();
     const opener={messages:[],postMessage(message){this.messages.push(message);}};
     const window={opener,addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name,fn){if(listeners.get(name)===fn)listeners.delete(name);}};
@@ -155,7 +155,7 @@ test('Play inspection bridge ignores in-flight responses after tab close',async(
     const onMessage=listeners.get('message');
     assert.equal(typeof onMessage,'function');
     const pending=onMessage({origin:'http://127.0.0.1:8918',source:opener,
-        data:{channel:'xactora-play-inspection',session:'12345678-1234-1234-1234-123456789abc',id:7,type:'inspect',guid:'actant'}});
+        data:{channel:'xacteryx-play-inspection',session:'12345678-1234-1234-1234-123456789abc',id:7,type:'inspect',guid:'actant'}});
     assert.equal(typeof resolveInspection,'function');
     listeners.get('pagehide')();
     for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));

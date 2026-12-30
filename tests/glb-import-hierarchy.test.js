@@ -19,7 +19,7 @@ const baseGLB={asset:{version:'2.0'},scenes:[{nodes:[0,2]}],scene:0,
     meshes:[{name:'Wheel mesh',primitives:[{attributes:{},material:0}]}],materials:[{name:'Metal'}]};
 
 async function setup(t){
-    const dir=await mkdtemp(join(tmpdir(),'xactora-hierarchy-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+    const dir=await mkdtemp(join(tmpdir(),'xacteryx-hierarchy-'));t.after(()=>rm(dir,{recursive:true,force:true}));
     const service=new EditorProjects(dir),document=newDocument(),project=await service.run('create',{base:dir,name:'Models',document});
     const call=(op,data={})=>service.run(op,{project:project.path,...data});return {call,document,service};
 }
@@ -57,7 +57,7 @@ test('skin GLB expands into editable Actants with a root animator and per-skin r
     assert.equal(hierarchy.primitives[0].skinned,true);
     const root=insertGLBHierarchy(document,hierarchy,document.root,'Actor',[1,2,3]);
     const actor=document.entities[root],bone=document.entities[actor.children[0]];
-    assert.deepEqual(actor.components.animator,{asset:imported.id,enabled:true,clip:0,playing:true,loop:true,speed:1,fadeDuration:0});
+    assert.deepEqual(actor.components.animator,{asset:imported.id,graph:'',enabled:true,clip:0,playing:true,loop:true,speed:1,fadeDuration:0});
     assert.equal(bone.glbNode,0);
     const skin=document.entities[bone.children[0]].components.render;
     assert.equal(skin.mesh,imported.id+':mesh:0');

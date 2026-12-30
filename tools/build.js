@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto';
 import {collectAuthorityAssets} from '../src/core/scene-authority.js';
 import {buildFingerprint} from './build-fingerprint.js';
 
-// A deliberately restricted compiler for Xactora's own immutable, acyclic
+// A deliberately restricted compiler for Xacteryx's own immutable, acyclic
 // named-module graph. Native VM linking validates the original ESM contracts.
 // No generic JS minifier: preserve source strings, regexes, WGSL and ASI.
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -24,7 +24,7 @@ function names(text){return text.split(',').map(x=>x.trim()).filter(Boolean).map
 function graph(ids){
  const modules=new Map(ids.map(id=>[id,{id,source:read(id)}]));
  for(const m of modules.values())m.native=new SourceTextModule(m.source,{identifier:m.id});
- const target=(m,path)=>{if(!path.startsWith('.'))throw Error(`External static import: ${m.id}: ${path}`);const id=m.id==='editor/public/engine-api.js'&&path==='../../build/xactora-engine.min.js'?mainEntry:idOf(m.id,path);if(m.id.startsWith('src/')&&!id.startsWith('src/'))throw Error(`Engine cannot depend on application modules: ${m.id}: ${id}`);if(!modules.has(id))throw Error(`Missing module: ${id}`);return id;};
+ const target=(m,path)=>{if(!path.startsWith('.'))throw Error(`External static import: ${m.id}: ${path}`);const id=m.id==='editor/public/engine-api.js'&&path==='../../build/xacteryx-engine.min.js'?mainEntry:idOf(m.id,path);if(m.id.startsWith('src/')&&!id.startsWith('src/'))throw Error(`Engine cannot depend on application modules: ${m.id}: ${id}`);if(!modules.has(id))throw Error(`Missing module: ${id}`);return id;};
  for(const m of modules.values()){
   const edges=[...m.source.matchAll(imports),...m.source.matchAll(reexports)].filter(x=>x[3]).map(x=>target(m,x[3]));
   const native=(m.native.moduleRequests??m.native.dependencySpecifiers).map(x=>target(m,typeof x==='string'?x:x.specifier));
@@ -73,9 +73,9 @@ function emit(m,g,editor=false){
  for(const key of exports)if(!suffix.has(key)){if(!identifier.test(key)||key==='default')throw Error(`Unsupported export: ${m.id}: ${key}`);suffix.set(key,key);}
  return `${quote(m.id)}:()=>{\n${prefix.join('\n')}\n${code}\nreturn Object.freeze({${exports.map(key=>`${quote(key)}:${suffix.get(key)}`).join(',')}});\n}`;
 }
-const cacheCode=`const __xeCache=new Map();\nfunction __xeGet(id){if(__xeCache.has(id))return __xeCache.get(id);const factory=Object.hasOwn(__xeFactories,id)&&__xeFactories[id];if(!factory)throw Error('Unknown Xactora module: '+id);const api=factory();__xeCache.set(id,api);return api;}\n`;
+const cacheCode=`const __xeCache=new Map();\nfunction __xeGet(id){if(__xeCache.has(id))return __xeCache.get(id);const factory=Object.hasOwn(__xeFactories,id)&&__xeFactories[id];if(!factory)throw Error('Unknown Xacteryx module: '+id);const api=factory();__xeCache.set(id,api);return api;}\n`;
 async function build(){
- const sourceIds=files('src').filter(id=>id!=='src/xactoraengine.global.js'&&id!=='src/net/ws-server.js');
+ const sourceIds=files('src').filter(id=>id!=='src/xacteryxengine.global.js'&&id!=='src/net/ws-server.js');
  const editorIds=files('editor/public').filter(id=>!id.startsWith('editor/public/audits/')&&id!=='editor/public/play.js');
  const g=graph([...sourceIds,...editorIds]);
  const reachable=new Set();
@@ -90,22 +90,22 @@ async function build(){
  const engineIds=sourceIds.filter(id=>reachable.has(id));
  for(const m of g.modules.values())if(m.native.status==='unlinked')await m.native.link((path,ref)=>g.modules.get(g.target(g.modules.get(ref.identifier),path)).native);
  const api=Object.getOwnPropertyNames(g.modules.get(mainEntry).native.namespace);
- const engine=`// Xactora Engine — generated; do not edit.\n// Xactora source SHA256: ${buildFingerprint(root)}\nconst __xeBase=new URL(import.meta.url);__xeBase.searchParams.delete('xeModule');__xeBase.hash='';\nfunction __xeURL(id){const url=new URL(__xeBase);url.searchParams.set('xeModule',id);return url;}\nconst __xeWorkers=new Set(${quote(workerEntries)}),__xeResources=new Set(${quote(resourceEntries)});\nasync function __xeImportResource(input){const url=new URL(input,__xeBase);const id=url.searchParams.get('xeModule');if(id&&__xeResources.has(id)&&url.href===__xeURL(id).href)return __xeGet(id);return import(url.href);}\nconst __xeFactories={\n${engineIds.map(id=>emit(g.modules.get(id),g)).join(',\n')}\n};\n${cacheCode}\nexport {__xeGet as __xactoraModule};\nconst __xeEntry=new URL(import.meta.url).searchParams.get('xeModule');\nif(__xeEntry&&!__xeWorkers.has(__xeEntry))throw Error('Unknown Xactora entry');\nconst __xePublic=__xeGet(__xeEntry??${quote(mainEntry)});\nexport const {${api.join(',')}}=__xeEntry?{}:__xePublic;\nif(!__xeEntry&&typeof window!=='undefined'){window.xactoraengine=xactoraengine;window.xactoraengineReady??=Promise.resolve(__xePublic);}\n`;
+ const engine=`// Xacteryx Engine — generated; do not edit.\n// Xacteryx source SHA256: ${buildFingerprint(root)}\nconst __xeBase=new URL(import.meta.url);__xeBase.searchParams.delete('xeModule');__xeBase.hash='';\nfunction __xeURL(id){const url=new URL(__xeBase);url.searchParams.set('xeModule',id);return url;}\nconst __xeWorkers=new Set(${quote(workerEntries)}),__xeResources=new Set(${quote(resourceEntries)});\nasync function __xeImportResource(input){const url=new URL(input,__xeBase);const id=url.searchParams.get('xeModule');if(id&&__xeResources.has(id)&&url.href===__xeURL(id).href)return __xeGet(id);return import(url.href);}\nconst __xeFactories={\n${engineIds.map(id=>emit(g.modules.get(id),g)).join(',\n')}\n};\n${cacheCode}\nexport {__xeGet as __xacteryxModule};\nconst __xeEntry=new URL(import.meta.url).searchParams.get('xeModule');\nif(__xeEntry&&!__xeWorkers.has(__xeEntry))throw Error('Unknown Xacteryx entry');\nconst __xePublic=__xeGet(__xeEntry??${quote(mainEntry)});\nexport const {${api.join(',')}}=__xeEntry?{}:__xePublic;\nif(!__xeEntry&&typeof window!=='undefined'){window.xacteryxengine=xacteryxengine;window.xacteryxengineReady??=Promise.resolve(__xePublic);}\n`;
  // Editor consumes the public module namespace; no access to engine internals.
- const editor=`if(location.protocol==='file:'){\nconst dialog=document.createElement('dialog');\nconst title=document.createElement('h2');title.textContent='Iniciar Xactora Engine';\nconst message=document.createElement('p');message.textContent='El editor necesita el servidor local. Ejecutá START.bat desde la carpeta de Xactora Engine. No abras editor.html directamente.';\ndialog.append(title,message);document.body.append(dialog);dialog.showModal();dialog.addEventListener('cancel',event=>event.preventDefault());\n}else{\nconst __xeEngine=await import('./xactora-engine.min.js');\nconst __xeFactories={\n${editorIds.map(id=>emit(g.modules.get(id),g,true)).join(',\n')}\n};\n${cacheCode}\n__xeGet('editor/public/main.js');\n}\n`;
- const logo='data:image/webp;base64,'+readFileSync(resolve(root,'editor/public/xactoraengine.webp')).toString('base64');
- let html=read('editor/public/index.html').replace('href="xactoraengine.webp"',`href="${logo}"`);
- html=html.replace(/<link rel="stylesheet" href="([^"]+)">/g,(_,path)=>`<style>\n${read(idOf('editor/public/index.html',path)).replaceAll('url("xactoraengine.webp")',`url("${logo}")`)}\n</style>`);
+ const editor=`if(location.protocol==='file:'){\nconst dialog=document.createElement('dialog');\nconst title=document.createElement('h2');title.textContent='Iniciar Xacteryx Engine';\nconst message=document.createElement('p');message.textContent='El editor necesita el servidor local. Ejecutá START.bat desde la carpeta de Xacteryx Engine. No abras editor.html directamente.';\ndialog.append(title,message);document.body.append(dialog);dialog.showModal();dialog.addEventListener('cancel',event=>event.preventDefault());\n}else{\nconst __xeEngine=await import('./xacteryx-engine.min.js');\nconst __xeFactories={\n${editorIds.map(id=>emit(g.modules.get(id),g,true)).join(',\n')}\n};\n${cacheCode}\n__xeGet('editor/public/main.js');\n}\n`;
+ const logo='data:image/webp;base64,'+readFileSync(resolve(root,'editor/public/xacteryxengine.webp')).toString('base64');
+ let html=read('editor/public/index.html').replace('href="xacteryxengine.webp"',`href="${logo}"`);
+ html=html.replace(/<link rel="stylesheet" href="([^"]+)">/g,(_,path)=>`<style>\n${read(idOf('editor/public/index.html',path)).replaceAll('url("xacteryxengine.webp")',`url("${logo}")`)}\n</style>`);
  // HTML raw-text parser must not terminate the embedded module early.
  if(/<\/script/i.test(editor))throw Error('Embedded editor contains a script closing tag');
  if(!html.includes('<script type="module" src="main.js"></script>'))throw Error('Editor entry not found');
  html=html.replace('<script type="module" src="main.js"></script>',()=>`<script type="module">${editor}</script>`);
  const out=resolve(root,process.argv[2]??'build');mkdirSync(out,{recursive:true});
  const stage=mkdtempSync(join(out,'.stage-'));try{
-  writeFileSync(join(stage,'xactora-engine.min.js'),engine);writeFileSync(join(stage,'editor.html'),html);
+  writeFileSync(join(stage,'xacteryx-engine.min.js'),engine);writeFileSync(join(stage,'editor.html'),html);
   for(const [label,code] of [['engine',engine],['editor',editor]]){const r=spawnSync(process.execPath,['--input-type=module','--check'],{input:code,encoding:'utf8',maxBuffer:8*1024*1024});if(r.status!==0)throw Error(`${label}: ${r.stderr}`);}
-  for(const name of ['xactora-engine.min.js','editor.html'])renameSync(join(stage,name),join(out,name));
-  for(const [name,code] of [['xactora-engine.min.js',engine],['editor.html',html]])console.log(`${name}: ${Buffer.byteLength(code)} bytes; gzip estimate ${gzipSync(code).length} bytes; SHA256 ${createHash('sha256').update(code).digest('hex')}`);
+  for(const name of ['xacteryx-engine.min.js','editor.html'])renameSync(join(stage,name),join(out,name));
+  for(const [name,code] of [['xacteryx-engine.min.js',engine],['editor.html',html]])console.log(`${name}: ${Buffer.byteLength(code)} bytes; gzip estimate ${gzipSync(code).length} bytes; SHA256 ${createHash('sha256').update(code).digest('hex')}`);
   console.log(`Build complete: ${engineIds.length} engine modules, ${editorIds.length} editor modules. Source-safe compaction; no external dependencies.`);
  }finally{rmSync(stage,{recursive:true,force:true});}
 }

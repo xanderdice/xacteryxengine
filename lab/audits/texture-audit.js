@@ -1,16 +1,16 @@
-import {__xactoraModule} from '../../build/xactora-engine.min.js';
-const {videoRadianceWGSL,videoCubeBytes}=__xactoraModule('src/renderer/environment-video.js');
-const {readTextureBytes,RGBA_BAND_BYTES}=__xactoraModule('src/assets/texture-transfer.js');
+import {__xacteryxModule} from '../../build/xacteryx-engine.min.js';
+const {videoRadianceWGSL,videoCubeBytes}=__xacteryxModule('src/renderer/environment-video.js');
+const {readTextureBytes,RGBA_BAND_BYTES}=__xacteryxModule('src/assets/texture-transfer.js');
 import {openKTXWriter} from '../../editor/public/projects.js';
-const {CooperativeWork}=__xactoraModule('src/core/cooperative-work.js');
-const {FrameDiagnostics}=__xactoraModule('src/core/frame-diagnostics.js');
-const {loadRasterTexture,decodeGLBImage}=__xactoraModule('src/assets/glb.js');
-const {rgbaMipChain}=__xactoraModule('src/gpu/textures.js');
+const {CooperativeWork}=__xacteryxModule('src/core/cooperative-work.js');
+const {FrameDiagnostics}=__xacteryxModule('src/core/frame-diagnostics.js');
+const {loadRasterTexture,decodeGLBImage}=__xacteryxModule('src/assets/glb.js');
+const {rgbaMipChain}=__xacteryxModule('src/gpu/textures.js');
 import {memoryTrace,inventorySignature} from '../../editor/public/memory-trace.js';
 import {nativeMipFixture} from './native-mip-fixture.js';
-const {resourcePlan}=__xactoraModule('src/gpu/resource-policy.js');
-const {Resources,checkedGPU}=__xactoraModule('src/gpu/resources.js');
-const {EnvironmentManager,prepareEnvironmentHDRStream,releaseEnvironmentSky,cubeDirection,cubeSampler,bakeCube,diffuseSH}=__xactoraModule('src/renderer/environment.js');
+const {resourcePlan}=__xacteryxModule('src/gpu/resource-policy.js');
+const {Resources,checkedGPU}=__xacteryxModule('src/gpu/resources.js');
+const {EnvironmentManager,prepareEnvironmentHDRStream,releaseEnvironmentSky,cubeDirection,cubeSampler,bakeCube,diffuseSH}=__xacteryxModule('src/renderer/environment.js');
 // Readback belongs to audits only; padding is not part of the image.
 const MAX_IMPORT_RAF_GAP_MS=100;
 const MAX_IMPORT_SLICE_MS=32;
@@ -473,7 +473,7 @@ export async function auditNativeTextures(engine){
 // the same native range path without retaining an entire derivative in JS.
 async function temporaryTextureCache(){
     if(typeof navigator.storage?.getDirectory!=='function')return null;
-    const root=await navigator.storage.getDirectory(),name='xactora-bc7-audit-'+crypto.randomUUID(),dir=await root.getDirectoryHandle(name,{create:true});
+    const root=await navigator.storage.getDirectory(),name='xacteryx-bc7-audit-'+crypto.randomUUID(),dir=await root.getDirectoryHandle(name,{create:true});
     const versions=new Map();let writes=0,hits=0;
     return {cache:index=>({
         positionalWrites:true,

@@ -246,7 +246,7 @@ test('Lighting and Background may share an ID or use different assets independen
 });
 
 test('registered project images survive an actual scene save, reopen and viewport load with ambient lighting', async t => {
-    const base = await mkdtemp(join(tmpdir(), 'xactora-background-'));
+    const base = await mkdtemp(join(tmpdir(), 'xacteryx-background-'));
     t.after(() => rm(base, {recursive: true, force: true}));
     const service = new EditorProjects(base);
     const project = new ProjectSession((op, data) => service.run(op, data));

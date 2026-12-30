@@ -14,7 +14,7 @@ import {gaussianFixture} from '../lab/gaussian-fixture.js';
 import {openTestWorker} from './fixtures/simulation-worker-node.js';
 
 async function project(t) {
-    const base = await mkdtemp(join(tmpdir(), 'xactora-components-'));
+    const base = await mkdtemp(join(tmpdir(), 'xacteryx-components-'));
     t.after(() => rm(base, {recursive:true, force:true}));
     const service = new EditorProjects(base);
     const session = new ProjectSession((op, data) => service.run(op, data));
@@ -96,7 +96,7 @@ test('every authored field survives edits, serialization, project reload and run
     const target = insertNode(document, nodeDocument('Target', document.root));
     const edits = {
         npc:{},
-        animator:{asset:'',clip:1,playing:false,loop:false,speed:.75,fadeDuration:.25},
+        animator:{asset:'',graph:'',clip:1,playing:false,loop:false,speed:.75,fadeDuration:.25},
         camera:{followPlayer:true, followOffset:[1,2,-4], target:[0,0,3], near:.2, far:500, fov:80},
         cameraController:{
             mode:'thirdPerson', target, sensitivity:.01, distance:4, height:3, lookHeight:2,

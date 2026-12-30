@@ -46,9 +46,9 @@ import { Physics,physicsGridRangeBytes } from './physics/physics.js';
 import { AudioSystem } from './audio/audio.js';
 export { boxGeometry, sphereGeometry, capsuleGeometry } from './renderer/geometry.js';
 export { vec3 } from './core/math.js';
-export class xactoraengine {
+export class xacteryxengine {
     static async create(canvas, options = {}) {
-        return new xactoraengine().init(canvas, options);
+        return new xacteryxengine().init(canvas, options);
     }
     constructor(canvas, gpu, options = {}) {
         this.disposed = false;
@@ -352,7 +352,7 @@ export class xactoraengine {
 }
 
 // Compatibility alias: both names refer to exactly the same class.
-export { xactoraengine as Engine };
+export { xacteryxengine as Engine };
 
 export {cookTriangleMesh} from './physics/triangle-mesh.js';
 

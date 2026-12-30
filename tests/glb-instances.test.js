@@ -293,13 +293,13 @@ test('consumer interpolates actual Worker GLB local poses and morph, preserves a
 });
 
 test('Engine-owned animated session combines producer movement/camera with consumer joint and morph interpolation',async()=>{
-    const {xactoraengine}=await import('../src/engine.js'),{clockConfiguration}=await import('../src/core/clock.js');
+    const {xacteryxengine}=await import('../src/engine.js'),{clockConfiguration}=await import('../src/core/clock.js');
     const {makeWorkerAnimatedSessionScene}=await import('./fixtures/audits/worker-scene-fixture.js');
     const {auditWorkerCombinedMotion,auditWorkerSession}=await import('./fixtures/audits/worker-scene-audit.js');
     const {openTestWorker}=await import('./fixtures/simulation-worker-node.js');
     const {r,source,world,cleanup,frame}=await setup();source.root.setEnabled(false);
     const mesh={},material={},assets=new Map([...robotAssets(source), ['box',mesh], ['mat',material]]);r.meshes.add(mesh);r.materials.add(material);
-    const engine=new xactoraengine(),threads=[],oldWorker=globalThis.Worker,oldRAF=globalThis.requestAnimationFrame,oldCancel=globalThis.cancelAnimationFrame;
+    const engine=new xacteryxengine(),threads=[],oldWorker=globalThis.Worker,oldRAF=globalThis.requestAnimationFrame,oldCancel=globalThis.cancelAnimationFrame;
     globalThis.Worker=class{constructor(){const bridge=openTestWorker();threads.push(bridge.worker);return bridge.client.worker;}};
     globalThis.requestAnimationFrame=fn=>setTimeout(()=>fn(performance.now()),8);globalThis.cancelAnimationFrame=clearTimeout;
     let pressed=false;const errors=[];

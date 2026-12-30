@@ -39,7 +39,7 @@ The custom source path is the same one used by the editor. A valid scene has a v
 
 ### Native engine services
 
-`Engine` (also `xactoraengine`) is exported by `src/engine.js`. `Engine.create(canvas, options)` initializes WebGPU; `engine.openScene(scene, options)` opens the authoritative Worker session with an asset map when using the lower-level API. `engine.loadGLB(urlOrBlob, options)` uses the common importer and returns the prepared model; callers must keep its resource lifetime consistent with scene consumers. For captured scenes use [`engine.loadSOG` or `engine.loadSplat`](GAUSSIAN_SPLAT.md#loading-from-javascript) and pass the returned asset in the scene asset map. Prefer `openProjectGame` for ownership and disposal of package assets. Never add active Main Actants as a substitute for `openScene`. See `src/engine.js` and `src/core/scene.js` for validated options, not archived 0.9 calls.
+`Engine` (also `xacteryxengine`) is exported by `src/engine.js`. `Engine.create(canvas, options)` initializes WebGPU; `engine.openScene(scene, options)` opens the authoritative Worker session with an asset map when using the lower-level API. `engine.loadGLB(urlOrBlob, options)` uses the common importer and returns the prepared model; callers must keep its resource lifetime consistent with scene consumers. For captured scenes use [`engine.loadSOG` or `engine.loadSplat`](GAUSSIAN_SPLAT.md#loading-from-javascript) and pass the returned asset in the scene asset map. Prefer `openProjectGame` for ownership and disposal of package assets. Never add active Main Actants as a substitute for `openScene`. See `src/engine.js` and `src/core/scene.js` for validated options, not archived 0.9 calls.
 
 ### Script and component contract
 
@@ -57,11 +57,11 @@ The editor uses `normalizeSceneComponentDefaults(document)` on v2 scenes. Missin
 
 ## Application entry point (0.10.17)
 
-Use `import * as engineAPI from './src/index.js'` for the complete application-facing engine namespace or import it from `build/xactora-engine.min.js` in a distribution. The 59 existing named exports from `src/engine.js` remain available; the additional exports expose existing shared runtime and document utilities without copying implementations. `openProjectGame` is now available directly from this application entry.
+Use `import * as engineAPI from './src/index.js'` for the complete application-facing engine namespace or import it from `build/xacteryx-engine.min.js` in a distribution. The 59 existing named exports from `src/engine.js` remain available; the additional exports expose existing shared runtime and document utilities without copying implementations. `openProjectGame` is now available directly from this application entry.
 
 ### Public boundary review (0.10.25)
 
-The application entry retains its previous 126 named exports. Runtime lifecycle and quality operations belong to the engine (`openProjectGame`, `Engine`, `applyPresentationQuality`); document codecs and authoring utilities share the same validations, and are not additional simulation systems. Editor viewport validation and migration are editor-owned; the engine accepts only opaque optional scene `metadata` and ignores it during simulation. The generated module's `__xactoraModule` is an internal build/transport diagnostic, not a recommended application API. No public exports were removed just because the editor does not consume them.
+The application entry retains its previous 126 named exports. Runtime lifecycle and quality operations belong to the engine (`openProjectGame`, `Engine`, `applyPresentationQuality`); document codecs and authoring utilities share the same validations, and are not additional simulation systems. Editor viewport validation and migration are editor-owned; the engine accepts only opaque optional scene `metadata` and ignores it during simulation. The generated module's `__xacteryxModule` is an internal build/transport diagnostic, not a recommended application API. No public exports were removed just because the editor does not consume them.
 
 ## Scene presets (0.10.131)
 

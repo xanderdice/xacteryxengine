@@ -1,8 +1,8 @@
-# Xactora Engine — Programming Manual
+# Xacteryx Engine — Programming Manual
 
-**API reference for 0.10.163** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
+**API reference for 0.10.183** · [Visibility and world grid](../docs/OCCLUSION.md) · [README](../README.md) · [Architecture](../docs/ARCHITECTURE.md) · [Editor](../docs/EDITOR.md) · [Asset formats](../docs/ASSETS.md) · [Performance](../docs/PERFORMANCE.md)
 
-This manual is written for JavaScript developers integrating Xactora into games, interactive websites and tools, with or without the visual editor. It documents the current application entry, runtime lifecycle, scene and material contracts, resource handling, graphics configuration and public exports. The field tables and member inventory at the end were regenerated from the current source rather than copied from historical line numbers. Scene `metadata` is an optional plain object opaque to the runtime; authoring applications own their metadata contracts and migration. The source validators remain authoritative; an exported implementation detail is not necessarily a supported high-level application operation.
+This manual is written for JavaScript developers integrating Xacteryx into games, interactive websites and tools, with or without the visual editor. It documents the current application entry, runtime lifecycle, scene and material contracts, resource handling, graphics configuration and public exports. The field tables and member inventory at the end were regenerated from the current source rather than copied from historical line numbers. Scene `metadata` is an optional plain object opaque to the runtime; authoring applications own their metadata contracts and migration. The source validators remain authoritative; an exported implementation detail is not necessarily a supported high-level application operation.
 
 ## 1. Installation and deployment
 
@@ -15,7 +15,7 @@ npm start
 
 Open `http://127.0.0.1:8918/editor/`. On Windows, `START.bat` starts the local server and opens the editor; `START.bat` ensures the compiled engine and editor are current. On other supported hosts run `npm run build` then `npm start`.
 
-The canonical source entry is `src/index.js`. The generated ES module is `build/xactora-engine.min.js`. It also carries Worker entry points. Do not load it as a classic script. Preserve same-origin Worker URLs and correct JavaScript MIME types. Production games can be served as static files; the local editor project service is not a public web server. Do not expose it to the internet. Some optional Worker facilities depend on browser capabilities and cross-origin isolation (COOP/COEP); the local server supplies the headers. Do not disable security policies to bypass errors. A secure context alone does not guarantee GPU support.
+The canonical source entry is `src/index.js`. The generated ES module is `build/xacteryx-engine.min.js`. It also carries Worker entry points. Do not load it as a classic script. Preserve same-origin Worker URLs and correct JavaScript MIME types. Production games can be served as static files; the local editor project service is not a public web server. Do not expose it to the internet. Some optional Worker facilities depend on browser capabilities and cross-origin isolation (COOP/COEP); the local server supplies the headers. Do not disable security policies to bypass errors. A secure context alone does not guarantee GPU support.
 
 The source ZIP excludes generated builds, screenshots and user projects. There is currently no public npm installation contract. The project license must be selected by its owner before public redistribution or use rights can be asserted.
 
@@ -83,12 +83,18 @@ Each engine instance has one authoritative simulation Clock in its Worker. Scrip
 
 Use `game.presentation()` and `engine.framePipelineReport()` to distinguish submissions, completions, in-flight work, skips and simulation debt. `engine.setFPS(fps)` sets the presentation ceiling (zero means no engine-specific limit); the package sets `physicsHz` and `scriptHz`. `engine.setTimeScale(scale)` must be called before opening the Worker scene. Keep transitions serialized and handle reported errors. Do not set time scale or start an independent timer to compensate for missed rendering deadlines.
 
+### Floating origin in Worker scenes
+
+In the scene inspector under World, enable `floatingOrigin` and set `originThreshold` (4096 by default). For programmatic scenes, set both on `document.settings.world` before opening the scene. An explicit engine creation option `floatingOrigin: true` or `false` overrides the scene. The authoring viewport uses the false override. Play follows the scene.
+
+Use world-space points for conversion, taking parent transforms into account. For example, in a Worker script, store a waypoint with `this.waypoint = this.engine.toGlobal(localWorldPoint)` and retrieve it later with `this.engine.toLocal(this.waypoint)`. The offset is available as `this.engine.origin`. Vectors and velocities require no conversion. See [world grid](../docs/OCCLUSION.md) for horizontal thresholds, physics groups and cache invalidation.
+
 ## 5. Scripts and Actants
 
-Create a JavaScript asset, attach its Script component and configure its binding attributes. The trusted exported package resolves the module name `xactora`.
+Create a JavaScript asset, attach its Script component and configure its binding attributes. The trusted exported package resolves the module name `xacteryx`.
 
 ```js
-import { Script } from 'xactora';
+import { Script } from 'xacteryx';
 
 export default class Spin extends Script {
     onInitialize() {
@@ -163,7 +169,7 @@ Default movement uses world X/Z, speed 4 m/s, normalized diagonals, jump on butt
 #### Browser client
 
 ```js
-import {NetworkSession} from './build/xactora-engine.min.js';
+import {NetworkSession} from './build/xacteryx-engine.min.js';
 
 export function joinRoom(renderer, assets, input, url, registerScripts) {
     return new NetworkSession({renderer, assets, input, registerScripts}).connect(url);
@@ -180,7 +186,7 @@ The little-endian wire format uses a 16-byte common header, a 25-byte input body
 
 For Gaussian captures, call `const room = await engine.loadSOG(url)`. Assign `{...room.component}` to a scene node's `components.gaussianSplat` and register `assets.set(room.id, room)` before opening the scene. Call `room.destroy()` after the last consuming scene closes. See [the complete example](../docs/GAUSSIAN_SPLAT.md#loading-from-javascript).
 
-`Engine` and `xactoraengine` refer to the same class. `await Engine.create(canvas, options)` initializes WebGPU. `await engine.openScene(scene, options)` establishes a Worker session with the required asset map; it is a lower-level alternative to `openProjectGame`. `start`, `pause`, `closeScene` and `dispose` operate on this authority. Do not open another session before the previous one closes, or admit active local Actants alongside it. `engine.loadGLB(input, options)` prepares an inactive recipe; it does not spawn independent active gameplay objects. `applySceneGraphics(before, after)` supports validated graphics-only edits in a paused authoring session; it is not a physics/script editing route.
+`Engine` and `xacteryxengine` refer to the same class. `await Engine.create(canvas, options)` initializes WebGPU. `await engine.openScene(scene, options)` establishes a Worker session with the required asset map; it is a lower-level alternative to `openProjectGame`. `start`, `pause`, `closeScene` and `dispose` operate on this authority. Do not open another session before the previous one closes, or admit active local Actants alongside it. `engine.loadGLB(input, options)` prepares an inactive recipe; it does not spawn independent active gameplay objects. `applySceneGraphics(before, after)` supports validated graphics-only edits in a paused authoring session; it is not a physics/script editing route.
 
 ### GLB scene bindings
 
@@ -269,6 +275,62 @@ project's existing animation quality presets and adaptive pressure policy.
 The new viewport laboratory samples real GPU triangle savings at different
 projected sizes; a physical browser run is required to validate that audit.
 
+### Linked daylight atmosphere
+
+Choose a procedural background and procedural IBL, then enable the atmosphere. `sunSource = directional` follows the first active directional light and falls back to the authored angles when none is available. Enable `cycleEnabled` to advance `timeOfDay` with simulation time. A zero `dayDurationSeconds` holds the selected hour. The atmosphere budget limits sky and IBL rebakes to 0.5, 1 or 2 Hz with 16, 32 or 64 samples. The lighting budget controls IBL resolution.
+
+`visualPreset` selects normal, cinematic or manual optical values. Haze and weather share the near atmospheric layer and the volumetric pass. Distance fog is applied last. Weather can contribute scattering while the authored volume is off. An independent HDR image or video keeps its selected source.
+
+### Local Light Probes
+
+A Light Probe is a scene component independent of `light`. The Editor provides **Light Probe** in the creation menu, draws its influence box on selection and exposes **Hornear Light Probe** / **Limpiar bake** in the Inspector. The baked JSON is intentionally hidden from the ordinary field editor.
+
+| `components.lightProbe` | Default | Contract |
+|---|---|---|
+| `mode` | `both` | `diffuse`, `reflection`, `both` |
+| `mobility` | `static` | `static` (default, capture is reused until an authored change or explicit bake) or `dynamic` (allows authored updates; camera movement never triggers a bake) |
+| `bakeMode` | `auto` | `auto` (Editor bakes after creation and committed transform/probe edits) or `manual` (explicit Inspector bake only). Legacy scenes without this field default to `auto`. |
+| `halfExtent` | `[4,3,4]` | Positive local-axis half extents |
+| `blendDistance` | `1` | Positive, no greater than the smallest half extent |
+| `resolution` | `32` | `32` or `64`; reflection bake stores a 32-pixel cubemap |
+| `captureSky` | `true` | Include sky in capture |
+| `reflectionAsset` | `''` | Optional project environment asset ID |
+| `bakeData` | `''` | Compact JSON under 256 KiB: 36-float `sh` and/or 32-pixel six-face binary16 base64 reflection mip chain |
+
+At most four active probes are selected by distance to the active camera. Their influence volumes follow the Actant's world transform and scale. The `performance`/small-device path retains only diffuse SH (36 float32 words = 144 bytes per probe); reflection cubemaps are not uploaded for those profiles. Runtime probes without a bake use the current environment's diffuse SH where applicable.
+
+Call `await engine.bakeLightProbe(actant)` to capture six 90-degree HDR views from the Actant's world position and receive a `bakeData` JSON string. Assign that string to the scene component through the authoritative scene editing API; the method itself does not mutate the saved document. The Editor automatically bakes `bakeMode: 'auto'` probes after creation, gizmo release or committed Inspector edits; `manual` probes use the explicit bake button. Neither mode schedules baking in the game frame loop or during pointer movement. The capture uses a temporary GPU target, suppresses gizmos and the probe being baked, and restores them afterward.
+
+#### Ambient and IBL scenes
+
+An enabled, baked `lightProbe` contributes local spherical-harmonic diffuse lighting in both `ambient` and `ibl` environment lighting modes. In balanced and realistic profiles its 32×32 reflection mip chain can also be uploaded; the performance profile uses only 36 float SH coefficients (144 bytes). The global ambient color remains the fallback outside local probe volumes. Explicit `engine.setEnvironmentProbes(...)` probes remain active when there are no authored Light Probe components.
+
+#### Light Probe resource ownership
+
+Six-face probe captures use the renderer's tracked GPU Resources for their temporary output and release it even if capture fails. Captures without sky restore both `background` and `backgroundOnly`. Authored active probes retain ownership of scene synchronization after baking; explicit environment probes are restored when there are no active authored components. Disabling IBL and all local probes clears stale spherical-harmonic lighting coefficients. The performance preset remains diffuse SH only (144 bytes per probe), without local reflection cubemaps.
+
+#### Background panorama validation
+
+Selecting a panorama asset from Solid changes the authored background mode to HDR; video files select Video. The Unified Update Lab includes a native GPU panorama sky test that checks rendered HDR pixels with IBL disabled.
+
+### Effects
+
+`effectPreset` selects the style and its inherited parameters. Both components use `processPreset` independently. A local particle budget can tighten the screen footprint within the shared limit. A volume budget requests a sample count subject to admission.
+
+`actant.addComponent('particleSystem', { effectPreset: 'fireball', processPreset: 'global' })` registers a logical visual component; use `actant.updateComponent('particleSystem', { count: 32 })`, `setComponentEnabled`, and `removeComponent` for changes. Authored JSON includes `enabled: true`. `vfxPresetNames`, `vfxDefaultPreset`, and `vfxSettings(options)` are exported from `src/index.js`. Settings resolve inherited `count`, `lifetime` (seconds), `size` (maximum half extent in world units), `seed`, `velocity`, `spread` (velocity variation), `acceleration`, `windResponse` and linear HDR `color` (RGBA). One looping emitter per Actant; use children to combine fire, smoke and embers. Emitter origin follows the Actant; ballistic velocity is world-space, not local rotation or scale. No gameplay collision or real heat, single-shot emission, soft particles or fluid simulation is implemented.
+
+`actant.addComponent('volumeEffect', { effectPreset: 'fire', processPreset: 'global' })` creates an independent shader effect. Both components may coexist on one Actant. The 13 volume presets are `fire`, `smoke`, `fireball`, `explosion`, `plasma`, `steam`, `portal`, `vortex`, `energyShield`, `electricOrb`, `blackSmoke`, `torch`, and `campfire`. Optional overrides: `size` (XYZ local half extents, 0.01–1000 each), linear HDR `color` (RGBA, RGB 0–64, A 0–1), `density` and `speed` (0–16), integer `seed` (0–16777215), `processPreset` (`global`, `performance`, `balanced`, `realistic`). Presets inherit values until explicitly overridden. The explosion is a looping pulse, not a gameplay-triggered burst.
+
+AVI integrates animated local density along the view ray inside an ellipsoid, using 2/4/6 samples and one billboard. It approximates absorption, emission and light response. For near-plane crossings, AVI uses a viewport quad and reconstructs view rays clipped to the near plane, rather than rejecting the bounding sphere. It retains the same record, instanced pipeline and sample budget. Depth testing is still approximate (center depth clamped to the clip range); correct intersections with opaque geometry remain pending. It has no soft depth intersection or six-way baked lighting. The renderer reserves the normal two-sample quality when possible, otherwise admits one-sample volumes before restoring samples. Continuity headroom scales with the largest visible footprint; the hard ceiling remains six screen equivalents or the nominal target, whichever is larger. Under overload, nearer candidates take priority before alpha composition is sorted back to front. Effects can still be omitted when the finite sample or memory budget is exhausted. `volumeTargetPixels` is the nominal budget and `volumeBudgetPixels` includes actual continuity work when required. Admitted AVI effects share a packed storage buffer (96 bytes per record, with bounded spare capacity after growth), one frame upload and one instanced draw per consecutive volume run. Alpha particle emitters may split the runs; no per-volume bind group is allocated. `volumeInstances` is the admitted count; `volumeDraws` is the actual run count. `volumeEffectBytes` counts current AVI GPU capacity, not postprocessing volume allocation or total VRAM; `volumeEffectCPUBytes` counts explicit packing scratch. Particles remain GPU-instanced per emitter. Scene/Worker limits remain 10,000 Actants. No physical speed or realism guarantee is implied.
+
+The public entry exports `vfxPresetNames`, `vfxDefaultPreset`, `vfxSettings`, `volumePresetNames`, `volumeDefaultPreset`, `volumeProcessPresets` and `volumeEffectSettings`.
+
+### Gaussian Splat
+
+The editor creates Gaussian components with `sourceAxes: '3dgs'` to apply the local Z half-turn without rotating the Actant. Specify this field when creating components from code. Missing values behave like `'native'` for legacy scenes and already aligned captures.
+
+Set `asset` to a registered PLY/XGS/SOG v1/v2/v3 asset ID. Optional fields: `processPreset` (`global`, `performance`, `balanced`, `realistic`), `lod` (true), `relighting` (false), `castShadows` (false), `receiveShadows` (true), `windResponse` (0, range 0–4). An empty asset is unassigned. Use `decodeGaussianPLY`, `encodeGaussianStream`, `openGaussianStream`, and `gaussianSplatSettings` for native asset processing. Runtime documents share assets by ID; see [limits and format](../docs/GAUSSIAN_SPLAT.md).
+
 ## 8. Diagnostics and troubleshooting
 
 Use the existing native lab (`/lab/`) for all physical checks in one report. Development defaults to 15 seconds per sustained fixture; Certification preserves 300 seconds of presentation and 60 seconds of physics. Both run all gates. Keep the tab visible. Inspect `engine.audit()`, `memoryReport()`, `framePipelineReport()`, and the editor's on-demand Performance Diagnostics. Its graphics section distinguishes temporal history dimensions, temporal active/fallback state, tracked history bytes, visibility dispatch/cached counts, bundle use/rebuild and effective adaptive caps. Counters are sampled, not physical device utilization; optional timestamps may be unresolved. The compact viewport overlay remains a metrics-only view.
@@ -285,6 +347,10 @@ Use the existing native lab (`/lab/`) for all physical checks in one report. Dev
 | Device lost | Save/recover authored project data where possible, dispose and reload. Do not reuse a lost device. |
 
 Current physical checkpoint (0.10.31): 17/17 native blocks and 995/995 product tests. This validates the tested scenarios, not arbitrary projects, mobile devices or competitive superiority. Per-object motion vectors, material-aware SSR, additional contact shadows, virtual geometry, full historical continuity certification and matched competitor measurements remain open. See [Roadmap](../docs/ROADMAP.md).
+
+### Editor coordinate labels
+
+Vector inputs display explicit axis letters and a shared axis palette. Authored component and scene values, units and runtime API remain unchanged.
 
 ## 9. Declarative field reference
 
@@ -835,7 +901,7 @@ The following tables list application APIs exported from [`src/index.js`](index.
 | `mountGameHUD(container,widgets,{onAction=()=>{},resolveImage,onError=console.error,interactive=true}={})` | Function | [core/game-ui.js](core/game-ui.js) |
 | `multiply(a, b, out = new Float32Array(16), aOffset = 0, bOffset = 0, outOffset = 0, columns = 4)` | Function | [core/math.js](core/math.js) |
 | `newMaterialDocument()` | Function | [assets/material-document.js](assets/material-document.js) |
-| `openProjectGame(canvas,manifestURL,{createEngine=xactoraengine.create,allowProjectScripts=false,systems:systemOptions,source=null,onError=console.error}={})` | Function | [assets/project-game.js](assets/project-game.js) |
+| `openProjectGame(canvas,manifestURL,{createEngine=xacteryxengine.create,allowProjectScripts=false,systems:systemOptions,source=null,onError=console.error}={})` | Function | [assets/project-game.js](assets/project-game.js) |
 | `packMorph(vertexCount,targets,options)` | Function | [renderer/morph.js](renderer/morph.js) |
 | `parentLocalDelta(parent,v)` | Function | [core/math.js](core/math.js) |
 | `physicsComponentError(rb,character,collider)` | Function | [physics/physics.js](physics/physics.js) |
@@ -873,11 +939,11 @@ The following tables list application APIs exported from [`src/index.js`](index.
 | `vec3(x = 0, y = 0, z = 0)` | Function | [core/math.js](core/math.js) |
 | `viewAngles(position,target)` | Function | [core/camera.js](core/camera.js) |
 | `worldBounds(b,m)` | Function | [core/math.js](core/math.js) |
-| `xactoraengine` | Class | [engine.js](engine.js) |
+| `xacteryxengine` | Class | [engine.js](engine.js) |
 
 ### Class member reference
 
-The following are current own prototype and static members of exported classes (excluding underscore-prefixed and private names). Instance properties are described in the lifecycle sections and source. Signatures show accepted parameter names and defaults, not complete validation. Internal lifecycle methods remain subject to ownership rules. `Engine` and `xactoraengine` are aliases.
+The following are current own prototype and static members of exported classes (excluding underscore-prefixed and private names). Instance properties are described in the lifecycle sections and source. Signatures show accepted parameter names and defaults, not complete validation. Internal lifecycle methods remain subject to ownership rules. `Engine` and `xacteryxengine` are aliases.
 
 #### `Actant` — [source](core/world.js)
 
@@ -1264,68 +1330,3 @@ The engine exposes immediate GPU overlay drawing only (`vertex`, `line`, `worldL
 
 For implementation details, consult [Architecture](../docs/ARCHITECTURE.md) and the linked modules. Do not treat internal property assignments as a supported integration API.
 
-## Linked daylight atmosphere
-
-Choose a procedural background and procedural IBL, then enable the atmosphere. `sunSource = directional` follows the first active directional light and falls back to the authored angles when none is available. Enable `cycleEnabled` to advance `timeOfDay` with simulation time. A zero `dayDurationSeconds` holds the selected hour. The atmosphere budget limits sky and IBL rebakes to 0.5, 1 or 2 Hz with 16, 32 or 64 samples. The lighting budget controls IBL resolution.
-
-`visualPreset` selects normal, cinematic or manual optical values. Haze and weather share the near atmospheric layer and the volumetric pass. Distance fog is applied last. Weather can contribute scattering while the authored volume is off. An independent HDR image or video keeps its selected source.
-
-## Effects
-
-`effectPreset` selects the style and its inherited parameters. Both components use `processPreset` independently. A local particle budget can tighten the screen footprint within the shared limit. A volume budget requests a sample count subject to admission.
-
-`actant.addComponent('particleSystem', { effectPreset: 'fireball', processPreset: 'global' })` registers a logical visual component; use `actant.updateComponent('particleSystem', { count: 32 })`, `setComponentEnabled`, and `removeComponent` for changes. Authored JSON includes `enabled: true`. `vfxPresetNames`, `vfxDefaultPreset`, and `vfxSettings(options)` are exported from `src/index.js`. Settings resolve inherited `count`, `lifetime` (seconds), `size` (maximum half extent in world units), `seed`, `velocity`, `spread` (velocity variation), `acceleration`, `windResponse` and linear HDR `color` (RGBA). One looping emitter per Actant; use children to combine fire, smoke and embers. Emitter origin follows the Actant; ballistic velocity is world-space, not local rotation or scale. No gameplay collision or real heat, single-shot emission, soft particles or fluid simulation is implemented.
-
-`actant.addComponent('volumeEffect', { effectPreset: 'fire', processPreset: 'global' })` creates an independent shader effect. Both components may coexist on one Actant. The 13 volume presets are `fire`, `smoke`, `fireball`, `explosion`, `plasma`, `steam`, `portal`, `vortex`, `energyShield`, `electricOrb`, `blackSmoke`, `torch`, and `campfire`. Optional overrides: `size` (XYZ local half extents, 0.01–1000 each), linear HDR `color` (RGBA, RGB 0–64, A 0–1), `density` and `speed` (0–16), integer `seed` (0–16777215), `processPreset` (`global`, `performance`, `balanced`, `realistic`). Presets inherit values until explicitly overridden. The explosion is a looping pulse, not a gameplay-triggered burst.
-
-AVI integrates animated local density along the view ray inside an ellipsoid, using 2/4/6 samples and one billboard. It approximates absorption, emission and light response. For near-plane crossings, AVI uses a viewport quad and reconstructs view rays clipped to the near plane, rather than rejecting the bounding sphere. It retains the same record, instanced pipeline and sample budget. Depth testing is still approximate (center depth clamped to the clip range); correct intersections with opaque geometry remain pending. It has no soft depth intersection or six-way baked lighting. The renderer reserves the normal two-sample quality when possible, otherwise admits one-sample volumes before restoring samples. Continuity headroom scales with the largest visible footprint; the hard ceiling remains six screen equivalents or the nominal target, whichever is larger. Under overload, nearer candidates take priority before alpha composition is sorted back to front. Effects can still be omitted when the finite sample or memory budget is exhausted. `volumeTargetPixels` is the nominal budget and `volumeBudgetPixels` includes actual continuity work when required. Admitted AVI effects share a packed storage buffer (96 bytes per record, with bounded spare capacity after growth), one frame upload and one instanced draw per consecutive volume run. Alpha particle emitters may split the runs; no per-volume bind group is allocated. `volumeInstances` is the admitted count; `volumeDraws` is the actual run count. `volumeEffectBytes` counts current AVI GPU capacity, not postprocessing volume allocation or total VRAM; `volumeEffectCPUBytes` counts explicit packing scratch. Particles remain GPU-instanced per emitter. Scene/Worker limits remain 10,000 Actants. No physical speed or realism guarantee is implied.
-
-The public entry exports `vfxPresetNames`, `vfxDefaultPreset`, `vfxSettings`, `volumePresetNames`, `volumeDefaultPreset`, `volumeProcessPresets` and `volumeEffectSettings`.
-
-## Editor coordinate labels (0.10.39)
-
-Vector inputs display explicit axis letters and a shared axis palette. Authored component and scene values, units and runtime API remain unchanged.
-
-## gaussianSplat (0.10.47 experimental)
-
-The editor creates Gaussian components with `sourceAxes: '3dgs'` to apply the local Z half-turn without rotating the Actant. Specify this field when creating components from code. Missing values behave like `'native'` for legacy scenes and already aligned captures.
-
-Set `asset` to a registered PLY/XGS/SOG v1/v2/v3 asset ID. Optional fields: `processPreset` (`global`, `performance`, `balanced`, `realistic`), `lod` (true), `relighting` (false), `castShadows` (false), `receiveShadows` (true), `windResponse` (0, range 0–4). An empty asset is unassigned. Use `decodeGaussianPLY`, `encodeGaussianStream`, `openGaussianStream`, and `gaussianSplatSettings` for native asset processing. Runtime documents share assets by ID; see [limits and format](../docs/GAUSSIAN_SPLAT.md).
-
-## Floating origin in Worker scenes
-
-In the scene inspector under World, enable `floatingOrigin` and set `originThreshold` (4096 by default). For programmatic scenes, set both on `document.settings.world` before opening the scene. An explicit engine creation option `floatingOrigin: true` or `false` overrides the scene. The authoring viewport uses the false override. Play follows the scene.
-
-Use world-space points for conversion, taking parent transforms into account. For example, in a Worker script, store a waypoint with `this.waypoint = this.engine.toGlobal(localWorldPoint)` and retrieve it later with `this.engine.toLocal(this.waypoint)`. The offset is available as `this.engine.origin`. Vectors and velocities require no conversion. See [world grid](../docs/OCCLUSION.md) for horizontal thresholds, physics groups and cache invalidation.
-
-## Local Light Probes (0.10.163)
-
-A Light Probe is a scene component independent of `light`. The Editor provides **Light Probe** in the creation menu, draws its influence box on selection and exposes **Hornear Light Probe** / **Limpiar bake** in the Inspector. The baked JSON is intentionally hidden from the ordinary field editor.
-
-| `components.lightProbe` | Default | Contract |
-|---|---|---|
-| `mode` | `both` | `diffuse`, `reflection`, `both` |
-| `mobility` | `static` | `static` (default, capture is reused until an authored change or explicit bake) or `dynamic` (allows authored updates; camera movement never triggers a bake) |
-| `bakeMode` | `auto` | `auto` (Editor bakes after creation and committed transform/probe edits) or `manual` (explicit Inspector bake only). Legacy scenes without this field default to `auto`. |
-| `halfExtent` | `[4,3,4]` | Positive local-axis half extents |
-| `blendDistance` | `1` | Positive, no greater than the smallest half extent |
-| `resolution` | `32` | `32` or `64`; reflection bake stores a 32-pixel cubemap |
-| `captureSky` | `true` | Include sky in capture |
-| `reflectionAsset` | `''` | Optional project environment asset ID |
-| `bakeData` | `''` | Compact JSON under 256 KiB: 36-float `sh` and/or 32-pixel six-face binary16 base64 reflection mip chain |
-
-At most four active probes are selected by distance to the active camera. Their influence volumes follow the Actant's world transform and scale. The `performance`/small-device path retains only diffuse SH (36 float32 words = 144 bytes per probe); reflection cubemaps are not uploaded for those profiles. Runtime probes without a bake use the current environment's diffuse SH where applicable.
-
-Call `await engine.bakeLightProbe(actant)` to capture six 90-degree HDR views from the Actant's world position and receive a `bakeData` JSON string. Assign that string to the scene component through the authoritative scene editing API; the method itself does not mutate the saved document. The Editor automatically bakes `bakeMode: 'auto'` probes after creation, gizmo release or committed Inspector edits; `manual` probes use the explicit bake button. Neither mode schedules baking in the game frame loop or during pointer movement. The capture uses a temporary GPU target, suppresses gizmos and the probe being baked, and restores them afterward.
-
-### Local Light Probes in ambient and IBL scenes (0.10.166)
-
-An enabled, baked `lightProbe` contributes local spherical-harmonic diffuse lighting in both `ambient` and `ibl` environment lighting modes. In balanced and realistic profiles its 32×32 reflection mip chain can also be uploaded; the performance profile uses only 36 float SH coefficients (144 bytes). The global ambient color remains the fallback outside local probe volumes. Explicit `engine.setEnvironmentProbes(...)` probes remain active when there are no authored Light Probe components.
-
-### Light Probe resource ownership (0.10.168)
-
-Six-face probe captures use the renderer's tracked GPU Resources for their temporary output and release it even if capture fails. Captures without sky restore both `background` and `backgroundOnly`. Authored active probes retain ownership of scene synchronization after baking; explicit environment probes are restored when there are no active authored components. Disabling IBL and all local probes clears stale spherical-harmonic lighting coefficients. The performance preset remains diffuse SH only (144 bytes per probe), without local reflection cubemaps.
-
-### Background panorama validation (0.10.172)
-
-Selecting a panorama asset from Solid changes the authored background mode to HDR; video files select Video. The Unified Update Lab includes a native GPU panorama sky test that checks rendered HDR pixels with IBL disabled.

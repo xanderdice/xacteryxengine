@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sameBoxCones} from '../src/streaming/visibility-priority.js';
 import {sameSettingsValue} from '../src/core/scene-manager.js';
-import {xactoraengine} from '../src/engine.js';
+import {xacteryxengine} from '../src/engine.js';
 import {LODManager} from '../src/renderer/lod.js';
 import {sceneSettings} from '../src/core/scene-settings.js';
 
@@ -36,7 +36,7 @@ test('quality changes preserve authored scene LOD off/manual and refresh inherit
   const settings=sceneSettings({rendering:{geometryLOD:{mode,processPreset,errorPixels:4,impostorPixels:36}}});
   renderer.sceneGeometryLOD={...settings.rendering.geometryLOD};
   const revision=renderer.lod.policyRevision;
-  xactoraengine.prototype.setQuality.call(engine,'realistic');
+  xacteryxengine.prototype.setQuality.call(engine,'realistic');
   assert.equal(renderer.lod.policyRevision,revision+1);
   assert.equal(renderer.lod.processPreset,processPreset);
   assert.equal(renderer.lod.enabled,mode!=='off');

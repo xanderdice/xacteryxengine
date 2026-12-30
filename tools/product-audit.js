@@ -51,8 +51,8 @@ async function runProductAudit(signal,installed){
         return {passed:error===null&&summary?.success===true&&tests>0&&successful===tests&&failed===0&&skipped===0&&cancelled===0&&todo===0&&!failures.length&&!protocolErrors.length,
             scope:'Fixed local Node regression suite with temporary fixtures; GPU doubles where applicable, no user project touched',platform:process.platform,node:process.version,
             files,tests,successful,failed,skipped,cancelled,todo,durationMs:performance.now()-started,failures,diagnosisCounts,
-            fixtureStatus:{passed:missingFixtures.length===0,missing:missingFixtures,externalDirectoryConfigured:Boolean(process.env.XACTORA_TEST_ASSETS),externalDirectory:productFixtureDirectory(root),installed:installed.map(item=>item.path),
-                explanation:missingFixtures.length?'The source distribution excludes binary GLB test fixtures. Operator GLB capture tests do not install the distinct repository regression fixtures. Install the separate xactora-test-assets directory beside the engine or set XACTORA_TEST_ASSETS, mirroring repository paths; test assertions were not skipped.':null},
+            fixtureStatus:{passed:missingFixtures.length===0,missing:missingFixtures,externalDirectoryConfigured:Boolean(process.env.XACTORYX_TEST_ASSETS),externalDirectory:productFixtureDirectory(root),installed:installed.map(item=>item.path),
+                explanation:missingFixtures.length?'The source distribution excludes binary GLB test fixtures. Operator GLB capture tests do not install the distinct repository regression fixtures. Install the separate xacteryx-test-assets directory beside the engine or set XACTORYX_TEST_ASSETS, mirroring repository paths; test assertions were not skipped.':null},
             ...(error?{error}:{}),...(stderr?{stderr}:{}),...(protocolErrors.length?{protocolErrors}:{})};
     }finally{clearTimeout(timeout);lines.close();}
 }

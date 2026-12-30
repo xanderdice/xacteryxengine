@@ -17,7 +17,7 @@ Audited the 0.10.73 source archive after the `editor/server.js` / `editor/public
 - `editor/game-preview.js` is **not confirmed dead**: `editor/editor-projects.js` still exposes `gamePreview`/`gamePreviewClose`, and `tests/game-export.test.js` and `tests/native-compression.test.js` exercise this legacy, packaged preview. Removing it would break existing consumers. It is **not** used by the new Play button. Retained to preserve compatibility; future removal requires an explicit compatibility decision and test migration.
 - `editor/game-export/` remains necessary for the final distributable game export (`gameExport`) and its runtime HTML, CSS and JS. Do not collapse it into the direct-source Play tab: the two paths serve different contracts.
 - `editor/public/main.js` uses `playSession` and `playSessionClose`, not `gamePreview`. No proven orphaned Play functions were identified in `scenes.js` or `game-interface.js`. Those modules also support authoring and export-related state.
-- The backend builds a runtime-compatible manifest and resolves the authored `xactora` module specifier when serving JavaScript, without changing on-disk project scripts. This is required for browser Worker ES module resolution, not a second game export.
+- The backend builds a runtime-compatible manifest and resolves the authored `xacteryx` module specifier when serving JavaScript, without changing on-disk project scripts. This is required for browser Worker ES module resolution, not a second game export.
 
 ## Lifecycle and asynchronous error handling
 

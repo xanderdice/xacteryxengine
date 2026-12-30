@@ -1,11 +1,11 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-const {openProjectGame}=__xactoraModule('src/assets/project-game.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+const {openProjectGame}=__xacteryxModule('src/assets/project-game.js');
 import {proceduralSource} from './procedural-source.js';
-const {newMaterialDocument}=__xactoraModule('src/assets/material-document.js');
+const {newMaterialDocument}=__xacteryxModule('src/assets/material-document.js');
 import {summary,timestampSummary,timestampDelta,imageMAE} from './temporal-aa-audit.js';
-const {aoWGSL}=__xactoraModule('src/renderer/postprocessing-shaders.js');
-const {buf,makeGroup}=__xactoraModule('src/gpu/bindings.js');
-const {diffuseSH,bakeCube}=__xactoraModule('src/renderer/environment.js');
+const {aoWGSL}=__xacteryxModule('src/renderer/postprocessing-shaders.js');
+const {buf,makeGroup}=__xacteryxModule('src/gpu/bindings.js');
+const {diffuseSH,bakeCube}=__xacteryxModule('src/renderer/environment.js');
 const W=1280,H=720,WARMUP=8,SAMPLES=32;
 export const soakDurations=Object.freeze({
  development:Object.freeze({shared1000:15000,physics1000:15000}),
@@ -263,7 +263,7 @@ export async function auditPerformance(onProgress,soakMode='development'){
    canvas.remove();row.passed=!!(row.passed&&row.released&&!row.errors.length);rows.push(row);
   }
  }
- return {scope:'Native Xactora Worker/WebGPU, deterministic project recipes. No external engines or physical RAM/VRAM/energy measurements. Direct frame CPU, GPU timestamps if resolved and queue wall time are not FPS; soak measures capped presentations.',
+ return {scope:'Native Xacteryx Worker/WebGPU, deterministic project recipes. No external engines or physical RAM/VRAM/energy measurements. Direct frame CPU, GPU timestamps if resolved and queue wall time are not FPS; soak measures capped presentations.',
   protocolVersion:3,soakMode,requestedSoakDurationsMs:durations,hardware:{logicalCores:navigator.hardwareConcurrency??null,deviceMemoryHint:navigator.deviceMemory??null,userAgent:navigator.userAgent},output:[W,H],rows,
   competitorComparison:{status:'not-measured',reason:'Independent Three.js and Babylon.js runners at matched quality are not bundled; no external dependencies authorized.'},passed:rows.every(x=>x.passed)};
 }

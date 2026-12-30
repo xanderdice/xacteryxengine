@@ -1,5 +1,5 @@
 import {assetIdValid} from './asset-input.js';
-// WebGPU cube array order; authored directions follow Xactora's +Z forward.
+// WebGPU cube array order; authored directions follow Xacteryx's +Z forward.
 export const ENVIRONMENT_FACES=Object.freeze(['right','left','up','down','front','back']);
 export const isEnvironmentFaceAsset=path=>/\.(hdr|png|jpe?g|webp)$/i.test(path);
 export const isEnvironmentCubeAsset=path=>/\.env\.json$/i.test(path);

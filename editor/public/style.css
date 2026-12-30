@@ -88,7 +88,7 @@ header .workspaces {
 }
 /* Two runtime crops of the single 1024×1024 official WebP. No derived image files. */
 .brand-logo { display:inline-flex; align-items:center; gap:.3rem; flex:none; mix-blend-mode:screen; }
-.brand-logo > span { display:block; flex:none; background-image:url("xactoraengine.webp"); background-repeat:no-repeat; }
+.brand-logo > span { display:block; flex:none; background-image:url("xacteryxengine.webp"); background-repeat:no-repeat; }
 .brand-symbol { width:1.9rem; height:1.4rem; background-size:2.62rem; background-position:-.43rem -.28rem; }
 .brand-wordmark { width:7.06rem; height:.81rem; background-size:8.1rem; background-position:-.69rem -5.56rem; }
 .asset-preview { display:block; max-width:100%; height:auto; margin:.5rem auto; background:#444; background:repeating-conic-gradient(#555 0% 25%,#333 0% 50%) 0 0 / 16px 16px; border:1px solid var(--line); }

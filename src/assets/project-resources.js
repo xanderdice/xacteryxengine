@@ -1,3 +1,8 @@
+import {parseAnimGraph,compileAnimGraph} from '../animation/anim-graph.js';
+
+// Preserve the authored document for the Worker wire format; compiled Maps are not JSON.
+const graphDocuments = new WeakMap();
+export function animationGraphDocument(graph) { return graphDocuments.get(graph); }
 import { lodSourceHash, lodArtifactIdentity, serializeLODArtifact, deserializeLODArtifact } from './lod-artifact.js';
 import {splatFormat} from './gaussian-splat.js';
 import {environmentCubeDocument,isEnvironmentAsset,isEnvironmentFaceAsset,isEnvironmentCubeAsset,isEnvironmentVideoAsset} from './environment-document.js';
@@ -74,6 +79,10 @@ export class ProjectResources {
             }
             const ids = referencedAssets(document, {includeAudio: false, includeScripts: false, includeBakeSources: false});
             for (const sourceId of packages.keys()) ids.add(sourceId);
+            for (const node of document.version === 2 ? Object.values(document.entities ?? {}) : document.nodes ?? []) {
+                const animator = document.version === 2 ? node.components?.animator : node.components?.find(c => c.type === 'animator')?.data;
+                if (animator?.graph) ids.add(animator.graph);
+            }
             for (const id of ids) {
                 const item = this.loaded.get(id);
                 // A prefab borrows the active scene's mesh handles. Only a scene
@@ -202,6 +211,28 @@ export class ProjectResources {
             const paths = new Map([[packageId, packagePath], [id, file.path]]);
             validateSceneSettingsAssets(settings, null, paths);
             signal?.throwIfAborted();
+        }
+        if (/\.animgraph\.json$/i.test(file.path)) {
+            const document = parseAnimGraph(new TextDecoder().decode(assetBytes(file)));
+            const graph = compileAnimGraph(document);
+            const dependencies = new Set();
+            for (const layer of graph.layers) for (const state of layer.states.values()) {
+                if (state.asset) dependencies.add(state.asset);
+                for (const point of state.points ?? []) if (point.asset) dependencies.add(point.asset);
+            }
+            if (dependencies.has(id)) throw Error('Animation graph cannot reference itself');
+            const retained = new Set(this.loaded.keys());
+            try {
+                for (const dependency of dependencies) await this.load(dependency, {signal});
+            } catch (error) {
+                this.releaseExcept(retained);
+                throw error;
+            }
+            graphDocuments.set(graph, document);
+            const entry = {kind:'animgraph', graph, dependencies};
+            this.assets.set(id, graph);
+            this.loaded.set(id, entry);
+            return entry;
         }
         if(isEnvironmentVideoAsset(file.path)){
             if(!file.videoURL)throw Error('Expected seekable video URL, not asset bytes');
@@ -339,6 +370,27 @@ export class ProjectResources {
         }
     }
 
+    async reloadAnimGraph(id, {signal} = {}) {
+        const previous = this.loaded.get(id);
+        if (previous && previous.kind !== 'animgraph') throw Error('Not an animation graph');
+        const file = await this.read(id, LEGACY_ASSET_LIMIT, signal);
+        if (!/\.animgraph\.json$/i.test(file.path)) throw Error('Expected animation graph');
+        const document = parseAnimGraph(new TextDecoder().decode(assetBytes(file)));
+        const graph = compileAnimGraph(document);
+        const dependencies = new Set();
+        for (const layer of graph.layers) for (const state of layer.states.values()) {
+            if (state.asset) dependencies.add(state.asset);
+            for (const point of state.points ?? []) if (point.asset) dependencies.add(point.asset);
+        }
+        if (dependencies.has(id)) throw Error('Animation graph cannot reference itself');
+        for (const dependency of dependencies) await this.load(dependency, {signal});
+        signal?.throwIfAborted();
+        graphDocuments.set(graph, document);
+        this.loaded.set(id, {kind:'animgraph', graph, dependencies});
+        this.assets.set(id, graph);
+        return graph;
+    }
+
     commitMaterial(id,item,replacement,session){
         const r=this.engine.renderer,old=item.material,{material}=replacement;
         // GLB resources and future clones share the updated import recipe.
@@ -367,7 +419,11 @@ export class ProjectResources {
             }
             if(item?.kind==='model')for(const material of item.model.materials)borrowed.add(material);
         }
-        for(const [id,item] of this.loaded)if(item.kind==='material'&&borrowed.has(item.material))retained.add(id);
+        for (const id of retained) {
+            const entry = this.loaded.get(id);
+            if (entry?.kind === 'animgraph') for (const dependency of entry.dependencies) retained.add(dependency);
+        }
+        for(const [id,item] of this.loaded)if(item.kind==='material' &&borrowed.has(item.material))retained.add(id);
         this.releaseExcept(retained);return {before,after:this.loaded.size,released:before-this.loaded.size};
     }
     // Release preview-only imports (models before their borrowed materials).
@@ -379,6 +435,11 @@ export class ProjectResources {
             if(retained.has(id))continue;
             if(item.kind==='gaussianSplat'){item.destroy();this.assets.delete(id);this.loaded.delete(id);continue;}
             if(item.kind==='environmentHDR'){if(item.environment.videoSource!==undefined)r.environment.closeVideo(item.environment);releaseEnvironmentIBL(item.environment);releaseEnvironmentSky(r,item.environment);this.assets.delete(id);this.loaded.delete(id);continue;}
+            if (item.kind === 'animgraph') {
+                this.assets.delete(id);
+                this.loaded.delete(id);
+                continue;
+            }
             (item.kind==='model'?models:materials).push([id,item]);
         }
         for(const [id,item] of models){

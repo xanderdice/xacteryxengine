@@ -7,7 +7,7 @@ import {readProject,writeProject} from '../editor/public/projects.js';
 export async function auditProjectBrowser(){
     const response=await fetch('/editor/public/index.html');if(!response.ok)throw Error('Editor markup unavailable');
     const markup=new DOMParser().parseFromString(await response.text(),'text/html'),dialog=document.importNode(markup.querySelector('#projectDialog'),true),checks={},calls=[],saved=new Map(),storage={getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value),removeItem:key=>saved.delete(key)};
-    const base='/Documents/xactora proyects',path=base+'/Sample',catalogue={base,projects:[{name:'Sample',path,file:'Sample.xac',description:'<script>safe</script>',startScene:'Main.json',modified:'2026-01-01T00:00:00Z'}],unavailable:[]};
+    const base='/Documents/xacteryx proyects',path=base+'/Sample',catalogue={base,projects:[{name:'Sample',path,file:'Sample.xac',description:'<script>safe</script>',startScene:'Main.json',modified:'2026-01-01T00:00:00Z'}],unavailable:[]};
     writeProject(storage,{name:'Sample',path,scene:'Second.json'});
     // Isolate the real editor CSS from the lab's own layout and test resize.
     const css=await editorStyles(),frame=document.createElement('iframe');frame.style.cssText='display:block;width:900px;height:600px;border:0';let browser;

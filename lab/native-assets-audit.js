@@ -1,5 +1,5 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-const {xactoraengine}=__xactoraModule('src/engine.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+const {xacteryxengine}=__xacteryxModule('src/engine.js');
 import {auditNativeTextures} from './audits/texture-audit.js';
 import {auditStaticStreaming} from './audits/static-streaming-audit.js';
 
@@ -12,7 +12,7 @@ export async function auditNativeAssets(onProgress){
   const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
   let engine;const row={passed:false};
   try{
-   engine=await xactoraengine.create(canvas,{quality:'performance'});
+   engine=await xacteryxengine.create(canvas,{quality:'performance'});
    row.result=await run(engine);
    row.passed=row.result.released===true&&row.result.passed!==false;
   }catch(error){row.error=String(error.message??error);row.stack=error.stack??null;}

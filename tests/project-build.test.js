@@ -9,7 +9,7 @@ import {serializeScene} from '../src/core/scene.js';
 
 function scene(){const world=new World(),root=world.createActant('Main'),camera=world.createActant('Camera');root.addChild(camera);camera.addComponent('camera');return serializeScene(root,{format:'entities'});}
 test('project build writes a distributable folder and replaces only an earlier build',async t=>{
-    const base=await mkdtemp(join(tmpdir(),'xactora-build-'));t.after(()=>rm(base,{recursive:true,force:true}));
+    const base=await mkdtemp(join(tmpdir(),'xacteryx-build-'));t.after(()=>rm(base,{recursive:true,force:true}));
     const service=new EditorProjects(base),p=await service.run('create',{base,name:'Game',document:scene()});
     const call=(op,data={})=>service.run(op,{project:p.path,...data});
     const asset=await call('assetCreate',{name:'Texture',kind:'material'});
@@ -26,16 +26,16 @@ test('project build writes a distributable folder and replaces only an earlier b
     assert.ok(inlineServer,'Launcher must contain one self-contained Node command');
     assert.doesNotThrow(()=>new Function(inlineServer));
     const html=await readFile(join(result.path,'index.html'),'utf8');
-    assert.match(html,/window\.__XACTORA_CONFIG__=/);
-    assert.match(html,/import \{openProjectGame\} from '\.\/xactora-engine\.min\.js'/);
+    assert.match(html,/window\.__XACTORYX_CONFIG__=/);
+    assert.match(html,/import \{openProjectGame\} from '\.\/xacteryx-engine\.min\.js'/);
     assert.match(html,/await game\.play\(\)/);
-    const engine=await readFile(join(result.path,'xactora-engine.min.js'),'utf8');
+    const engine=await readFile(join(result.path,'xacteryx-engine.min.js'),'utf8');
     assert.ok(engine.length>1000);
     assert.doesNotMatch(engine,/export const registerModuleScripts/);
     await assert.rejects(stat(join(result.path,'assets','src')),{code:'ENOENT'});
-    assert.deepEqual((await readdir(result.path)).sort(),['assets','index.html','run.bat','xactora-engine.min.js']);
+    assert.deepEqual((await readdir(result.path)).sort(),['assets','index.html','run.bat','xacteryx-engine.min.js']);
     for(const name of ['game.json','game-scripts.js','game.js','game.css','game-ui.css','toolbar.css','src'])await assert.rejects(stat(join(result.path,'assets',name)),{code:'ENOENT'});
-    assert.doesNotMatch(engine,/structuredClone\(globalThis\.__XACTORA_CONFIG__\)/);
+    assert.doesNotMatch(engine,/structuredClone\(globalThis\.__XACTORYX_CONFIG__\)/);
     assert.ok((await stat(join(result.path,'assets','scenes','Main.json'))).size>0);
     assert.ok((await stat(join(result.path,'assets','Texture.mat'))).size>0);
     assert.ok(result.files.every(file=>!/(^|\/)(?:game\.js|game\.json|game-scripts\.js|game\.css|toolbar\.css|game-ui\.css|src)(?:\/|$)/.test(file.path)));
@@ -48,30 +48,30 @@ test('project build writes a distributable folder and replaces only an earlier b
     assert.ok(!(await readdir(result.path)).includes('old.txt'));
     assert.ok((await stat(join(p.path,'scenes','Main.json'))).isFile());
 });
-test('project build rewrites only packaged bare xactora imports',async t=>{
-    const base=await mkdtemp(join(tmpdir(),'xactora-build-script-'));t.after(()=>rm(base,{recursive:true,force:true}));
+test('project build rewrites only packaged bare xacteryx imports',async t=>{
+    const base=await mkdtemp(join(tmpdir(),'xacteryx-build-script-'));t.after(()=>rm(base,{recursive:true,force:true}));
     const service=new EditorProjects(base),p=await service.run('create',{base,name:'ScriptGame',document:scene()});
     const call=(op,data={})=>service.run(op,{project:p.path,...data});
     const script=await call('assetCreate',{name:'Cube',kind:'script'});
-    const original='import { Script } from "xactora"; export default class Cube extends Script { onUpdate() {} }';
+    const original='import { Script } from "xacteryx"; export default class Cube extends Script { onUpdate() {} }';
     await writeFile(join(p.path,'assets','Cube.js'),original);
     const document=scene();document.entities[document.root].components.script={asset:script.id};
     await call('sceneSave',{name:'Main.json',document});
     const result=await call('projectBuild',{trustedScripts:true});
     const packed=await readFile(join(result.path,'assets','Cube.js'),'utf8');
-    assert.match(packed,/from "\.\.\/xactora-engine\.min\.js"/);
+    assert.match(packed,/from "\.\.\/xacteryx-engine\.min\.js"/);
     assert.equal(await readFile(join(p.path,'assets','Cube.js'),'utf8'),original);
     const html=await readFile(join(result.path,'index.html'),'utf8');
     assert.match(html,/\"scripts\":\[/);
     assert.match(html,/allowProjectScripts:true/);
     const {pathToFileURL}=await import('node:url');
-    const runtime=await import(pathToFileURL(join(result.path,'xactora-engine.min.js')).href);
+    const runtime=await import(pathToFileURL(join(result.path,'xacteryx-engine.min.js')).href);
     assert.equal(typeof runtime.openProjectGame,'function');
     assert.equal(typeof runtime.Script,'function');
     const authored=await import(pathToFileURL(join(result.path,'assets','Cube.js')).href);
     assert.equal(typeof authored.default,'function');
     assert.equal(Object.getPrototypeOf(authored.default.prototype),runtime.Script.prototype);
-    assert.deepEqual((await readdir(result.path)).sort(),['assets','index.html','run.bat','xactora-engine.min.js']);
+    assert.deepEqual((await readdir(result.path)).sort(),['assets','index.html','run.bat','xacteryx-engine.min.js']);
 });
 
 test('editor exposes one project export action wired to the build pipeline',async()=>{
@@ -89,19 +89,19 @@ test('published engine is copied verbatim and legacy preview is retired',async()
     const {readFile}=await import('node:fs/promises');
     const source=await readFile(new URL('../editor/editor-projects.js',import.meta.url),'utf8');
     assert.match(source,/await this\.collectBuildAssets\(p,\{startScene/);
-    assert.match(source,/await copyFile\(engineFile,join\(stage,'xactora-engine\.min\.js'\)\)/);
+    assert.match(source,/await copyFile\(engineFile,join\(stage,'xacteryx-engine\.min\.js'\)\)/);
     assert.doesNotMatch(source,/serveGamePreview|legacyExport/);
     assert.doesNotMatch(source,/compiledText\.replace\(/);
 });
 
 // Migrated from the retired export tests: publication is the only packaging path.
 function publishedManifest(html){
-    const match=html.match(/window\.__XACTORA_CONFIG__=(.*);<\/script>/);
+    const match=html.match(/window\.__XACTORYX_CONFIG__=(.*);<\/script>/);
     assert.ok(match,'Expected embedded validated manifest');
     return JSON.parse(match[1]);
 }
 async function buildFixture(t){
-    const base=await mkdtemp(join(tmpdir(),'xactora-publication-'));
+    const base=await mkdtemp(join(tmpdir(),'xacteryx-publication-'));
     t.after(()=>rm(base,{recursive:true,force:true}));
     const service=new EditorProjects(base);
     const project=await service.run('create',{base,name:'Publication',document:scene()});
@@ -133,7 +133,7 @@ test('publication validates script authorization, dependencies and retains proje
     const {project,call}=await buildFixture(t);
     const entry=await call('assetCreate',{name:'Logic',kind:'script'});
     const helper=await call('assetCreate',{name:'Helper',kind:'script'});
-    const source='import { value } from "./Helper.js"; import { Script } from "xactora"; export default class Logic extends Script { onUpdate(){ this.actant.name=value; } }';
+    const source='import { value } from "./Helper.js"; import { Script } from "xacteryx"; export default class Logic extends Script { onUpdate(){ this.actant.name=value; } }';
     await writeFile(join(project.path,'assets','Logic.js'),source);
     await writeFile(join(project.path,'assets','Helper.js'),'export const value="Loaded";');
     const document=scene();document.entities[document.root].components.script={asset:entry.id};
@@ -143,7 +143,7 @@ test('publication validates script authorization, dependencies and retains proje
     const manifest=publishedManifest(await readFile(join(result.path,'index.html'),'utf8'));
     assert.deepEqual(manifest.scripts,[entry.id]);
     assert.equal(manifest.assets[helper.id],'Helper.js');
-    assert.match(await readFile(join(result.path,'assets','Logic.js'),'utf8'),/xactora-engine\.min\.js/);
+    assert.match(await readFile(join(result.path,'assets','Logic.js'),'utf8'),/xacteryx-engine\.min\.js/);
     assert.equal(await readFile(join(project.path,'assets','Logic.js'),'utf8'),source);
     await writeFile(join(project.path,'assets','Logic.js'),'import Missing from "./NotFound.js"; export default Missing;');
     await assert.rejects(call('projectBuild',{trustedScripts:true}),/preflight|module|Script/i);
@@ -170,7 +170,7 @@ test('laboratory packaged fixture uses the published manifest and asset layout',
     for(const sceneName of manifest.scenes)assert.ok((await stat(new URL('assets/scenes/'+sceneName,root))).isFile());
     for(const path of Object.values(manifest.assets))assert.ok((await stat(new URL('assets/'+path,root))).isFile());
     const script=await readFile(new URL('assets/Motion.js',root),'utf8');
-    assert.match(script,/build\/xactora-engine\.min\.js/);
+    assert.match(script,/build\/xacteryx-engine\.min\.js/);
     const audit=await readFile(new URL('../lab/packaged-runtime-audit.js',import.meta.url),'utf8');
     assert.match(audit,/publication/);
     assert.doesNotMatch(audit,/open\(canvas,new URL\('\.\/runtime-package\/game\.json'/);

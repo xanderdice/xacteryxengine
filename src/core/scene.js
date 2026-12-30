@@ -3,8 +3,9 @@ import {fixedProcessField} from '../gpu/resource-policy.js';
 import {impliesMotion} from '../renderer/mobility.js';
 import {sceneSettings} from './scene-settings.js';
 import {describeSceneAnimation, sceneGLB} from '../assets/glb-instance-nodes.js';
+import {animationGraphDocument} from '../assets/project-resources.js';
 import {scriptBindings,validateScriptBindings} from './scripts.js';
-import { assetIdValid } from '../assets/asset-input.js';
+import { assetIdValid, decodeExactBase64 } from '../assets/asset-input.js';
 import { validGuid, validateTags, workerIdentityLimit, lightTypes } from './world.js';
 import {PhysicsPresentation} from './physics-presentation.js';
 import { SimulationInput } from './input.js';
@@ -32,7 +33,7 @@ const schemas = {
         shadowSoftness: 'number', shadowStrength: 'number', shadowNear: 'number',
         volumetric:'boolean', volumetricIntensity:'number', shadowFilter: 'string', shadowAngularRadius: 'number', shadowMaxPenumbra: 'number' },
     lightProbe: {mode:'string',mobility:'string',bakeMode:'string',halfExtent:3,blendDistance:'number',resolution:'number',captureSky:'boolean',reflectionAsset:'string',bakeData:'string'},
-    animator: {asset:'asset',clip:'number',playing:'boolean',loop:'boolean',speed:'number',fadeDuration:'number'},
+    animator: {asset:'asset',graph:'asset',clip:'number',playing:'boolean',loop:'boolean',speed:'number',fadeDuration:'number'},
     render: { mesh: 'asset', material: 'asset', color: 4, castShadows: 'boolean',
         receiveShadows: 'boolean', lod: 'boolean', impostor: 'boolean', occluder: 'boolean', occlusionCull: 'boolean', mobility: 'string' },
     gaussianSplat: {asset:'string',sourceAxes:'string',processPreset:'string',lod:'boolean',relighting:'boolean',castShadows:'boolean',receiveShadows:'boolean',windResponse:'number'},
@@ -88,7 +89,7 @@ const componentDefaults = {
         volumetric:false, volumetricIntensity:1, shadowAngularRadius:.27, shadowMaxPenumbra:12
     },
     lightProbe:{mode:'both',mobility:'static',bakeMode:'auto',halfExtent:[4,3,4],blendDistance:1,resolution:32,captureSky:true,reflectionAsset:'',bakeData:''},
-    animator:{asset:'',clip:0,playing:true,loop:true,speed:1,fadeDuration:0},
+    animator:{asset:'',graph:'',clip:0,playing:true,loop:true,speed:1,fadeDuration:0},
     render: {
         mesh:'box', material:'matte', color:[1,1,1,1], castShadows:true, receiveShadows:true,
         lod:true, impostor:true, occlusionCull:true, mobility:'static'
@@ -215,6 +216,116 @@ function validateDocumentMetadata(scene) {
     if (scene.metadata !== undefined && !plain(scene.metadata)) fail('invalid scene metadata');
     if (Object.hasOwn(scene, 'settings')) sceneSettings(scene.settings);
 }
+// Component-specific validation remains in the scene document authority.
+const componentValidators = {
+    lightProbe(out) {
+        const probe = {...componentDefaults.lightProbe, ...out};
+        if (!enums.lightProbe.mode.includes(probe.mode) || !enums.lightProbe.mobility.includes(probe.mobility) ||
+            !enums.lightProbe.bakeMode.includes(probe.bakeMode) || !enums.lightProbe.resolution.includes(probe.resolution) ||
+            !probe.halfExtent.every(value => value > 0) || probe.blendDistance <= 0 ||
+            probe.blendDistance > Math.min(...probe.halfExtent)) fail('invalid lightProbe volume');
+        if (probe.reflectionAsset !== '' && !assetIdValid(probe.reflectionAsset)) fail('invalid lightProbe reflectionAsset');
+        if (probe.bakeData) {
+            if (probe.bakeData.length >= 256 * 1024) fail('lightProbe bakeData too large');
+            let baked;
+            try { baked = JSON.parse(probe.bakeData); } catch { fail('invalid lightProbe bakeData JSON'); }
+            if (!plain(baked) || Object.keys(baked).some(key => !['sh', 'reflection'].includes(key)) ||
+                !baked.sh && !baked.reflection) fail('invalid lightProbe bakeData');
+            if (baked.sh && (!Array.isArray(baked.sh) || baked.sh.length !== 36 ||
+                !baked.sh.every(Number.isFinite))) fail('invalid lightProbe SH');
+            if (baked.reflection) {
+                const cube = baked.reflection;
+                if (!plain(cube) || cube.size !== 32 || !Array.isArray(cube.levels) ||
+                    cube.levels.length !== 6) fail('invalid lightProbe reflection');
+                for (let mip = 0; mip < 6; mip++) {
+                    const size = 32 >> mip;
+                    const level = cube.levels[mip];
+                    if (!Array.isArray(level) || level.length !== 6) fail('invalid lightProbe reflection faces');
+                    for (const face of level) {
+                        try {
+                            decodeExactBase64(face, size * size * 8, 'lightProbe reflection base64');
+                        } catch (error) {
+                            fail(error.message);
+                        }
+                    }
+                }
+            }
+        }
+    },
+    animator(out) {
+        if (!Number.isSafeInteger(out.clip ?? 0) || (out.clip ?? 0) < 0 ||
+            (out.fadeDuration ?? 0) < 0) fail('invalid animator configuration');
+    },
+    rigidbody(out) {
+        if (!enums.rigidbody.type.includes(out.type) || (out.mass ?? 1) < .0001 ||
+            (out.restitution ?? 0) < 0 || (out.restitution ?? 0) > 1 ||
+            (out.friction ?? .5) < 0 || (out.friction ?? .5) > 1 ||
+            (out.angularDamping ?? .05) < 0) fail('invalid rigidbody configuration');
+    },
+    character(out) {
+        try { characterConfig(out); } catch (error) { fail(error.message); }
+        if ((out.speed ?? 4) < 0 || (out.jumpSpeed ?? 5) < 0) fail('invalid character speed');
+        for (const key of ['layer', 'mask']) {
+            if (out[key] !== undefined && (!Number.isInteger(out[key]) || out[key] < 0 ||
+                out[key] > 0xffffffff)) fail('invalid character collision filter');
+        }
+    },
+    script(out) {
+        if (out.bindings !== undefined) {
+            if (out.asset) fail('script bindings cannot coexist with legacy asset');
+            delete out.asset;
+        }
+        if (out.asset !== undefined && out.asset !== '' && !assetIdValid(out.asset)) {
+            fail('invalid script asset reference');
+        }
+    },
+    audioSource(out) {
+        if (out.clip && (!out.clip.startsWith('asset-') || !validGuid(out.clip))) fail('invalid audio clip reference');
+        if (!audioBuses.includes(out.bus ?? 'master') || (out.volume ?? 1) < 0 ||
+            (out.volume ?? 1) > 1) fail('invalid audio bus or volume');
+        if ((out.refDistance ?? 1) <= 0 || (out.maxDistance ?? 100) < (out.refDistance ?? 1) ||
+            (out.rolloff ?? 1) < 0) fail('invalid audio spatial distances');
+    },
+    gaussianSplat(out) {
+        try { gaussianSplatSettings(out); } catch (error) { fail(error.message); }
+    },
+    volumeEffect(out) {
+        try { volumeEffectSettings(out); } catch (error) { fail(error.message); }
+    },
+    particleSystem(out) {
+        try { vfxSettings(out); } catch (error) { fail(error.message); }
+    },
+    render(out) {
+        if (!out.mesh || !out.material) fail('render requires mesh and material');
+        if (out.mobility !== undefined && !enums.render.mobility.includes(out.mobility)) {
+            fail('invalid render mobility');
+        }
+    },
+    light(out) {
+        if (!enums.light.type.includes(out.type)) fail('unsupported light type');
+        if (out.bakeMode !== undefined && !enums.light.bakeMode.includes(out.bakeMode)) fail('invalid bake mode');
+        if (out.mobility !== undefined && !enums.light.mobility.includes(out.mobility)) fail('invalid light mobility');
+    },
+    collider(out) {
+        if (!enums.collider.type.includes(out.type ?? 'box')) fail('unsupported collider type');
+        if ((out.radius ?? .5) <= 0 || out.halfExtents?.some(value => value <= 0)) {
+            fail('invalid collider dimensions');
+        }
+    },
+    cameraController(out) {
+        const {mode, speed, sensitivity, distance, collisionRadius} = {...cameraControllerDefaults, ...out};
+        if (!cameraModes.includes(mode) || speed < 0 || sensitivity < 0 ||
+            distance <= 0 || collisionRadius <= 0) fail('invalid camera controller configuration');
+    },
+    camera(out) {
+        if (out.followOffset !== undefined && !validFollowOffset(out.followOffset)) {
+            fail('invalid camera follow offset');
+        }
+        if (!((out.near ?? .1) > 0 && (out.far ?? 1000) > (out.near ?? .1) &&
+            (out.fov ?? 60) > 0 && (out.fov ?? 60) < 180)) fail('invalid camera projection');
+    }
+};
+
 function componentData(type, data, resolveAsset, capture) {
     if (!Object.hasOwn(schemas, type) || !plain(data)) fail('unsupported component ' + type);
     const schema = schemas[type], out = {};
@@ -226,9 +337,9 @@ function componentData(type, data, resolveAsset, capture) {
         if (!Object.hasOwn(schema, key)) fail('unsupported ' + type + '.' + key);
         const kind = schema[key];
         if(kind==='scriptBindings')out[key]=validateScriptBindings(value);
-        else if (type==='animator'&&key==='asset'){
+        else if (type==='animator'&&(key==='asset'||key==='graph')){
             if(typeof value!=='string')fail('invalid animator asset');
-            out.asset=value;
+            out[key]=value;
         }
         else if (kind === 'asset') out[key] = resolveAsset(value);
         else if(kind==='actant'){if(value!==''&&!validGuid(value)&&!(!capture&&Number.isInteger(value)&&value>=0))fail('invalid actant reference');out[key]=value;}
@@ -238,67 +349,8 @@ function componentData(type, data, resolveAsset, capture) {
             out[key] = value;
         }
     }
-    if(type==='lightProbe'){
-        const probe={...componentDefaults.lightProbe,...out};
-        if(!enums.lightProbe.mode.includes(probe.mode)||!enums.lightProbe.mobility.includes(probe.mobility)||!enums.lightProbe.bakeMode.includes(probe.bakeMode)||!enums.lightProbe.resolution.includes(probe.resolution)||!probe.halfExtent.every(v=>v>0)||probe.blendDistance<=0||probe.blendDistance>Math.min(...probe.halfExtent))fail('invalid lightProbe volume');
-        if(probe.reflectionAsset!==''&&!assetIdValid(probe.reflectionAsset))fail('invalid lightProbe reflectionAsset');
-        if(probe.bakeData){
-            if(probe.bakeData.length>=256*1024)fail('lightProbe bakeData too large');
-            let baked;try{baked=JSON.parse(probe.bakeData);}catch{fail('invalid lightProbe bakeData JSON');}
-            if(!plain(baked)||Object.keys(baked).some(k=>!['sh','reflection'].includes(k))||!baked.sh&&!baked.reflection)fail('invalid lightProbe bakeData');
-            if(baked.sh&&(!Array.isArray(baked.sh)||baked.sh.length!==36||!baked.sh.every(Number.isFinite)))fail('invalid lightProbe SH');
-            if(baked.reflection){
-                const cube=baked.reflection;
-                if(!plain(cube)||cube.size!==32||!Array.isArray(cube.levels)||cube.levels.length!==6)fail('invalid lightProbe reflection');
-                for(let i=0;i<6;i++){
-                    const size=32>>i,level=cube.levels[i];
-                    if(!Array.isArray(level)||level.length!==6)fail('invalid lightProbe reflection faces');
-                    for(const face of level){
-                        if(typeof face!=='string'||face.length!==Math.ceil(size*size*8/3)*4||!/^[A-Za-z0-9+/]*={0,2}$/.test(face))fail('invalid lightProbe reflection base64');
-                        const bytes=Uint8Array.from(atob(face),c=>c.charCodeAt(0));
-                        if(bytes.length!==size*size*8)fail('invalid lightProbe reflection byte count');
-                    }
-                }
-            }
-        }
-    }
-    if(type==='animator'){
-        if(!Number.isSafeInteger(out.clip??0)||(out.clip??0)<0||(out.fadeDuration??0)<0)fail('invalid animator configuration');
-        return {...componentDefaults.animator,...out};
-    }
-    if (type === 'rigidbody') {
-        if (!enums.rigidbody.type.includes(out.type) || (out.mass ?? 1) < .0001 || (out.restitution ?? 0) < 0 || (out.restitution ?? 0) > 1 || (out.friction ?? .5) < 0 || (out.friction ?? .5) > 1 || (out.angularDamping ?? .05) < 0) fail('invalid rigidbody configuration');
-    }
-    if (type === 'character') {
-        try { characterConfig(out); } catch (error) { fail(error.message); }
-        if ((out.speed ?? 4) < 0 || (out.jumpSpeed ?? 5) < 0) fail('invalid character speed');
-        for (const key of ['layer','mask']) if (out[key] !== undefined && (!Number.isInteger(out[key]) || out[key] < 0 || out[key] > 0xffffffff)) fail('invalid character collision filter');
-    }
-    if(type==='script'&&out.bindings!==undefined){if(out.asset)fail('script bindings cannot coexist with legacy asset');delete out.asset;}
-    if (type === 'script' && out.asset !== undefined && out.asset !== '' && !assetIdValid(out.asset)) fail('invalid script asset reference');
-    if (type === 'audioSource') {
-        if (out.clip && (!out.clip.startsWith('asset-') || !validGuid(out.clip))) fail('invalid audio clip reference');
-        if (!audioBuses.includes(out.bus ?? 'master') || (out.volume ?? 1) < 0 || (out.volume ?? 1) > 1) fail('invalid audio bus or volume');
-        if ((out.refDistance ?? 1) <= 0 || (out.maxDistance ?? 100) < (out.refDistance ?? 1) || (out.rolloff ?? 1) < 0) fail('invalid audio spatial distances');
-    }
-    if(type==='gaussianSplat'){try{gaussianSplatSettings(out);}catch(error){fail(error.message);}}
-    if(type==='volumeEffect'){try{volumeEffectSettings(out);}catch(error){fail(error.message);}}
-    if(type==='particleSystem'){try{vfxSettings(out);}catch(error){fail(error.message);}}
-    if (type === 'render' && (!out.mesh || !out.material)) fail('render requires mesh and material');
-    if (type === 'light' && !enums.light.type.includes(out.type)) fail('unsupported light type');
-    if (type === 'collider') {
-        if (!enums.collider.type.includes(out.type ?? 'box')) fail('unsupported collider type');
-        if ((out.radius ?? .5) <= 0 || out.halfExtents?.some(v => v <= 0)) fail('invalid collider dimensions');
-    }
-    if (type === 'light' && out.bakeMode !== undefined && !enums.light.bakeMode.includes(out.bakeMode)) fail('invalid bake mode');
-    if (type === 'light' && out.mobility !== undefined && !enums.light.mobility.includes(out.mobility)) fail('invalid light mobility');
-    if (type === 'render' && out.mobility !== undefined && !enums.render.mobility.includes(out.mobility)) fail('invalid render mobility');
-    if(type==='cameraController'){
-        const {mode,speed,sensitivity,distance,collisionRadius}={...cameraControllerDefaults,...out};
-        if(!cameraModes.includes(mode)||speed<0||sensitivity<0||distance<=0||collisionRadius<=0)fail('invalid camera controller configuration');
-    }
-    if (type === 'camera' && out.followOffset!==undefined && !validFollowOffset(out.followOffset)) fail('invalid camera follow offset');
-    if (type === 'camera' && !((out.near ?? .1) > 0 && (out.far ?? 1000) > (out.near ?? .1) && (out.fov ?? 60) > 0 && (out.fov ?? 60) < 180)) fail('invalid camera projection');
+    componentValidators[type]?.(out);
+    if (type === 'animator') return {...componentDefaults.animator, ...out};
     return out;
 }
 function assetRegistry(assets) {
@@ -340,8 +392,8 @@ function captureComponent(type,data,reverse){
         checkRender(data);
     }
     if(type==='animator'&&data._scenePose!==undefined){
-        const {enabled,asset,playing,loop,speed,fadeDuration}=data;
-        data={enabled,asset,clip:data.clipIndex??data.clip??0,playing,loop,speed,fadeDuration};
+        const {enabled,asset,graph,playing,loop,speed,fadeDuration}=data;
+        data={enabled,asset,graph:graph??'',clip:data.clipIndex??data.clip??0,playing,loop,speed,fadeDuration};
     }
     return componentData(type,data,value=>{
         if(!reverse.has(value))fail('unregistered render asset');
@@ -711,7 +763,7 @@ export function instantiateScene(engine, scene, { assets = new Map(), parent = e
                 }else e.addComponent(type,data);
             }
         }
-        bindSceneAnimations(animations,entities,engine.renderer,null,engine.systems?.animation!==false);
+        bindSceneAnimations(animations,entities,engine.renderer,null,engine.systems?.animation!==false,assets);
         if(cameraReferences.length){
             const remapped=documentOrder&&new Map(documentOrder.map((id,i)=>[id,entities[i].guid]));
             for(const i of cameraReferences){const c=entities[i].getComponent('cameraController');
@@ -768,6 +820,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     const rootGuid=scene.root,mirrors=new Map(),owners=[],expected=new Map(),definitions=new Map(),expectedMorphs=new Map(),morphStates=new Map();
     const sourceKey=(guid,key)=>guid+'/'+key;
     const animationAssets = new Map();
+    const graphDefinitions = new Map();
     const authoredRigs=new Map(),authoredMorphs=new Map();
     const audioActors=[],audioMatrices=new Map();
     const renderAssets=new Map(),renderStates=new Map(),lightStates=new Map(),effectStates=new Map(),cameraStates=new Set();
@@ -812,13 +865,27 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         logical.set(id, describeSceneAnimation(asset));
         staged.set(id, asset);
     }
+    function registerGraph(id, graphs = graphDefinitions, staged = animationAssets, logical = definitions) {
+        if (!id || graphDefinitions.has(id) || graphs.has(id)) return;
+        const graph = assets.get(id);
+        const document = animationGraphDocument(graph);
+        if (!graph?.layers || !document) fail('missing authored animation graph ' + id);
+        for (const layer of graph.layers) for (const state of layer.states.values()) {
+            if (state.asset) registerAnimation(state.asset, staged, logical);
+            for (const point of state.points ?? []) if (point.asset) registerAnimation(point.asset, staged, logical);
+        }
+        graphs.set(id, document);
+    }
     // Validate catalog documents with the same codec before publishing mirrors.
-    function prepareCatalogDocument(document,renders=renderAssets,staged=animationAssets,logical=definitions){
+    function prepareCatalogDocument(document,renders=renderAssets,staged=animationAssets,logical=definitions,graphs=graphDefinitions){
         validateRuntimePrefab({world,renderer},document,assets);
         for(const node of document.nodes){
             if(!remoteAudio&&node.components.some(c=>workerAudioTypes.includes(c.type)))fail('runtime prefab audio requires remote audio');
             for (const {type, data} of node.components) {
-                if (type === 'animator' && data.asset) registerAnimation(data.asset, staged, logical);
+                if (type === 'animator' && data.asset) {
+                    registerAnimation(data.asset, staged, logical);
+                    if (data.graph) registerGraph(data.graph, graphs, staged, logical);
+                }
                 if (type === 'render') addRenderAssets(data, renders);
                 if (type === 'gaussianSplat') addSplatAsset(data, renders);
             }
@@ -827,15 +894,17 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     for(const [,document] of prefabs)prepareCatalogDocument(document);
     function stagePrefab(document){
         if(closed||!deferredPrefabs.length)fail('deferred prefab registration unavailable');
-        const renders = new Map(), staged = new Map(), logical = new Map();
-        prepareCatalogDocument(document, renders, staged, logical);
+        const renders = new Map(), staged = new Map(), logical = new Map(), graphs = new Map();
+        prepareCatalogDocument(document, renders, staged, logical, graphs);
         if (interpolatePhysics && !interpolatePoses && [...staged.values()].some(asset => sceneGLB(asset).meshes.size)) {
             fail('deferred rig requires consumer pose interpolation');
         }
         return {
             renderAssets: [...renders].map(([id, {kind}]) => [id, kind]),
             animationAssets: [...logical],
+            graphAssets: [...graphs],
             commit() {
+                for (const [id, document] of graphs) graphDefinitions.set(id, document);
                 for (const [id, entry] of renders) renderAssets.set(id, entry);
                 for (const [id, asset] of staged) animationAssets.set(id, asset);
             }
@@ -848,6 +917,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
         const description={};
         if(n.animation){
             registerAnimation(n.animation.data.asset);
+            if (n.animation.data.graph) registerGraph(n.animation.data.graph);
             for(const part of n.animation.parts.values()){
                 if(!part.renders.length)continue;
                 const consumers=part.renders.map(({i})=>documentOrder[i]);
@@ -875,6 +945,7 @@ export function createWorkerScenePresentation(renderer,scene,{assets=new Map(),r
     const combinedInterpolation=interpolatePoses&&interpolatePhysics;
     let simulationOptions={
         animationAssets: [...definitions],
+        graphAssets: [...graphDefinitions],
         ...(prefabs.length?{prefabs}:{}),
         ...(deferredPrefabs.length?{deferredPrefabs}:{}),
         renderAssets:[...renderAssets].map(([id,{kind}])=>[id,kind]),

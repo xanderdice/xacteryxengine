@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 import {EditorProjects} from '../editor/editor-projects.js';
 import {exportSplitBuild} from '../editor/split-build.js';
-import {World} from '../build/xactora-engine.min.js';
+import {World} from '../build/xacteryx-engine.min.js';
 
 async function freePort(){
  const {createServer:server}=await import('node:net');
@@ -21,7 +21,7 @@ async function upgrade(port){
  });
 }
 export async function verifySplitBoot(){
- const base=await mkdtemp(join(tmpdir(),'xactora-split-physical-'));
+ const base=await mkdtemp(join(tmpdir(),'xacteryx-split-physical-'));
  let child,peer;
  try{
   // This Node-only fixture serializer is not part of the browser public API.

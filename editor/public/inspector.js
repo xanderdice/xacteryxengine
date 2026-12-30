@@ -279,7 +279,7 @@ async function animatorClips(body,component,edit,animatorInfo,previewClip){
     }
 }
 
-export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,bakeProbe,clearProbe,scriptLabel,scriptSchema,sceneActants}){
+export function renderComponents(parent,nodes,{animatorInfo,previewClip,editAnimGraph,edit,pick,remove,copy,paste,clipboardType,project,inspectMaterial,interior,flipZ,lodDiagnostic,lightDiagnostic,bakeProbe,clearProbe,scriptLabel,scriptSchema,sceneActants}){
     const common=Object.keys(sceneComponentSchemas).filter(type=>nodes.every(n=>Object.hasOwn(n.components,type)));
     for(const type of common){
         const components=nodes.map(n=>n.components[type]),body=componentSection(parent,type,true);
@@ -305,10 +305,11 @@ export function renderComponents(parent,nodes,{animatorInfo,previewClip,edit,pic
                 void animatorClips(body,components[0],edit,animatorInfo,previewClip);
                 continue;
             }
-            const reference=type==='animator'&&key==='asset'?'model':type==='gaussianSplat'&&key==='asset'?'gaussianSplat':kind==='actant'?'actant':kind==='asset'?key:type==='audioSource'&&key==='clip'?'audio':null;
+            const reference=type==='animator'&&key==='graph'?'animgraph':type==='animator'&&key==='asset'?'model':type==='gaussianSplat'&&key==='asset'?'gaussianSplat':kind==='actant'?'actant':kind==='asset'?key:type==='audioSource'&&key==='clip'?'audio':null;
             if(reference&&(project||reference==='actant'||reference==='mesh'||reference==='material')){
                 const b=body.ownerDocument.createElement('button');b.type='button';b.textContent=mixed?'Valores distintos':values[0]||'Elegir…';b.onclick=()=>pick(reference,mixed?'':values[0],v=>edit(type,key,v));
                 inlineProperty(labelControl(body,key,b),[b],{...state,label:key,clearLabel:'Quitar referencia',unsetLabel:'Sin referencia'});
+                if(type==='animator'&&key==='graph'&&!mixed&&values[0]&&editAnimGraph)button(body,'Editar Graph',()=>void Promise.resolve(editAnimGraph(values[0])).catch(console.error));
                 if(reference==='material'&&!mixed&&inspectMaterial&&values[0]?.startsWith('asset-')&&!values[0].includes(':'))button(body,'Inspeccionar material',()=>inspectMaterial(values[0]));
             }else field(body,key,values[0],(v,axis)=>edit(type,key,v,axis),options,state);
         }

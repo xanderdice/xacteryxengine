@@ -1,8 +1,8 @@
-<p align="center"><img src="editor/public/xactoraengine.webp" width="240" alt="Xactora Engine"></p>
+<p align="center"><img src="editor/public/xacteryxengine.webp" width="240" alt="Xacteryx Engine"></p>
 
-# Xactora Engine — JavaScript 3D game engine for WebGPU
+# Xacteryx Engine — JavaScript 3D game engine for WebGPU
 
-Build 3D browser games and interactive websites with **JavaScript, WebGPU and WGSL**. Xactora includes a visual scene editor, a standalone runtime and a local performance lab. Import a GLB model, add physics and scripts, then export your game for static hosting.
+Build 3D browser games and interactive websites with **JavaScript, WebGPU and WGSL**. Xacteryx includes a visual scene editor, a standalone runtime and a local performance lab. Import a GLB model, add physics and scripts, then export your game for static hosting.
 
 [Quick start](#quick-start) · [First scene in JavaScript](#first-scene-in-javascript) · [Editor guide](docs/EDITOR.md) · [API](docs/API.md) · [Performance test](#webgpu-occlusion-test) · [Changelog](CHANGELOG.md)
 
@@ -27,7 +27,7 @@ npm start
 
 On Windows, run `START.bat`: it builds the runtime when missing or outdated and opens the editor. The editor requires the local Node.js service. Serve exported games over HTTPS or localhost. Opening the files directly with `file://` will not work.
 
-## Why use Xactora?
+## Why use Xacteryx?
 
 - **Keep gameplay on its own clock.** A Web Worker runs the simulation, scripts and physics. The main thread handles rendering, so a slow GPU frame can be skipped while simulation continues within CPU limits.
 - **Control the cost of large scenes.** GPU instancing, indirect draws, frustum culling, hierarchical depth (Hi-Z), level of detail (LOD) and spatial streaming work together to reduce unnecessary geometry.
@@ -46,7 +46,7 @@ With the local server running, create the following two files. The example uses 
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>My first Xactora scene</title>
+  <title>My first Xacteryx scene</title>
 </head>
 <body>
   <canvas id="game" width="800" height="450" tabindex="0"></canvas>
@@ -120,7 +120,7 @@ These counts cover instanced geometry in a controlled scene. They exclude depth 
 
 ## Building and reporting issues
 
-`npm run build` generates `build/xactora-engine.min.js` and `build/editor.html`. Import the engine as an ES module. Keep the generated package layout intact when deploying a game. Only enable project scripts you trust.
+`npm run build` generates `build/xacteryx-engine.min.js` and `build/editor.html`. Import the engine as an ES module. Keep the generated package layout intact when deploying a game. Only enable project scripts you trust.
 
 Run `npm run check` for JavaScript syntax and `npm test` for automated regression tests. For rendering issues, include the engine version, browser, OS, GPU, reproduction steps, expected result and a minimal scene you can share. Remove private project data from reports.
 
@@ -139,10 +139,10 @@ The Node regression suite requires specific assets and cannot substitute an
 arbitrary operator-selected model.
 
 To provide those assets without changing the source distribution, set
-`XACTORA_TEST_ASSETS` to a local directory that mirrors repository paths:
+`XACTORYX_TEST_ASSETS` to a local directory that mirrors repository paths:
 
 ```text
-Xactora Test Assets/
+Xacteryx Test Assets/
   tests/fixtures/animated-robot.glb
   editor/public/audits/assets/lod-sample.glb
   editor/public/audits/assets/animated-robot.glb
@@ -152,7 +152,7 @@ Xactora Test Assets/
 ```
 
 Other paths, when required, are listed in the audit JSON's `product.fixtureStatus.missing`.
-For Windows PowerShell, set `$env:XACTORA_TEST_ASSETS = 'C:\Xactora Test Assets'`
+For Windows PowerShell, set `$env:XACTORYX_TEST_ASSETS = 'C:\Xacteryx Test Assets'`
 before starting the editor or running the suite. The product audit temporarily
 installs only absent assets and removes its own copies afterward. Without the
 folder, missing-resource tests still run and report failures; they are not
@@ -162,12 +162,12 @@ Node access to local folders.
 ### Optional native regression assets
 
 The six original GLB regression assets are distributed separately from the source ZIP.
-Extract the companion `xactora-test-assets.zip` **beside** the extracted engine folder:
+Extract the companion `xacteryx-test-assets.zip` **beside** the extracted engine folder:
 
 ```text
 parent/
-  xactora-engine-0.10.160/
-  xactora-test-assets/
+  xacteryx-engine-0.10.160/
+  xacteryx-test-assets/
     editor/public/audits/assets/*.glb
     tests/fixtures/animated-robot.glb
 ```
@@ -175,7 +175,7 @@ parent/
 The Node product audit temporarily installs these resources for its tests, then
 removes the temporary copies. The local editor server reads only the exact
 `lod-sample.glb` viewport regression file from the external directory.
-`XACTORA_TEST_ASSETS` can point to a different external fixture directory.
+`XACTORYX_TEST_ASSETS` can point to a different external fixture directory.
 The Unified Update Lab still requires only one manually selected operator GLB.
 Without the companion assets, the corresponding regression checks report missing
 fixtures; they are not silently skipped.

@@ -150,7 +150,7 @@ export class VisibilityCells {
         }
     }
     setScene(id){
-        this.flush();this.key=id?'xactora.visibility.1.'+id:null;
+        this.flush();this.key=id?'xacteryx.visibility.1.'+id:null;
         this.reset();this.baked.clear();
     }
     flush(){

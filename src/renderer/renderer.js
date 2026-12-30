@@ -174,6 +174,8 @@ export class Renderer {
         this.cameraF = new Float32Array(this.cameraData);
         this.cameraU = new Uint32Array(this.cameraData);
         this._eyeScratch = new Float32Array(3);
+        this._lightPosScratch = new Float32Array(3);
+        this._lightValuesScratch = new Array(16);
         this._upScratch = new Float32Array([0, 1, 0]);
         this.lightData = new Float32Array(INITIAL_LIGHTS * 16);
         this.lightUploadedCount=0;
@@ -236,14 +238,14 @@ export class Renderer {
             layout:shadowLayout,
             vertex:{module:sh,entryPoint:'vs',buffers:[{arrayStride:32,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]},
             primitive:descriptor.primitive,
-            depthStencil:descriptor.depthStencil
+            depthStencil:{...descriptor.depthStencil,format:'depth16unorm'}
         }),
             variants({
             layout:maskLayout,
             vertex:{module:mask,entryPoint:'vs',buffers:[{arrayStride:32,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:2,offset:24,format:'float32x2'}]}]},
             fragment:{module:mask,entryPoint:'fs',targets:[]},
             primitive:descriptor.primitive,
-            depthStencil:descriptor.depthStencil
+            depthStencil:{...descriptor.depthStencil,format:'depth16unorm'}
         }),
             variants({...descriptor,vertex:{...vertex,constants:{USE_WIND:1}}}),
             variants({
@@ -1179,10 +1181,16 @@ export class Renderer {
             candidates.push(slot);
         }
         // A bounded insertion selection avoids allocating sort closures and scratch arrays.
-        for(let i=0;i<Math.min(MAX_LOCAL_PROBES,candidates.length);i++){
-            let nearest=i;
-            for(let j=i+1;j<candidates.length;j++)if(candidates[j].distance<candidates[nearest].distance)nearest=j;
-            if(nearest!==i){const swap=candidates[i];candidates[i]=candidates[nearest];candidates[nearest]=swap;}
+        for (let i = 0; i < Math.min(MAX_LOCAL_PROBES, candidates.length); i++) {
+            let nearest = i;
+            for (let j = i + 1; j < candidates.length; j++) {
+                if (candidates[j].distance < candidates[nearest].distance) nearest = j;
+            }
+            if (nearest !== i) {
+                const swap = candidates[i];
+                candidates[i] = candidates[nearest];
+                candidates[nearest] = swap;
+            }
         }
         const count=Math.min(candidates.length,MAX_LOCAL_PROBES);
         // Keep existing slots while their probes remain in the nearest set.
@@ -1302,8 +1310,14 @@ export class Renderer {
                     const sunColor=cycle?.color??color;
                     atmosphereDirection=direction;atmosphereColor=sunColor;
                     atmosphereIntensity=intensity*(cycle?.intensity??1)*(weather?.sunScale??1);
-                    f.set([...direction, bake?.omitSun?0:atmosphereIntensity], 44);
-                    f.set([...sunColor, 0], 48);
+                    f[44] = direction[0];
+                    f[45] = direction[1];
+                    f[46] = direction[2];
+                    f[47] = bake?.omitSun ? 0 : atmosphereIntensity;
+                    f[48] = sunColor[0];
+                    f[49] = sunColor[1];
+                    f[50] = sunColor[2];
+                    f[51] = 0;
                     this.cameraU[58] = bake?.omitShadow?0:this.shadows.register(light, [mat[12],mat[13],mat[14]], direction,bake?.mask?this.directBake:null);
                     this.volumetricSun=light.volumetric&&intensity>0&&!bake?.omitSun?Math.max(0,Math.min(16,light.volumetricIntensity??1)):0;
                     sun = true;
@@ -1314,7 +1328,10 @@ export class Renderer {
                 localRegistered++;
                 const range = Number.isFinite(light.range) ? Math.max(.01,light.range) : 10;
                 if (!(intensity > 0)) { localCulled++; continue; }
-                const position = [mat[12], mat[13], mat[14]];
+                const position = this._lightPosScratch;
+                position[0] = mat[12];
+                position[1] = mat[13];
+                position[2] = mat[14];
                 // Sphere encloses the entire point/spot influence, not merely its origin.
                 // Only direct lighting is culled here; future reflection/GI passes need their own lists.
                 if (this.lightCulling && !sphereVisible(planes,position,range+1e-4*(1+range))) { localCulled++; continue; }
@@ -1323,7 +1340,23 @@ export class Renderer {
                 const j = count++ * 16;
                 const direction = normalize(light.direction || [mat[8], mat[9], mat[10]]);
                 const shadowSlot = this.shadows.register(light, position, direction);
-                const values=[mat[12], mat[13], mat[14], range, ...color, intensity, ...direction, Math.cos((light.outerAngle ?? 35) * Math.PI / 180), Number(light.type === 'spot'), Math.cos((light.innerAngle ?? 20) * Math.PI / 180), shadowSlot, light.volumetric?Math.max(0,Math.min(16,light.volumetricIntensity??1)):0];
+                const values = this._lightValuesScratch;
+                values[0] = mat[12];
+                values[1] = mat[13];
+                values[2] = mat[14];
+                values[3] = range;
+                values[4] = color[0];
+                values[5] = color[1];
+                values[6] = color[2];
+                values[7] = intensity;
+                values[8] = direction[0];
+                values[9] = direction[1];
+                values[10] = direction[2];
+                values[11] = Math.cos((light.outerAngle ?? 35) * Math.PI / 180);
+                values[12] = Number(light.type === 'spot');
+                values[13] = Math.cos((light.innerAngle ?? 20) * Math.PI / 180);
+                values[14] = shadowSlot;
+                values[15] = light.volumetric ? Math.max(0, Math.min(16, light.volumetricIntensity ?? 1)) : 0;
                 if(!lightDirty){
                     lightDirty=count>uploaded||this.lightBuffer!==previousLightBuffer||values.length!==16;
                     // Object.is preserves signed zero; never assume NaN payloads are identical.
@@ -1340,8 +1373,14 @@ export class Renderer {
         if(!sun&&cycle){
             atmosphereDirection=cycle.direction;atmosphereColor=cycle.color;
             atmosphereIntensity=cycle.intensity*(weather?.sunScale??1);
-            f.set([...cycle.direction,atmosphereIntensity],44);
-            f.set([...cycle.color,0],48);
+            f[44] = cycle.direction[0];
+            f[45] = cycle.direction[1];
+            f[46] = cycle.direction[2];
+            f[47] = atmosphereIntensity;
+            f[48] = cycle.color[0];
+            f[49] = cycle.color[1];
+            f[50] = cycle.color[2];
+            f[51] = 0;
             this.volumetricSun=atmosphereIntensity>0?1:0;
         }
         if(weather?.fogDensity>0&&sun)this.volumetricSun=Math.max(1,this.volumetricSun);

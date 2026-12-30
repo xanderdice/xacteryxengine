@@ -156,6 +156,131 @@ export function samplePose(skeleton,clip=null,time=0,{loop=true,jointPlan=null,b
     if(retainLocalTRS){pose.localTRS=trs;pose.byteLength+=trs.byteLength;}
     return Object.freeze(pose);}
 
+// Reusable local-TRS workspaces for graph evaluation. No arrays or views are
+// created by sampling, blending, or palette composition after initialization.
+export function createPoseBuffer(skeletonOrCount) {
+    const skeleton = typeof skeletonOrCount === 'number' ? null : skeletonOrCount;
+    const count = skeleton ? skeleton.jointCount : skeletonOrCount;
+    if (!Number.isInteger(count) || count < 1 || count > 256 || (skeleton && !rigs.has(skeleton))) throw Error('Invalid pose bone count');
+    const pose = {localTRS: new Float32Array(count * 10), model: new Float32Array(count * 16),
+        palette: new Float32Array(count * 16), local: new Float32Array(16), boneCount: count};
+    if (skeleton) pose.localTRS.set(rigs.get(skeleton).rest);
+    return pose;
+}
+export function resetPoseInto(skeleton, outPose) {
+    const r = rigs.get(skeleton);
+    if (!r || outPose?.boneCount !== r.count) throw Error('Incompatible pose buffer');
+    outPose.localTRS.set(r.rest);
+    return outPose;
+}
+export function samplePoseInto(clip, time, outPose, loop = true) {
+    const c = clips.get(clip), r = rigs.get(clip?.skeleton);
+    if (!c || !r || outPose?.boneCount !== r.count) throw Error('Incompatible clip/pose');
+    outPose.localTRS.set(r.rest);
+    const t = clipTime(clip, time, loop);
+    for (const track of c.data) trackSampleInto(track, t, outPose.localTRS);
+    return outPose;
+}
+// Allocation-free equivalent of trackSample for the graph-only evaluator.
+function trackSampleInto(track, time, out) {
+    const {times, values, width, offset, interpolation, rotation} = track;
+    let a = 0, b = times.length - 1;
+    if (time <= times[0]) b = 0;
+    else if (time >= times[b]) a = b;
+    else while (b - a > 1) {
+        const mid = (a + b) >> 1;
+        if (times[mid] <= time) a = mid;
+        else b = mid;
+    }
+    if (interpolation === 'STEP') {
+        for (let i = 0; i < width; i++) out[offset + i] = values[a * width + i];
+        return;
+    }
+    const fraction = a === b ? 0 : (time - times[a]) / (times[b] - times[a]);
+    if (interpolation === 'CUBICSPLINE') {
+        const dt = times[b] - times[a], f2 = fraction * fraction, f3 = f2 * fraction;
+        const ai = (a * 3 + 1) * width, bi = (b * 3 + 1) * width;
+        for (let i = 0; i < width; i++) {
+            out[offset + i] = (2*f3-3*f2+1)*values[ai+i] + (f3-2*f2+fraction)*dt*values[ai+width+i]
+                + (-2*f3+3*f2)*values[bi+i] + (f3-f2)*dt*values[bi-width+i];
+        }
+        if (rotation) {
+            let norm = 0;
+            for (let i = 0; i < 4; i++) norm += out[offset+i]*out[offset+i];
+            norm = Math.sqrt(norm);
+            for (let i = 0; i < 4; i++) out[offset+i] = norm > 1e-8 ? out[offset+i]/norm : values[ai+i];
+        }
+        return;
+    }
+    if (rotation) slerpQuat(values, values, fraction, out, a*width, b*width, offset);
+    else for (let i = 0; i < width; i++)
+        out[offset+i] = values[a*width+i]*(1-fraction) + values[b*width+i]*fraction;
+}
+export function blendPosesInto(a, b, weight, outPose, mask = null) {
+    if (a?.boneCount !== b?.boneCount || a.boneCount !== outPose?.boneCount || !Number.isFinite(weight)) throw Error('Invalid pose blend');
+    const dst = outPose.localTRS, left = a.localTRS, right = b.localTRS;
+    for (let j = 0; j < a.boneCount; j++) {
+        const k = j * 10, w = Math.max(0, Math.min(1, weight * (mask ? mask[j] : 1)));
+        if (w === 0) { for (let i = 0; i < 10; i++) dst[k + i] = left[k + i]; continue; }
+        for (let i = 0; i < 3; i++) {
+            dst[k + i] = left[k + i] + (right[k + i] - left[k + i]) * w;
+            dst[k + 7 + i] = left[k + 7 + i] + (right[k + 7 + i] - left[k + 7 + i]) * w;
+        }
+        slerpQuat(left, right, w, dst, k + 3, k + 3, k + 3);
+    }
+    return outPose;
+}
+export function addPosesInto(base, layer, reference, weight, outPose, mask = null) {
+    if (base?.boneCount !== layer?.boneCount || base.boneCount !== reference?.boneCount || base.boneCount !== outPose?.boneCount) throw Error('Invalid additive pose');
+    const dst = outPose.localTRS, a = base.localTRS, b = layer.localTRS, r = reference.localTRS;
+    for (let j = 0; j < base.boneCount; j++) {
+        const k = j * 10, w = Math.max(0, Math.min(1, weight * (mask ? mask[j] : 1)));
+        for (let i = 0; i < 3; i++) {
+            dst[k + i] = a[k + i] + (b[k + i] - r[k + i]) * w;
+            dst[k + 7 + i] = a[k + 7 + i] + (b[k + 7 + i] - r[k + 7 + i]) * w;
+        }
+        // Quaternion delta: layer * inverse(reference), then weighted onto base.
+        const x = b[k+3], y = b[k+4], z = b[k+5], q = b[k+6];
+        const rx = -r[k+3], ry = -r[k+4], rz = -r[k+5], rq = r[k+6];
+        const dx = q*rx + x*rq + y*rz - z*ry;
+        const dy = q*ry - x*rz + y*rq + z*rx;
+        const dz = q*rz + x*ry - y*rx + z*rq;
+        const dw = q*rq - x*rx - y*ry - z*rz;
+        const sign = dw < 0 ? -1 : 1;
+        const angle = Math.acos(Math.max(-1, Math.min(1, dw*sign)));
+        const sin = Math.sin(angle), scale = sin > 1e-7 ? Math.sin(angle*w)/sin : w;
+        const ax = dx*sign*scale, ay = dy*sign*scale, az = dz*sign*scale;
+        const aw = Math.cos(angle*w), bx = a[k+3], by = a[k+4], bz = a[k+5], bw = a[k+6];
+        dst[k+3] = aw*bx + ax*bw + ay*bz - az*by;
+        dst[k+4] = aw*by - ax*bz + ay*bw + az*bx;
+        dst[k+5] = aw*bz + ax*by - ay*bx + az*bw;
+        dst[k+6] = aw*bw - ax*bx - ay*by - az*bz;
+    }
+    return outPose;
+}
+export function createHierarchicalBoneMask(skeleton, names) {
+    const r = rigs.get(skeleton);
+    if (!r || !Array.isArray(names)) throw Error('Invalid bone mask');
+    const mask = new Uint8Array(r.count);
+    for (const name of names) {
+        const index = skeleton.names.indexOf(name);
+        if (index < 0) throw Error(`Unknown mask bone: ${name}`);
+        mask[index] = 1;
+    }
+    for (let j = 0; j < r.count; j++) if (r.parents[j] >= 0 && mask[r.parents[j]]) mask[j] = 1;
+    return mask;
+}
+export function composePoseInto(skeleton, pose) {
+    const r = rigs.get(skeleton);
+    if (!r || pose?.boneCount !== r.count) throw Error('Incompatible pose');
+    modelMatrices(r, pose.localTRS, pose.model, pose.local);
+    for (let j = 0; j < r.count; j++) {
+        const k = j * 16;
+        multiply(pose.model, r.inverse, pose.palette, k, k, k);
+    }
+    return pose;
+}
+
 // Interpolate sampled local TRS, never already-composed skin matrices. The
 // consumer needs the existing skeleton and bind data, but no Animator or clip.
 export function continuousPoseClip(clip){return clips.get(clip)?.continuous===true;}

@@ -46,7 +46,7 @@ import { planGLBPackage, validateGLBReimport } from './glb-package.js';
 
 
 const assetPath=(folder,name)=>folder?folder+'/'+name:name;
-const textureCacheFolder='.xactora-textures';
+const textureCacheFolder='.xacteryx-textures';
 const cacheRecipe=/^bc7m6-v1-(?:srgb|linear)-[01]-[01]-[a-f0-9]{64}$/;
 const importable=/\.(ply|xgs|sog|glb|wglm|hdr|mp4|webm|png|jpe?g|webp|gif|ktx2|mat|json|js|wgsl|txt|md|html?|css)$/i;
 // Both directions belong to this request only. Validate the manifest once.
@@ -236,7 +236,7 @@ export async function defaultProjectBase({platform=process.platform,home=homedir
         documents=stdout.trim();
         if(!documents||!isAbsolute(documents))throw Error('No se pudo localizar la carpeta Documentos de Windows');
     }
-    return join(documents??join(home,'Documents'),'xactora proyects');
+    return join(documents??join(home,'Documents'),'xacteryx proyects');
 }
 // Apply the same split to the public Play origin and the exported game.
 function clientDocuments(project) {
@@ -642,7 +642,7 @@ export class EditorProjects {
             this.lodDigests.set(source,cached);
         }
         const identity=lodArtifactIdentity(cached.hash,profile);
-        const folder='.xactora-lod/'+data.id;
+        const folder='.xacteryx-lod/'+data.id;
         const paths=lodLevelPaths(sourcePath,data.meshIndex??0,identity);
         const recipe=paths[0].split('/')[0];
         const readLevels=async()=>{
@@ -685,7 +685,7 @@ export class EditorProjects {
         const levels=deserializeLODArtifact(bytes,identity);
         if(!levels.length)throw Error('LOD cache requires at least one level');
         const parts=serializeLODLevels(levels,identity);
-        for(const part of ['.xactora-lod',folder,folder+'/'+recipe]){
+        for(const part of ['.xacteryx-lod',folder,folder+'/'+recipe]){
             try{await mkdir(join(p.assets,part));}catch(error){if(error.code!=='EEXIST')throw error;}
             await inside(p.assets,part);
         }
@@ -784,7 +784,7 @@ export class EditorProjects {
         if(data.key!==key)return {stored:false}; // dependency changed during capture
         const bytes=upload?await uploadedBytes(upload,size):importedBytes(data.base64);if(bytes.length!==size)throw Error('Invalid preview size');
         if(!this.previewDir){
-            const dir=await mkdtemp(join(tmpdir(),'xactora-preview-'));this.previewDir=dir;this.previewKeys=new Set();
+            const dir=await mkdtemp(join(tmpdir(),'xacteryx-preview-'));this.previewDir=dir;this.previewKeys=new Set();
             process.once('exit',()=>{try{rmSync(dir,{recursive:true,force:true});}catch{/* OS can reclaim abandoned temporary files. */}});
         }
         if(!this.previewKeys.has(key)){
@@ -880,7 +880,7 @@ export class EditorProjects {
         if(path==='scenes/'+session.scene){json(session.document);return;}
         if(path==='game-scripts.js'){
             const entries=session.scripts.map(([key,file])=>[key,'./assets/'+file.split('/').map(encodeURIComponent).join('/')]);
-            const source=`import {registerModuleScripts} from '/build/xactora-engine.min.js';\nconst entries=${JSON.stringify(entries)};\nexport function registerSimulationScripts(registry){return registerModuleScripts(registry,entries.map(([id,path])=>[id,new URL(path,import.meta.url)]));}\n`;
+            const source=`import {registerModuleScripts} from '/build/xacteryx-engine.min.js';\nconst entries=${JSON.stringify(entries)};\nexport function registerSimulationScripts(registry){return registerModuleScripts(registry,entries.map(([id,path])=>[id,new URL(path,import.meta.url)]));}\n`;
             const bytes=Buffer.from(source);
             res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':bytes.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
             res.end(req.method==='HEAD'?undefined:bytes);return;
@@ -894,8 +894,8 @@ export class EditorProjects {
                 // The browser Worker has no import map. Resolve the authored
                 // public engine alias at the HTTP boundary without rewriting disk files.
                 const source=await readFile(file,'utf8');
-                const rewritten=source.replace(/(\b(?:import|export)\s+(?:[^;\n]*?\s+from\s*)?)(["\'])xactora\2/g,
-                    (_match,prefix)=>prefix+"'/build/xactora-engine.min.js'");
+                const rewritten=source.replace(/(\b(?:import|export)\s+(?:[^;\n]*?\s+from\s*)?)(["\'])xacteryx\2/g,
+                    (_match,prefix)=>prefix+"'/build/xacteryx-engine.min.js'");
                 const bytes=Buffer.from(rewritten);
                 res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':bytes.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
                 res.end(req.method==='HEAD'?undefined:bytes);
@@ -992,7 +992,7 @@ export class EditorProjects {
                 const sourceHash=digest.digest('hex');
                 for(const profile of lodProfiles){
                     const identity=lodArtifactIdentity(sourceHash,profile);
-                    const folder='.xactora-lod/'+id;
+                    const folder='.xacteryx-lod/'+id;
                     let entries=[];
                     try{entries=await readdir(await inside(p.assets,folder),{withFileTypes:true});}
                     catch(error){if(error.code!=='ENOENT')throw error;}
@@ -1057,21 +1057,21 @@ export class EditorProjects {
             // Publication consumes the same verified engine artifact as Editor and Play.
             // Never compile a second runtime or rewrite the generated bundle.
             const engineRoot=fileURLToPath(new URL('../',import.meta.url));
-            const engineFile=join(engineRoot,'build','xactora-engine.min.js');
+            const engineFile=join(engineRoot,'build','xacteryx-engine.min.js');
             const engineStat=await stat(engineFile).catch(()=>null);
             if(!engineStat?.isFile())throw Error('Motor compilado no disponible. Ejecutá START.bat para compilar el motor antes de exportar.');
             const compiledText=await readFile(engineFile,'utf8');
-            if(!compiledText.startsWith(`// Xactora Engine — generated; do not edit.\n// Xactora source SHA256: ${buildFingerprint(engineRoot)}\n`))throw Error('Motor compilado desactualizado. Ejecutá START.bat para compilar el motor antes de exportar.');
-            await copyFile(engineFile,join(stage,'xactora-engine.min.js'));
+            if(!compiledText.startsWith(`// Xacteryx Engine — generated; do not edit.\n// Xacteryx source SHA256: ${buildFingerprint(engineRoot)}\n`))throw Error('Motor compilado desactualizado. Ejecutá START.bat para compilar el motor antes de exportar.');
+            await copyFile(engineFile,join(stage,'xacteryx-engine.min.js'));
             // Browser module import maps do not apply inside module Workers.
             // Normalize only the packaged copies of authored engine imports.
             // The original project sources are never modified.
             for(const path of Object.values(manifest.assets))if(/\.js$/i.test(path)){
                 const file=join(packageAssets,path);
                 const source=await readFile(file,'utf8');
-                const target=relative(dirname(file),join(stage,'xactora-engine.min.js')).split(sep).join('/');
+                const target=relative(dirname(file),join(stage,'xacteryx-engine.min.js')).split(sep).join('/');
                 const specifier=target.startsWith('.')?target:'./'+target;
-                const updated=source.replace(/(["'])xactora\1/g,(_,quote)=>quote+specifier+quote)
+                const updated=source.replace(/(["'])xacteryx\1/g,(_,quote)=>quote+specifier+quote)
                     .replace(/(["'])(?:\.\.\/|\.\/)+src\/(?:core\/scripts|engine)\.js\1/g,(_,quote)=>quote+specifier+quote);
                 if(updated!==source)await writeFile(file,updated);
             }
@@ -1083,13 +1083,13 @@ export class EditorProjects {
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${nameOf(p.manifest.name).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;')}</title>
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}canvas{display:block;width:100vw;height:100vh;touch-action:none}#error{position:fixed;inset:0;color:white;background:#151515;padding:2rem;font:16px sans-serif;white-space:pre-wrap}#error[hidden]{display:none}</style>
 </head><body><canvas id="game" tabindex="0" aria-label="Game"></canvas><pre id="error" role="alert" hidden></pre>
-<script>window.__XACTORA_CONFIG__=${embedded};</script>
+<script>window.__XACTORYX_CONFIG__=${embedded};</script>
 <script type="module">
-import {openProjectGame} from './xactora-engine.min.js';
+import {openProjectGame} from './xacteryx-engine.min.js';
 const canvas=document.getElementById('game'),error=document.getElementById('error');
 const report=cause=>{error.textContent=String(cause?.stack??cause);error.hidden=false;console.error(cause);};
 try{
-    const game=await openProjectGame(canvas,null,{publication:{manifest:window.__XACTORA_CONFIG__,baseURL:new URL('./assets/',import.meta.url)},allowProjectScripts:true,onError:report});
+    const game=await openProjectGame(canvas,null,{publication:{manifest:window.__XACTORYX_CONFIG__,baseURL:new URL('./assets/',import.meta.url)},allowProjectScripts:true,onError:report});
     await game.play();
 }catch(cause){report(cause);}
 </script></body></html>
@@ -1106,7 +1106,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-node -e "const http=require('node:http');const fs=require('node:fs');const path=require('node:path');const cp=require('node:child_process');const root=process.cwd();const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.css':'text/css; charset=utf-8','.wasm':'application/wasm','.wgsl':'text/plain; charset=utf-8','.glb':'model/gltf-binary','.gltf':'model/gltf+json','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.ktx2':'image/ktx2','.mp4':'video/mp4','.webm':'video/webm','.svg':'image/svg+xml'};const server=http.createServer((req,res)=>{if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);res.end();return;}let file;try{const url=new URL(req.url,'http://localhost');file=path.resolve(root,'.'+decodeURIComponent(url.pathname));const rel=path.relative(root,file);if(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('Invalid path');if(fs.statSync(file).isDirectory())file=path.join(file,'index.html');}catch{res.writeHead(404);res.end();return;}res.setHeader('Content-Type',mime[path.extname(file).toLowerCase()]||'application/octet-stream');const stream=fs.createReadStream(file);stream.on('error',()=>{if(!res.headersSent)res.writeHead(404);res.end();});if(req.method==='HEAD'){stream.destroy();res.end();}else stream.pipe(res);});server.listen(0,'127.0.0.1',()=>{const url='http://localhost:'+server.address().port+'/';console.log('Xactora Game: '+url);cp.execFile('rundll32.exe',['url.dll,FileProtocolHandler',url]);});server.on('error',e=>{console.error(e);process.exitCode=1;});"
+node -e "const http=require('node:http');const fs=require('node:fs');const path=require('node:path');const cp=require('node:child_process');const root=process.cwd();const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.css':'text/css; charset=utf-8','.wasm':'application/wasm','.wgsl':'text/plain; charset=utf-8','.glb':'model/gltf-binary','.gltf':'model/gltf+json','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.ktx2':'image/ktx2','.mp4':'video/mp4','.webm':'video/webm','.svg':'image/svg+xml'};const server=http.createServer((req,res)=>{if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);res.end();return;}let file;try{const url=new URL(req.url,'http://localhost');file=path.resolve(root,'.'+decodeURIComponent(url.pathname));const rel=path.relative(root,file);if(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('Invalid path');if(fs.statSync(file).isDirectory())file=path.join(file,'index.html');}catch{res.writeHead(404);res.end();return;}res.setHeader('Content-Type',mime[path.extname(file).toLowerCase()]||'application/octet-stream');const stream=fs.createReadStream(file);stream.on('error',()=>{if(!res.headersSent)res.writeHead(404);res.end();});if(req.method==='HEAD'){stream.destroy();res.end();}else stream.pipe(res);});server.listen(0,'127.0.0.1',()=>{const url='http://localhost:'+server.address().port+'/';console.log('Xacteryx Game: '+url);cp.execFile('rundll32.exe',['url.dll,FileProtocolHandler',url]);});server.on('error',e=>{console.error(e);process.exitCode=1;});"
 if errorlevel 1 (
   echo ERROR: No se pudo iniciar el servidor local.
   pause
@@ -1614,7 +1614,7 @@ if errorlevel 1 (
             if(isEnvironmentCubeAsset(name))throw Error('Use Create cubemap');
             const file=join(folder,name);
             if(paths.has(assetPath(folderPath,name)))throw Error('EEXIST: asset path already registered');
-            if(data.kind==='folder')await mkdir(file);else await writeFile(file,{json:'{}\n',material:json(newMaterialDocument()),script:`import { Script } from \"xactora\";\n\nexport default class ${scriptClassName(name)} extends Script {\n    onUpdate() {\n        // this.actant · this.dt\n    }\n}\n`,shader:'// WGSL\n',text:''}[data.kind],{flag:'wx'});
+            if(data.kind==='folder')await mkdir(file);else await writeFile(file,{json:'{}\n',material:json(newMaterialDocument()),script:`import { Script } from \"xacteryx\";\n\nexport default class ${scriptClassName(name)} extends Script {\n    onUpdate() {\n        // this.actant · this.dt\n    }\n}\n`,shader:'// WGSL\n',text:''}[data.kind],{flag:'wx'});
             if(data.kind==='folder')return {name};
             const id=register(assetPath(folderPath,name));try{await this.saveRegistry(p,registry);}catch(error){await unlink(file);throw error;}return {name,id};
         }

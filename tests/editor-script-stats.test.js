@@ -21,7 +21,7 @@ test('script naming normalizes .js suffix and creates valid PascalCase identifie
 });
 
 test('project asset creation uses normalized filename and generated class', async t => {
-    const root = await mkdtemp(join(tmpdir(), 'xactora-script-ui-'));
+    const root = await mkdtemp(join(tmpdir(), 'xacteryx-script-ui-'));
     t.after(() => rm(root, {recursive:true, force:true}));
     const service = new EditorProjects(root);
     const world = new World();

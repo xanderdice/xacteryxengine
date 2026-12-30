@@ -117,3 +117,14 @@ export async function openAssetRangeSource(input,{maxBytes,label,signal,work}){
   }finally{if(reader){reader.cancel().catch(()=>{});reader.releaseLock();}}
  }}};
 }
+
+// Strict Base64 transport for baked reflection faces; the caller owns the expected byte count.
+export function decodeExactBase64(value, byteCount, label = 'base64') {
+    if (typeof value !== 'string' || value.length !== Math.ceil(byteCount / 3) * 4 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+        throw Error('invalid ' + label);
+    }
+    const binary = atob(value);
+    if (binary.length !== byteCount) throw Error('invalid ' + label + ' byte count');
+    return Uint8Array.from(binary, char => char.charCodeAt(0));
+}

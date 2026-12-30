@@ -1,3 +1,76 @@
+## 0.10.195 — Editor logo update
+
+- Replace `editor/public/xacteryxengine.webp` with the new operator-provided Xacteryx Engine logo.
+- Preserve existing asset references and runtime behavior.
+- Keep `AGENTS.md` byte-for-byte unchanged.
+
+## 0.10.194 — Xacteryx branding
+
+- Renamed engine, editor, generated bundles, import/export symbols, application channels, filenames, and documentation throughout the project without changing runtime behavior.
+- Adopted the operator-provided immutable AGENTS.md as the official rules file.
+
+## 0.10.193 — External GLB primitive-world-bounds LOD audit
+
+- Position each isolated shared primitive by its actual transformed bounds centre, preserving its active Actant and independent mesh identity.
+- Derive capture LOD distances from the isolated primitive world radius, and adjust the camera clipping range for the complete test fixture.
+- Preserve physical GPU pixel and triangle assertions, the three-instance depth swap, and release verification.
+
+## 0.10.192 — Multi-primitive external GLB audit
+
+- Verify GPU render-mesh identity across every corresponding primitive of three GLB instances, rather than incorrectly requiring exactly one primitive.
+- For multi-primitive GLBs, isolate a shared LOD-capable primitive in three temporary render probes to test native GPU LOD transitions without interference from unrelated meshes; destroy the probes before the existing resource-release assertion.
+- Preserve existing single-primitive GLB physical coverage, import ownership and streaming behavior.
+
+## 0.10.191 — Compact shadow depth and three-light regression
+- Use WebGPU `depth16unorm` consistently for the shadow array and its rigid, masked and Gaussian Splat shadow-only pipelines; preserve main depth pipelines.
+- Account for two bytes per shadow texel in GPU tracking and adaptive shadow-resolution budgeting.
+- Exercise a 13-view Sun + two-point-light fixture, static shadow caching, light toggling and GPU resource release in automated and native lab checks.
+
+## 0.10.190
+- Forward authored Animator Graph documents and external clip dependencies to the authoritative Worker scene.
+- Publish graph-driven poses for animation-only rigs and update authored joint/attachment transforms every graph frame.
+- Preserve compiled graph runtime behavior and validate pose transport in regression tests.
+
+## 0.10.189 — Animator workspace and physical audit
+
+- Animator Graph opens as a dedicated full-size central workspace, with scene/animator navigation, unsaved-change protection, fit, grid, ports and pointer-centered zoom.
+- Adds an independent Animator Graph authoring and Worker simulation check to the native lab.
+
+## 0.10.188 — Visual Animator Graph Editor
+
+- Native SVG state graph editor with pan, zoom, draggable states, directional transitions, parameters, layers, blend trees, conditions, events and `_editor` node positions.
+- Project asset creation/opening and animator Inspector graph selection and editing.
+- Authoring-only changes; Worker, renderer, GPU and physics remain unchanged.
+
+## 0.10.187
+
+- Recognize the animator graph default in three schema regression tests.
+- Bind the Animator Graph control and event API to authoritative Worker script Actants; accept validated graph definitions in explicit Worker initialization assets.
+- Preserve the existing pose transfer and legacy animator execution paths.
+
+## 0.10.186 — Animator Graph integration (1B-1)
+
+- Add graph asset reference to animator scene schema and serialized component data.
+- Load, validate, preload dependencies, and reload animation graphs in ProjectResources.
+- Bind local and external clips with offline retargeting and evaluate graph poses in AnimationSystem.
+- Preserve the legacy clip/clips animation path; Worker script commands remain for 1B-2.
+
+## 0.10.185 — Animator Graph pure evaluator (Stage 1A)
+
+- Add reusable compiled animation graphs with independent per-instance parameters, state transitions, fades, events, and 1D/2D blend-tree evaluation.
+- Add reusable local-TRS pose buffers, allocation-free clip sampling, hierarchical bone masks, overwrite/additive blending and palette composition.
+- Keep scene, Worker, resources, renderer, GPU and Editor integration unchanged; Animator Graph runtime hookup is deferred to Stage 1B.
+- Add focused Animator Graph regression tests without changing legacy clip/animator paths.
+
+## 0.10.183 — Readability and resource-policy consolidation
+
+- Refactored renderer camera light staging and local Light Probe handling for readability and reduced hot-path allocations.
+- Consolidated tracked GPU budget checks with the shared resource policy helper.
+- Improved skinning readability and isolated deferred animation envelope culling.
+- Organized scene component validators and shared strict Light Probe reflection Base64 decoding.
+- Cleaned Editor scene and main UI formatting without changing public contracts.
+- Integrated historical manual appendices into topical sections.
+
 ## 0.10.180 — Native panel fixture and multi-probe physical audit
 
 - Reacquire the Background asset select after switching into pending Video/HDR mode in the native panel fixture; the old select was detached and the procedural form has no asset field. No Editor UI or renderer changes.
@@ -321,7 +394,7 @@
 
 ## 0.10.127 — External regression fixture closure
 
-- Recognize a separate `xactora-test-assets` directory beside the engine, or `XACTORA_TEST_ASSETS`, for the six original GLB regression fixtures. Product tests install temporary copies and remove them after the audit.
+- Recognize a separate `xacteryx-test-assets` directory beside the engine, or `XACTORYX_TEST_ASSETS`, for the six original GLB regression fixtures. Product tests install temporary copies and remove them after the audit.
 - Serve only the required `lod-sample.glb` viewport regression fixture from that directory, without exposing arbitrary external files or changing the single manual GLB picker.
 - Keep binary GLB files out of the source distribution. No renderer or component behavior changes.
 
@@ -345,7 +418,7 @@
 
 ## 0.10.123 — External regression fixtures and LOD/occlusion validation maintenance
 
-- Product audit accepts optional `XACTORA_TEST_ASSETS` directory containing exact regression GLBs at their repository-relative paths. Missing fixtures are temporarily copied without overwriting existing files, then removed even when the audit fails. No GLBs are bundled.
+- Product audit accepts optional `XACTORYX_TEST_ASSETS` directory containing exact regression GLBs at their repository-relative paths. Missing fixtures are temporarily copied without overwriting existing files, then removed even when the audit fails. No GLBs are bundled.
 - Keep the existing operator-selected GLB in Unified Update Lab for real GPU LOD tests; it does not replace specialized regression assets.
 - Add regression coverage for external fixture lifecycle and preserve explicit missing-resource failures.
 - No changes to engine LOD/occlusion algorithms; the 0.10.122 physical report confirms tested LOD0/1/2 and occlusion/reveal paths, but does not certify all cases.
@@ -567,7 +640,7 @@
 
 ## 0.10.87 — Play scripts and lifecycle recovery
 
-- Serve Play script registration and authored `xactora` imports from the shared compiled public engine entry, preserving the server-side `/src/` denial and the project's original script files.
+- Serve Play script registration and authored `xacteryx` imports from the shared compiled public engine entry, preserving the server-side `/src/` denial and the project's original script files.
 - Export `registerModuleScripts` from the public engine entry for the Worker-side script registration protocol; do not create a second runtime.
 - Centralize Play tab disposal, listener removal, pointer lock and canvas cleanup, including failed startup and tab close.
 - Test authored script execution in a Node Worker against the compiled runtime, plus Play cleanup on failed play, failed presentation and tab close.
@@ -612,15 +685,15 @@
 
 ## 0.10.78 — Shared compiled runtime for editor, Play and publication (development)
 
-- `BUILD.bat` now produces the single runtime `build/xactora-engine.min.js` alongside `editor.html`. Source editor and standalone Play import that exact public module; generated editor imports the same artifact.
+- `BUILD.bat` now produces the single runtime `build/xacteryx-engine.min.js` alongside `editor.html`. Source editor and standalone Play import that exact public module; generated editor imports the same artifact.
 - The editor server no longer auto-builds. Missing or stale artifacts fail explicitly with instructions to execute `BUILD.bat`; `/src/` is not served to browser clients. Source modules remain available to Node development tests and server-side asset validation.
 - A deterministic SHA-256 fingerprint of engine/editor sources and compiler inputs is embedded at build time and checked before editor startup and project publication. The build pipeline copies the verified bundle byte-for-byte; no project-specific compilation or bundle string patching.
-- Project publication retains the minimal `index.html`, `xactora-engine.min.js`, `assets/` tree. Play remains on a separate read-only browser origin.
+- Project publication retains the minimal `index.html`, `xacteryx-engine.min.js`, `assets/` tree. Play remains on a separate read-only browser origin.
 - The engine builder performs source-safe compaction, not a general-purpose minification pass. Native browser/WebGPU validation and complete regression still require certification.
 
 ## 0.10.77 — Minimal project publication (development)
 
-- Project build now publishes exactly `index.html`, `xactora-engine.js`, and `assets/`. The canvas, startup and embedded validated manifest live in the HTML. No preview HUD, game.js, CSS, game.json, game-scripts.js, or src tree ships.
+- Project build now publishes exactly `index.html`, `xacteryx-engine.js`, and `assets/`. The canvas, startup and embedded validated manifest live in the HTML. No preview HUD, game.js, CSS, game.json, game-scripts.js, or src tree ships.
 - `openProjectGame` accepts an explicit publication manifest/base URL and passes a validated script-ID/URL registry to the authoritative Worker; the Worker registers user modules without a generated registration module. Existing URL-manifest games and preview retain their prior contract.
 - The production bundle is copied unchanged from the engine builder. Packaged authored script import aliases are normalized only in their copied assets (original project files remain untouched); browser Worker module imports do not inherit document import maps.
 - Keep legacy preview/export code because it still has consumers and tests. Restore native builder's public API parity by removing the redundant generated-only export.
@@ -642,7 +715,7 @@
 ## 0.10.74 — Project-local distributable build (development)
 
 - Added **Crear Build** to Project settings and the File menu. Saves pending scene/scripts before publishing and reports output path, file count and byte size.
-- Reuses the existing validated export pipeline to package all project scenes, referenced assets, scripts and dependencies into `<project>/build/assets/`, and bundles the engine into `<project>/build/xactora-engine.js`.
+- Reuses the existing validated export pipeline to package all project scenes, referenced assets, scripts and dependencies into `<project>/build/assets/`, and bundles the engine into `<project>/build/xacteryx-engine.js`.
 - Embeds the runtime manifest directly in `index.html` and adapts the generated engine bundle to read it without fetching `game.json` at startup. Keeps the JSON file inside assets for inspection.
 - Added project build integration tests; physical browser/Worker validation of the generated distribution is still required.
 
@@ -1022,7 +1095,7 @@
 ## 0.10.17 — Single engine API for editor
 
 - Replace editor imports of engine implementation paths with one shared immutable namespace from `editor/public/engine-api.js`, backed by `src/index.js`. Keep existing engine exports and implementations intact; expose existing shared functions without a dependency cycle.
-- Generate the editor HTML with one native namespace import of `xactora.min.js`; eliminate editor access to the build module registry. Add a build guard against direct internal engine imports and regression checks for namespace identity and API parity. Historical standalone audits stay outside the bundled editor.
+- Generate the editor HTML with one native namespace import of `xacteryx.min.js`; eliminate editor access to the build module registry. Add a build guard against direct internal engine imports and regression checks for namespace identity and API parity. Historical standalone audits stay outside the bundled editor.
 - Local verification: 957/957 product tests, 322 JavaScript syntax checks, isolated Chromium startup/preferences passed with simulated catalogue. Browser navigation to localhost blocked by environment policy; actual editor server startup and WebGPU remain pending in Windows. No new dependencies, all original src files and AGENTS.md byte-exact.
 
 ## 0.10.16 — Native Build System
@@ -1071,7 +1144,7 @@
 ## 0.10.10 — Project Browser and menu paint order
 
 - Fixed the remaining reference to the removed vertex statistics element that could abort engine initialization in the editor.
-- Added a searchable local project catalogue, a project creation form with destination preview, explicit errors and exclusive creation. Windows resolves the real Documents folder; default subfolder: `xactora proyects`. Existing projects are not moved.
+- Added a searchable local project catalogue, a project creation form with destination preview, explicit errors and exclusive creation. Windows resolves the real Documents folder; default subfolder: `xacteryx proyects`. Existing projects are not moved.
 - Restore the last successfully opened project/scene using the existing localStorage keys.
 - Reordered header after workspace in HTML, positioned grid rows and isolated workspace paint; removed numerical z-index from the main menu.
 - Product regression: 950/950 on Linux; focused tests 63/63. Real Chromium DOM with injected catalogue: 9/9 checks and menu/expanded layout passed. HTTP create/list/open passed in temporary Documents. Browser navigation to localhost was blocked by environment policy, so full native editor startup and Windows folder lookup remain unverified locally. Engine and AGENTS.md unchanged.
@@ -1162,49 +1235,49 @@
 
 Imported from the complete changelog available in the 0.9.259 ZIP. Historical claims and API names describe those releases, not the current architecture. The separate pre-0.9.183 historical archive is not included in the supplied material. The historical documentation archive is not bundled in 0.10.4; retain earlier ZIPs if needed.
 
-# Xactora Engine 0.9.259 — Shared Presentation Boundary (candidata parcial)
+# Xacteryx Engine 0.9.259 — Shared Presentation Boundary (candidata parcial)
 
 - Frontera de presentación común para datos temporales, callbacks, observación de importaciones, contabilidad de frames, perfil CPU y retiro diferido. Conserva los deltas Worker y la corrección de pantalla negra confirmada en .258.
 - Captura de píxeles del laboratorio en la misma tarea de envío del canvas, con los mismos oráculos. No se declara validación física de esta corrección.
 - No migra todavía la escena de autoría ni elimina su coordinador. Conserva APIs, edición, carga, compresión y políticas existentes. Continuidad y pendientes (`CONTINUITY_09259.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.258 — Worker Presentation Timing (candidata)
+# Xacteryx Engine 0.9.258 — Worker Presentation Timing (candidata)
 
 - Completa los deltas temporal y no escalado de la presentación Worker a partir de los tiempos acumulados autoritativos; sólo consume tiempo al enviar una presentación. Conserva el Clock único, cadencia, física, scripts y contratos de transporte.
 - Evita introducir NaN en el uniforme de exposición automática; deltas inválidos producen error explícito. Sin cambios en shaders, efectos, escena, calidad, assets, IBL ni apertura en pestaña.
 - Pruebas de deltas con GPU rechazada, pausas, pasos y cambio de escena; validación nativa de exposición y píxeles con gameplay activo. Continuidad (`CONTINUITY_09258.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.257 — Browser Tab & Optical Isolation (candidata)
+# Xacteryx Engine 0.9.257 — Browser Tab & Optical Isolation (candidata)
 
 - Play solicita pestaña normal sin característica popup; mantiene aislamiento y navegación síncrona ante el gesto del usuario. El navegador conserva la decisión final sobre pestaña/ventana. Favicon vacío declarado para evitar petición inexistente.
 - Diagnóstico gráfico manual en preview: pausa y espera GPU, compara HDR regional y canvas con parámetros authored y composición básica; restaura ajustes, sin persistir datos ni añadir trabajo por frame. `readHDR` admite región validada y conserva contrato completo anterior.
 - Auditoría nativa amplía los dos ciclos originales con la combinación bloom, streak, autoexposición, grading, LUT y volumen (según soporte), IBL procedural y fondo sólido con alpha cero. No afirma reproducir el proyecto real ni resolver el negro.
 - .256 físico 16/16, Windows 425/425, runtime nativo 2/2 con píxeles y cierre correctos. Continuidad (`CONTINUITY_09257.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.256 — Runtime Evidence Repair (candidata)
+# Xacteryx Engine 0.9.256 — Runtime Evidence Repair (candidata)
 
 - .255 físico FAIL 15/16: fixture empaquetado inválido en dos componentes. Se corrige el documento, no se modifica el validador. Prueba Node del mismo paquete y Worker real con GPU simulada.
 - Diagnóstico puntual de cámara/estado de render y geometría en preview; diagnóstico HDR en fixture nativo, sin eliminar la comprobación de píxeles del canvas. Pantalla negra del operador sigue pendiente de reproducción.
 - Focalizadas 5/5, sintaxis de cambios PASS; regresión y producto completos no concluidos, GPU nativa pendiente. Continuidad (`CONTINUITY_09256.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.255 — Runtime Consolidation & Code Cleanup (candidata)
+# Xacteryx Engine 0.9.255 — Runtime Consolidation & Code Cleanup (candidata)
 
 - Play independiente, sin iframe, selector, mensajes de control ni duplicación de toolbar. Editor sigue activo. Runtime espera envío real y fence, con timeout y error explícito; no se declara resuelto el canvas negro del operador.
 - Editor y juego pasan al importador GLB una fuente seekable; mantiene selección automática de rango/total, fallback legítimo y hash completo de bake. Servidores comparten streaming condicional, sin readFile de archivos ordinarios; copia de preview COW si soportada, snapshot independiente conservado.
 - Unified Update Lab agrega runtime empaquetado nativo, píxeles del canvas, script y dos ciclos de cierre dentro de gate functional; mantiene 16 gates históricos. 1267/1267 Node, 424/424 producto Linux, pendiente físico. Ver continuidad.
 
-# Xactora Engine 0.9.254 — Cooperative Viewport Startup & Play Diagnostics (candidata)
+# Xacteryx Engine 0.9.254 — Cooperative Viewport Startup & Play Diagnostics (candidata)
 
 - Arranque del renderer con límites de tarea cooperativos, reutilizando trabajo existente; overlay de carga y errores dentro del viewport, sin modificar Clock, Worker ni dependencias de editor.
 - Play informa preparación del paquete y espera del juego, evita solicitud duplicada, mantiene origen aislado y captura fallos de import del runtime exportado. Stop y foco conservan contratos.
 - Auditoría estática de código activo y pruebas de carga, errores, paquete y controles; 1265/1265 regresión, 422/422 producto, 392/392 sintaxis. No certifica arranque sin tareas largas ni Play WebGPU nativo. Continuidad (`CONTINUITY_09254.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.253 — Scene Inspector Layout
+# Xacteryx Engine 0.9.253 — Scene Inspector Layout
 
 - Inspector de escena: background, lighting y shadows consecutivos como secciones hermanas en Environment; GI, volumetricLighting y lightmapping a continuación, seguidos de fog, weather y wind. Rendering y physics conservan sus grupos.
 - Sin cambios de campos, persistencia, API ni código del motor. Prueba DOM Chromium verifica orden y rutas de edición.
 
-# Xactora Engine 0.9.252 — Independent Environment Sources (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.252 — Independent Environment Sources (checkpoint físico aprobado)
 
 - Separación de fuentes, cadencias, residencia y retiro de fondo/IBL en el motor; IBL híbrido estático sin compute SH/GGX periódico ni recursos de filtrado de video.
 - `loadBackgroundVideo`, `loadEnvironment(...,{target:'lighting'})`, `setVideoFrameRate`; compatibilidad de las APIs combinadas y migración de frecuencia de escenas .251.
@@ -1212,28 +1285,28 @@ Imported from the complete changelog available in the 0.9.259 ZIP. Historical cl
 - Selector de IBL independiente, fuente compartida o procedural, dos referencias GUID y exportación sin editor. Fallback de fondo estático separado nunca usa por error el cubemap de otro origen.
 - Unified Update Lab añade oráculo nativo híbrido y mantiene gates históricos; validación física .252: 16/16, producto Windows 422/422, modo híbrido PASS; certificación low-end/móvil/producto pendiente.
 
-# Xactora Engine 0.9.251 — Dynamic Environment & IBL (candidata)
+# Xacteryx Engine 0.9.251 — Dynamic Environment & IBL (candidata)
 
 - Video panorámico SDR MP4/WebM 2:1: decodificación nativa, textura externa efímera, cielo a resolución original y SH/GGX compute WGSL sobre el mismo contrato PBR. Cadencia configurable y coalescing de revisiones, sin recompresión BC6H por frame.
 - Mismo Clock, presentación Main y simulación Worker; control de pausa, presupuesto, retiro diferido, restauración por fuente y cierre del decodificador. Probes horneados y lightmaps sensibles al entorno dinámico no se declaran válidos.
 - Importación binaria directa a disco, URL autenticada de asset GUID, rangos HTTP y exportación standalone; inspector con tipo video, loop, frecuencia y calidad existentes. Sin segundo asset estático simultáneo ni día/noche procedural nuevo.
 - Unified Update: fixture MP4/WebM, comprobación nativa de radiancia, SH/GGX, cadencia y retiro, dentro de nativeTextures; mantiene los 16 gates. Evidencia física pendiente. Continuidad (`CONTINUITY_09251.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.250 — Unified Environment & IBL (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.250 — Unified Environment & IBL (checkpoint físico aprobado)
 
 - Motor: `loadEnvironment` para panorámica HDR/PNG/JPEG/WebP o seis caras con nombres canónicos; convierte LDR a lineal, procesa caras secuenciales y reutiliza SH/GGX, BC6H, publicación transaccional y residencia selectiva. Fondo cúbico separado sin nuevo pase ni modificación WGSL.
 - Editor/servicio/exportador: lista entornos, crea `.env.json` v1 por GUID, resuelve y verifica dependencias, protege fuentes cargadas contra reemplazo, copia originales sin editor en el juego. Sin nuevas cachés persistentes.
 - Laboratorio: casos nativos de formatos, orientación, radiancia, GGX y restauración integrados en nativeTextures; conserva las 16 puertas. Pruebas Node y Chromium de decodificación/autoría; ver evidencia y límites en continuidad (`CONTINUITY_09250.md`, archivo histórico de la rama 0.9).
 - Cielo dinámico futuro separado de fuente/derivados; no implementado. AGENTS.md original intacto.
 
-# Xactora Engine 0.9.249 — Regional BC7 & Memory Consolidation (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.249 — Regional BC7 & Memory Consolidation (checkpoint físico aprobado)
 
 - Staging de base por bandas alineadas y generación sucesiva de mipmaps. Conserva filtro WGSL, codec, calidad y formatos. Reutiliza scratch y escritor KTX2; acceso posicional sólo con soporte explícito. Comprueba cobertura y evita solapamientos. Mantiene escritor secuencial compatible.
 - Sin almacenamiento escribible: conserva sólo el respaldo comprimido necesario para restauración síncrona, sin serialización KTX2 innecesaria. Ajusta admisión de temporales, conserva rollback y publicación transaccional.
 - Oráculo 512×516 con GPU simulada: staging −34,73%, pico GPU contabilizado −21,40%, KTX2 y bloques idénticos; cálculo staging 4096² −76,56%, pendiente medir físicamente. Amplía laboratorio único con comparación regional sRGB/normal y restauración sin disco.
 - Diagnóstico de ventana Worker sin avance detalla contadores; no modifica condiciones temporales ni afirma causa resuelta. AGENTS.md, referencia .184 y gates intactos. Continuidad (`CONTINUITY_09249.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.248 — GPU Transactional Safety (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.248 — GPU Transactional Safety (checkpoint físico aprobado)
 
 - BC7: reutiliza scopes de error por ráfaga síncrona; no mantiene scopes sobre await de disco/raster/map/fence. Valida la subida antes de publicar el handle o agregar ownership. Limpia el candidato y sus reservas en fallo/cancelación/dispose; los errores de compresión preceden al commit KTX2. Conserva un derivado válido ya confirmado si una subida residente posterior falla.
 - IBL HDR recuperable: separa preparación/validación de publicación del cubemap; conserva el residente hasta éxito, retira el candidato obsoleto o fallido por fence, conserva estados de solicitud y ruta síncrona no recuperable. Sin retry por frame ante fallo de upload.
@@ -1243,7 +1316,7 @@ Imported from the complete changelog available in the 0.9.259 ZIP. Historical cl
 
 Validación automatizada: producto 412/412, focalizadas 141/141, sintaxis 387/387; regresión integral 1253/1254 por una ventana temporal Worker sin avance, aislada PASS en ambas versiones. Sin cambios de umbrales; no regresión íntegramente aprobada ni causa demostrada. Validación física .248: 16/16, producto 412/412, continuidad estricta y paridad BC7 PASS.
 
-# Xactora Engine 0.9.247 — HTTP Range & GPU Safety (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.247 — HTTP Range & GPU Safety (checkpoint físico aprobado)
 
 - Entrada GLB seekable por HTTP(S) same-origin con GET de cabecera de 12 B, ETag fuerte, If-Range, URL, rango y longitud verificados; no mezcla representaciones ni reintenta en lectura admitida fallida. Reutiliza 200 y conserva el camino completo si no hay identidad fuerte o el consumidor verifica el hash completo. A/B de clips con servidor real: 12308→5084 B, 8400920→5088 B, definición SHA-256 exacta. Son cuerpos de respuesta y no memoria física ni latencia certificada.
 - Geometría: llena directamente el único buffer transferible desde los rangos unidos. Reservas y rollback de importación conservados. Parser compartido rechaza JSON/BIN duplicados aun si el primero es nulo/vacío.
@@ -1253,7 +1326,7 @@ Validación automatizada: producto 412/412, focalizadas 141/141, sintaxis 387/38
 
 Validación automatizada: producto 409/409, focalizadas 128/128, sintaxis 387/387. Primera regresión 1250/1251 por ventana Worker `no-progress`; prueba aislada PASS en ambas versiones; segunda regresión completa con concurrencia 2: 1251/1251. Criterios intactos. Validación física .247: 16/16, producto 409/409, continuidad estricta y A/B PASS; auditorías físicas auxiliares not-admitted.
 
-# Xactora Engine 0.9.246 — Memory & Stability Consolidation (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.246 — Memory & Stability Consolidation (checkpoint físico aprobado)
 
 - GLB runtime y extracción independiente de clips: compilan cada animación usando el constructor existente y liberan TRS crudo tras su último consumidor. Conservan la preparación CPU pública con tracks independientes, los morph tracks y el orden de los clips. Reservas del esqueleto e inverse bind temporales corregidas; el driver del generador se cierra al fallar/cancelarse. Los timestamps ignorados liberan su reserva.
 - A/B CPU sintético reproducible, 64 clips × 5 tracks × 2048 claves: pico decoded 25167186→12782306 B (-49,21%), 12582912 B de tracks crudos liberados durante la preparación, clips compilados y definición exactos. No se afirma mejora física ni temporal.
@@ -1264,7 +1337,7 @@ Validación automatizada: producto 409/409, focalizadas 128/128, sintaxis 387/38
 
 Validación automatizada Linux Node v22.16.0: regresión 1245/1245, producto 403/403, focalizadas finales 93/93, sintaxis 387/387 JS y benchmark .mjs comprobado. Validación física .246: 16/16, producto 403/403, continuidad estricta y A/B PASS.
 
-# Xactora Engine 0.9.245 — GLB Clip and Instance Lifecycle (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.245 — GLB Clip and Instance Lifecycle (checkpoint físico aprobado)
 
 - `loadGLBAnimationClips` local usa los rangos inmutables, validación y preparación CPU existentes; URL y bytes conservan lectura completa. Reserva de entrada por rangos y cancelación de cada lectura, sin cambiar el contrato público ni añadir dependencia GPU.
 - Último root GLB: libera el import compartido y vacía registros privados, incluyendo rigs, blueprint y retargeting; conserva metadata y listas públicas de objetos destruidos. Clones vivos conservan ownership.
@@ -1273,28 +1346,28 @@ Validación automatizada Linux Node v22.16.0: regresión 1245/1245, producto 403
 
 - Producto 401/401, focalizadas 60/60, sintaxis 387/387. Regresión inicial 1242/1243 (admisión auxiliar física), prueba aislada PASS en .244 y .245; segunda integral 1243/1243 con concurrencia de pruebas 2, sin cambiar oráculos. Causa inicial abierta. Validación física .245 16/16, producto 401/401, continuidad estricta y A/B PASS; definición de clips locales exacta.
 
-# Xactora Engine 0.9.244 — Seekable Animated GLB (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.244 — Seekable Animated GLB (checkpoint físico aprobado)
 
 - Extiende el origen local `Blob/File` por rangos a rigs, clips, skin y morph del importador runtime sin bake. Un único algoritmo de preparación de rig y acceso síncrono público preservado. Lee sólo el accessor efectivamente consumido y libera su reserva de origen. HTTP, buffers completos y hash de bake conservados.
 - Corrige fallback de partición estática cuando sus buffers se transfirieron antes de fallar; si permanecen intactos, se reutilizan. Recuperación por el mismo decodificador CPU y origen seekable, reserva antigua liberada antes de recuperar.
 - A/B robots reales del repositorio, Worker Node y doble GPU: pico de reserva 18188→5880 B y 19700→5880 B, decoded peak igual, geometría y definición simulación exactas, reservas finales cero. Más latencia en fixtures pequeños; no medir FPS ni RAM física a partir de este ensayo.
 - Unified Update Lab: fixture morph por Blob con ownership de rangos verificado y las mismas comprobaciones de deformación GPU y continuidad; ruta URL preservada en escalabilidad. 16 gates intactos. Regresión 1241/1241, producto 399/399, focalizadas 143/143. Validación física 16/16, producto 399/399 y continuidad estricta PASS; paridad morph y pose con error cero. Ver continuidad (`CONTINUITY_09244.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.243 — Memory Architecture Consolidation (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.243 — Memory Architecture Consolidation (checkpoint físico aprobado)
 
 - GLB rígido local no horneado: cabecera/JSON y rangos de bufferView bajo demanda; unión compartida con geometría Worker, transferencia de ArrayBuffer propio sin copia JS intermedia; lectura individual de imágenes, liberación de reservas y cancelación. Mismo límite total de archivo. Rutas URL/bytes, clips, skin/morph y hash de bake conservadas.
 - Runtime de animación: descartar tracks TRS de importación tras compilar, conservar metadatos y tracks morph activos. API pública de preparación intacta.
 - A/B sintético de 33555236 B: reserva entrada 41943812→8388608 B (-80,00%), copia JS de geometría 8388576→0 B, decoded peak igual, SHA-256 exacto y reservas finales cero. No medición de heap físico ni GPU real.
 - Base .242 aprobada físicamente 16/16, producto 392/392 y continuidad estricta PASS. .243 producto 396/396, focalizadas 87/87; regresión final 1238/1238. Corrige configuración de prueba temporal (continuity explícito en lugar de default best-effort), añade prueba de políticas separadas y conserva criterios. Corridas previas y límites documentados. Corrida física aprobada 16/16 y 396/396; reserva entrada Krampus 60702300→26585856 B frente a .242. Ver continuidad (`CONTINUITY_09243.md`, archivo histórico de la rama 0.9), pruebas y límites pendientes.
 
-# Xactora Engine 0.9.242 — Global Memory Lifecycle (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.242 — Global Memory Lifecycle (checkpoint físico aprobado)
 
 - Memoria: ensamblado HTTP de longitud conocida sin acumulación de chunks; 32 MiB fixture, pico lógico 64→32,06 MiB, bytes exactos. GLB libera referencia/reserva del BIN tras el último consumidor; skin sin segundo packed de validación y contabilización de scratch morph.
 - BC7 copia directa buffer GPU→textura para bandas alineadas, fallback original y KTX2 readback conservados; fixture GPU simulado 351792 B directos / 1344 B CPU, bytes exactos. Sin nuevos cachés ni requisitos de escritura.
 - Diagnóstico de memoria global y observación natural tras liberar GLB (0/1/5/10/30/60 s), una acción y JSON. No cambiar 16 gates. Error Worker temporal más informativo sin cambiar criterio.
 - Base .241 física 16/16, producto 367/367, continuidad estricta pass. .242 regresión 1232/1232, producto ampliado 392/392, sintaxis 387 JS. Primera regresión 1231/1232 por operación faltante en doble GPU, corregida con prueba de paridad intacta. Intermitencia Worker no reproducida, causa abierta. Validación física .242: 16/16, 392/392, continuidad estricta PASS; heap natural 142,11→17,72 MiB y copia BC7 directa 67104912 B. Continuidad (`CONTINUITY_09242.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.241 — Shared HDR Reopen (checkpoint físico aprobado)
+# Xacteryx Engine 0.9.241 — Shared HDR Reopen (checkpoint físico aprobado)
 
 - Reapertura combinada en el núcleo para panorama e IBL solicitados simultáneamente desde URL o identidad de proyecto; mismo decodificador incremental, rutas individuales conservadas. Cancelación compartida, descarte de resultados tardíos, presupuesto y retiro por fence. No nuevo cache, dependencia ni IO por frame.
 - Fixture sintético: dos lecturas a una, scanlines 1024→512, reserva agregada input 589832→327684 B (-44,44%); decoded 5714156→5710060 B (-0,07%); mediana 210,86→208,82 ms (-0,97%, no mejora certificada). IBL/SH exactos y GPU contabilizada igual. Focalizadas 63/63, producto 367/367. Regresión completa 1228/1229, fallo intermitente Worker (aislado PASS ambas versiones); no modificar criterios. Validación física .241 pendiente.
@@ -1302,7 +1375,7 @@ Validación automatizada Linux Node v22.16.0: regresión 1245/1245, producto 403
 
 Validación y continuidad (`CONTINUITY_09241.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.240 — Exact Selective IBL Bake (checkpoint de desarrollo aprobado)
+# Xacteryx Engine 0.9.240 — Exact Selective IBL Bake (checkpoint de desarrollo aprobado)
 
 - El bake incremental de un perfil IBL evalúa los texels fuente necesarios para el remapeo exacto; comparte GGX, coordenadas, cuantización FP16 y mezcla con el camino de cubemap completo. Evita reservar y cocinar el cubemap máximo descartable. Preserva ruta one-shot, SH, panorama nativo y BC6H/FP16.
 - Comparación sintética (tres corridas por versión): preparación inicial 699,51→413,58 ms (-40,88%); reconstrucción 569,73→161,13 ms (-71,72%); reservas decoded 6693100→5906668 B inicial y 6295552→5312512 B en reconstrucción. Datos IBL/SH exactos, GPU contabilizada y residencia CPU final iguales. No certificación física de estas mejoras.
@@ -1311,7 +1384,7 @@ Validación y continuidad (`CONTINUITY_09241.md`, archivo histórico de la rama 
 
 Validación y continuidad (`CONTINUITY_09240.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.239 — On-Demand IBL Residency (candidata)
+# Xacteryx Engine 0.9.239 — On-Demand IBL Residency (candidata)
 
 - Perfil IBL recuperable único por carga, reconstrucción asíncrona por origen y liberación CPU tras upload. Preserva el cubemap activo, cancela solicitudes obsoletas, evita relecturas estables y retira GPU por fence; historial conserva identidad y metadatos.
 - `setHDR` síncrono con floats no recuperables permanece compatible; el núcleo comparte los algoritmos existentes. Sin nueva caché persistente, escritura obligatoria, dependencias ni cambios temporales/Worker.
@@ -1320,7 +1393,7 @@ Validación y continuidad (`CONTINUITY_09240.md`, archivo histórico de la rama 
 
 Validación, mediciones y límites (`CONTINUITY_09239.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.238 — HDR Working Set Consolidation (candidata)
+# Xacteryx Engine 0.9.238 — HDR Working Set Consolidation (candidata)
 
 - Cola BC6H compartida sin cambios de bytes por perfil; reservas de entrada, bandas, acumulación y rejilla se liberan al dejar de tener consumidores.
 - Transición de ownership común `setHDR`/`loadHDR`/proyecto/procedural; se preserva el contrato síncrono y los floats prestados. Diagnóstico separado del buffer fuente. No se añade caché ni dependencias.
@@ -1329,7 +1402,7 @@ Validación, mediciones y límites (`CONTINUITY_09239.md`, archivo histórico de
 
 Validación y límites (`CONTINUITY_09238.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.237 — Selective HDR Residency (candidata)
+# Xacteryx Engine 0.9.237 — Selective HDR Residency (candidata)
 
 - Carga IBL-only sin panorama GPU y retiro diferido de fondos recuperables ocultos o sustituidos. Reactivación desde el origen por identidad/URL, sin rebake SH/GGX, sin I/O por frame ni caché nueva.
 - Un único cargador por bandas con selección de panorama/IBL; las peticiones reemplazadas se cancelan y no publican texturas obsoletas. Fallback IBL mientras se recarga; errores observables sin reintentos continuos. Se preserva la propiedad de entradas no recuperables.
@@ -1338,7 +1411,7 @@ Validación y límites (`CONTINUITY_09238.md`, archivo histórico de la rama 0.9
 
 Validación y límites (`CONTINUITY_09237.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.236 — A/B Audit Identity Recovery (candidata)
+# Xacteryx Engine 0.9.236 — A/B Audit Identity Recovery (candidata)
 
 - Corrige la identidad candidata A/B que todavía apuntaba a 0.9.234. Incluye las dos nuevas dependencias transitivas HDR; referencia histórica 0.9.184 intacta.
 - Incorpora la comprobación A/B al conjunto fijo de producto y valida el hash de todo src/ para evitar nuevas entregas con inventario desactualizado.
@@ -1347,7 +1420,7 @@ Validación y límites (`CONTINUITY_09237.md`, archivo histórico de la rama 0.9
 
 Validación y límites (`CONTINUITY_09236.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.235 — Native HDR Compression (candidata)
+# Xacteryx Engine 0.9.235 — Native HDR Compression (candidata)
 
 - Compresión nativa BC6H mode 11 (JavaScript puro, sin dependencias) de panoramas HDR con dimensiones alineadas y soporte BC; lectura RGBE incremental, bloques cooperativos y upload acotado. No se escribe un derivado a disco.
 - Cubemaps IBL BC6H con mips incluyendo colas 2×2 y 1×1, variantes de calidad preparadas una vez en memoria y sin retención de la cadena FP16 en el camino BC. SH no se comprime. El fondo visible usa filtrado lineal nativo.
@@ -1358,7 +1431,7 @@ Validación y límites (`CONTINUITY_09236.md`, archivo histórico de la rama 0.9
 
 Validación y límites (`CONTINUITY_09235.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.234 — Native HDR Background & CSS Compatibility (candidata)
+# Xacteryx Engine 0.9.234 — Native HDR Background & CSS Compatibility (candidata)
 
 Base preservada 0.9.233, SHA-256 `a2e53c8cf051995d7cd4911b9ef68cddddfa244dabcd4a737c2a9868c2d80cbc`. Informe del operador 0.9.233 complete PASS, checkpoint 16/16 y producto 341/341. No equivale a certificación móvil. AGENTS.md intacto SHA-256 `b847db7635609638f941662ecd6a2ac319d99286ebfe87aa6955b29daed1310b`.
 
@@ -1369,38 +1442,38 @@ Base preservada 0.9.233, SHA-256 `a2e53c8cf051995d7cd4911b9ef68cddddfa244dabcd4a
 
 Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.233 — Engine Independence & Configuration Cleanup (candidata)
+# Xacteryx Engine 0.9.233 — Engine Independence & Configuration Cleanup (candidata)
 
 - Retira las enumeraciones visuales de FPS y resolución de los contratos nativos; proyecto acepta FPS personalizados. Se conserva la política de intervalos del paquete y se acota por separado el objetivo del controlador adaptativo.
 - Metadatos semánticos de configuración y presentación a cargo del editor; evita normalizaciones repetidas de configuraciones ya validadas. Conserva la aplicación de escena en runtime y el canal Worker existente.
 - Auditoría física de distribución sin carpeta editor en Node, con GPU simulada: 102/102 pruebas de subsistemas más fixture de Engine y Worker. Focalizadas 35/35; Inspector Chromium PASS; sintaxis 384 JS. Regresión/producto completos y WebGPU físico pendientes. Continuidad (`CONTINUITY_09233.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.232 — Configuration Architecture Refactor (candidata)
+# Xacteryx Engine 0.9.232 — Configuration Architecture Refactor (candidata)
 
 - Composición de contratos de escena y proyecto desde Clock, política de recursos, calidad adaptativa, entorno, niebla, viento, sombras, postprocesamiento, volumétricas, física y lightmapping. Descriptores inmutables compartidos.
 - Elimina `src/core/runtime-settings.js`; `src/assets/project-settings.js` consolida configuración y validación. `gameSettings` conserva su export público en `project-game.js`. El editor y la exportación consumen el mismo contrato; se mantienen separadas las preferencias del viewport y los valores del proyecto.
 - Corrige acceso a módulos gráficos opcionales no inicializados durante la adaptación. No cambia el Clock ni los algoritmos de física, IBL, GI, sombras o volumétricas.
 - Producto 340/340, regresión 1204/1205 (fallo intermitente Worker, posterior prueba individual PASS; sin alterar el criterio), sintaxis 383/383, Inspector Chromium PASS. Sin certificación física WebGPU. Continuidad (`CONTINUITY_09232.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.231 — Play Focus Delegation (candidata)
+# Xacteryx Engine 0.9.231 — Play Focus Delegation (candidata)
 
 - Elimina el intento de foco autónomo del canvas durante Play integrado. El editor conserva la delegación explícita tras recibir playing; el hijo verifica foco del documento y el mensaje del host. No se amplían permisos ni se modifica Input.
 - Prueba de navegador del controlador exportado ampliada para arranque, pausa, reanudación, foco delegado y origen incorrecto. Chromium 144, fixture de mismo origen; política cross-origin de Chromium reciente pendiente de prueba física. Continuidad (`CONTINUITY_09231.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.230 — Project Settings, Shadows & Volumetric Lighting (candidata)
+# Xacteryx Engine 0.9.230 — Project Settings, Shadows & Volumetric Lighting (candidata)
 
 - Configuración del proyecto persistente en .xac: FPS, física/scripts, perfil, resolución, escala mínima, adaptación por sistema. Play y exportación comparten contrato; preferencias Viewport independientes.
 - Inspector de escena reorganizado con lighting, sombras y volumétricas; se conservan los efectos post. Sombras con seis presets, límites de atlas y vistas, filtrado, caché y culling existentes. Se normaliza el antiguo booleano rendering.shadows.
 - Iluminación volumétrica experimental a resolución reducida, profundidad y shadow atlas compartidos, 8/16/32 pasos, participación por light, liberación de recursos al desactivar. In-scattering aditivo, no un medio volumétrico físico completo. Desactivada por defecto.
 - Calidad solicitada y resolución efectiva visibles; sin nuevas dependencias. Producto 338/338, focalizadas 83/83 y verificación posterior 50/50 (suites solapadas), sintaxis 382 JS, Inspector Chromium PASS. Regresión integral y WGSL/WebGPU físico pendientes. Continuidad (`CONTINUITY_09230.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.229 — GI Diagnostics & Post Effects (candidata)
+# Xacteryx Engine 0.9.229 — GI Diagnostics & Post Effects (candidata)
 
 - Inspector rendering: streak, flare, vignette, autoExposure, grading, lut, aa, sharpen; activación, presets, parámetros manuales y persistencia desde el contrato existente. Bloom manual admite modo classic/physical. LUT permite looks nativos, intensidad y resolución; importación .cube como asset de escena pendiente.
 - GI SSGI: atenuación lineal, filtrado bilateral con normalización acotada, intensidad 0–4 (default nuevo 1), diagnóstico del aporte aislado en espacio lineal convertido para pantalla. Preserva intensidad explícita de escenas anteriores. Sin pases, muestras ni targets GI nuevos.
 - Continuidad (`CONTINUITY_09229.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.228 — Lighting Profiles & Experimental GI (candidata)
+# Xacteryx Engine 0.9.228 — Lighting Profiles & Experimental GI (candidata)
 
 - IBL HDR: presets comunes, cubemap especular 32/64/128, prefiltrado GGX cooperativo con kernel por nivel y selección de derivados preservando la escala de rugosidad. No se modifica el HDR original.
 - Horizon AO: selector horizon/ssao, perfiles low/medium/high, direcciones uniformes, eliminación de taps repetidos y reconstrucción de normales compartida. La composición aún aplica AO al HDR total.
@@ -1408,99 +1481,99 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Inspector de escena con los seis perfiles y parámetros manuales, icono globalIllumination. Contratos persistentes, versión de auditoría y manifiesto candidato sincronizados.
 - 69/69 pruebas focalizadas, producto 335/335, Inspector Chromium PASS. No se realizó regresión integral ni ejecución WebGPU física; navegación de compilación WGSL bloqueada por política del entorno. Continuidad (`CONTINUITY_09228.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.227 — Unified Quality Profiles (candidata)
+# Xacteryx Engine 0.9.227 — Unified Quality Profiles (candidata)
 
 - Perfiles canónicos con herencia global y auto en postprocesamiento y clima; selector de perfil general en preferencias y Play/export.
 - Calidad meteorológica independiente: presupuesto de precipitación y detalle de nubes; controles manuales persistentes.
 - Iconos CSS en las nueve secciones de escena; AO y bloom con perfiles y controles manuales.
 - Producto 334/334, sintaxis 380 JS, pruebas específicas y Chromium PASS. Regresión integral incompleta con fallo temporal Worker observado. Sin certificación física. Continuidad (`CONTINUITY_09227.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.226 — Environment Fixes (candidata)
+# Xacteryx Engine 0.9.226 — Environment Fixes (candidata)
 
 - Selección HDR atómica en el Inspector de escena: seleccionar el modo no persiste una escena inválida; la elección de asset confirma el cambio.
 - Lectura HTTP incremental de HDR de proyecto en editor y juego; comparte parser RGBE existente y prepara cubemap/SH desde una rejilla angular temporal acotada de hasta 512×256. Se conserva el original, el límite de archivo de 256 MiB y los presupuestos de memoria existentes. No se incorpora todavía un skybox de alta resolución.
 - Campos de color declarados en el esquema y control sRGB compartido con componentes; valores persistidos lineales, preservación de HDR/alfa no modificados.
 - Producto 333/333, sintaxis 380 JS, pruebas específicas de HDR y Chromium PASS. Regresión integral 1190/1191; prueba temporal de Worker PASS aislada sin cambiar tolerancias. Sin WebGPU físico. Continuidad (`CONTINUITY_09226.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.225 — FUI Motion (candidata)
+# Xacteryx Engine 0.9.225 — FUI Motion (candidata)
 
 - Microinteracciones CSS con tokens de duración y curva, realimentación de hover/foco/selección y pulsación, giro del indicador de componentes, desplazamiento del switch y aparición breve de menús/diálogos. Se conserva el layout y los temas; sin animación de viewport, glow, filtros, tamaños ni bucles adicionales. Respeta `prefers-reduced-motion` y forced colors.
 - Chromium: comparación geométrica .224/.225 en tres temas, cero animaciones en reposo en fixture, accesibilidad, layout de assets y virtualización 10.000/10.000 PASS. Node focalizado 151/151, producto 331/331 y sintaxis 380 JS. Sin repetir suite Node integral ni certificación física WebGPU. Continuidad (`CONTINUITY_09225.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.224 — Scene Environment Architecture (candidata)
+# Xacteryx Engine 0.9.224 — Scene Environment Architecture (candidata)
 
 - Configuración global de escena con esquema, defaults, validación, Inspector, historial, guardado y exportación. Ambient deja de ser tipo de light. Fondo e IBL independientes; importación HDR registrada por GUID, presupuesto de decodificación y recurso derivado compartido.
 - Gravedad autoritativa en Worker; cambios explícitos de settings enviados en el intercambio existente sólo por revisión. API `SceneManager.settings` y `configureSettings`; no incorpora carga HDR dinámica en Worker.
 - Ajusta fixtures y dependencias de baking al nuevo contrato. Actualiza inventario de API y manifiesto candidato A/B; referencia histórica intacta. No se modifican gates temporales.
 - Node 1188/1189, fallo temporal de sesión Worker PASS aislado; producto 331/331; seis pruebas nuevas PASS; sintaxis 380 JS. Prueba DOM bloqueada por política del navegador del entorno; sin certificación física. Continuidad (`CONTINUITY_09224.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.223 — Independent Selection Contexts (candidata)
+# Xacteryx Engine 0.9.223 — Independent Selection Contexts (candidata)
 
 - Actualización documental del 11/12/2026: AGENTS.md aportado por el operador incorporado byte por byte; retirada de docs/CODING_RULES.md por obsoleto. Sin cambios de código, versión de runtime ni criterios de certificación.
 
 - Desacopla selección de escena, assets y contexto del Inspector. Conserva selección múltiple, resaltado, gizmos y navegación a referencias; limpiar un panel no borra el otro. Protege atajos de mutación de Actantes en Assets. Sin cambios en núcleo ni formatos.
 - DOM focalizado, referencias y virtualización PASS; producto 325/325, sintaxis 377 JS; regresión general 1182/1183 con prueba temporal Worker aprobada en ejecución aislada. Continuidad (`CONTINUITY_09223.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.222 — Play Focus & Asset Navigation (candidata)
+# Xacteryx Engine 0.9.222 — Play Focus & Asset Navigation (candidata)
 
 - Play y Resume transfieren el foco al iframe y al canvas del juego al confirmar el estado playing, sin listeners globales ni cambios en Input; la activación de audio conserva la política del navegador. El Inspector muestra defaults heredados sin materializarlos en escena y conserva reset, validación, selección múltiple y Undo/Redo. Clic en miniatura/nombre de mesh/material inspecciona el recurso; carpeta independiente selecciona GLB, mallas residentes o materiales. Los recursos internos siguen de sólo lectura. Sin modificaciones en `src/`, formatos, dependencias ni gates.
 - Pruebas Node 1183/1183, producto 325/325, sintaxis 377 JS; pruebas DOM focalizadas y controlador de juego con Input real y runtime simulado. Continuidad (`CONTINUITY_09222.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.221 — Schema-Driven Inspector (candidata)
+# Xacteryx Engine 0.9.221 — Schema-Driven Inspector (candidata)
 
 - Carpetas de mesh/material separadas y alineadas arriba; selector color y vector numérico en una misma fila. Conserva caché, picker y representación de referencias del editor.
 - Cabecera con enabled, copiar, pegar compatible y papelera. Portapapeles existente por proyecto, selección múltiple para pegar, validación e historial, icono alternativo en Añadir componente cuando falta el tipo.
 - Elimina alias de propiedades y modos; campos de componentes consumen claves del codec. Materiales generados desde el contrato `materialFieldSchema` compartido con validación y persistencia; conserva mapas, HDR, workflow, procedencia y GUID. Sólo se guardan los campos modificados. Continuidad (`CONTINUITY_09221.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.220 — Inspector & Component Consistency (candidata)
+# Xacteryx Engine 0.9.220 — Inspector & Component Consistency (candidata)
 
 - Unifica la alineación de etiquetas/controles de Inspector y ajustes; centra verticalmente las carpetas respecto a las miniaturas, conserva el flujo de referencia y adapta vectores y referencias al ancho disponible. Actante y Añadir componente son secciones permanentes adyacentes; selector inerte cuando no quedan componentes disponibles.
 - Habilita interruptor en la cabecera de los once tipos de autoría, incluso plegados; utiliza `setComponentEnabled` con validación del codec, selección común, historial y guardado existente. No crea un flag paralelo. Mantiene restricciones físicas y protección de internals nativos.
 - Elimina `componentLabel` y muestra claves canónicas en Inspector, selector, búsqueda y creación de componentes. Conserva `character` como identidad vigente y elimina consulta redundante `characterController` de movilidad. Ajusta diagnóstico físico a nombres canónicos; sin cambios de esquema, solver, protocolo Worker, dependencias o WGSL. Continuidad (`CONTINUITY_09220.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.219 — Compact Render Inspector (candidata)
+# Xacteryx Engine 0.9.219 — Compact Render Inspector (candidata)
 
 - Mueve Quitar componente a la cabecera con papelera SVG existente, acción accesible, incluso plegado; conserva el commit de historial y bloqueo.
 - Mesh y Material muestran miniatura/nombre y accesos compactos a pickers existentes. Mesh conserva selector de mallas residentes y carpeta para GLB. Material usa carpeta integrada. Selección múltiple distingue valores y muestra sus referencias; grupos de un mismo GLB muestran resumen de materiales registrados sin editar hijos nativos.
 - Reutiliza cache de biblioteca, cola y renderer de preview: petición visible por IntersectionObserver, descriptor de una sola primitiva cuando coincide exactamente, captura de recurso residente para primitivas múltiples y builtins; no se almacena binario adicional. Consulta acotada de nombres por ID en servicio local. `src/`, formatos, puertas y presupuestos intactos. Continuidad (`CONTINUITY_09219.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.218 — Editor Inline Properties (candidata)
+# Xacteryx Engine 0.9.218 — Editor Inline Properties (candidata)
 
 - Reemplaza el botón de creación de valores opcionales por controles directos. Estados sin fijar, fijado y bloqueado, con reset visible sólo al fijar, validación, borrado real de campos opcionales y conservación de referencias vacías. Las propiedades de Camera Controller no aplicables quedan visibles y bloqueadas con motivo. Se conserva el menú contextual de valor sugerido para no confundir sugerencia con ausencia.
 - Centraliza la presentación en `editor/public/fields.js` y tokens de `style.css`, conserva el codec y las transacciones, añade cobertura de DOM, selección múltiple, ausencia en disco y Undo/Redo. Los selectores de assets obligatorios y acciones de creación conservan su contrato.
 - Núcleo y referencia .184 intactos; manifest A/B candidato .218 con inventario idéntico. Corrección de la expectativa de versión del test de descarga product-only a partir de `package.json`. Sin cambios de gates ni certificación física nueva. Continuidad (`CONTINUITY_09218.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.217 — Code Quality & Clean Refactor (candidata)
+# Xacteryx Engine 0.9.217 — Code Quality & Clean Refactor (candidata)
 
 - Base .216 física Low-End 15/16 y 16/16, una aprobación consecutiva; no certificación heredada. Refactorización de constantes, hints, calidad, preparación y upload BC7, sleeping y paso de personajes. Los contratos OR/AND y límites de admisión conservan exactamente valores. No cambia solver ni gate; no nuevos módulos/Workers/dependencias.
 - A/B de estado exacto con .216 en dos órdenes; 40320 ticks de Clock, 16000 frames de calidad, 240 pasos con sleeping; evaluación de ambos JSON físicos idéntica. Tiempos mixtos, GPU física pendiente. 1178/1178 regresión, 320/320 producto, 377 JS. Objetivo de longitud/anidamiento no cumplido globalmente; no lint formal. Continuidad (`CONTINUITY_09217.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.216 — Low-End Import Latency (candidata)
+# Xacteryx Engine 0.9.216 — Low-End Import Latency (candidata)
 
 - .215 Low-End 15/16, único fallo importTiming; rAF frío 266.59 ms, slice 36.49 ms, RGBA 33.325 ms. Subida BC7 directa y paridad de GPU residente PASS.
 - Límite RGBA por llamada 128 KiB en equipo limitado; scratch/cola, resolución y persistencia intactos. Muestreo frío 250 ms; correlación fuera de callback rAF; cesiones de tarea antes de apertura y primera banda, telemetría de apertura separada. No decode progresivo nativo ni promesa de latencia.
 - A/B de bytes exactos, 36→64 llamadas, 32 fences iguales. 1177/1177, 320/320 producto, 45/45 focalizadas, 377 JS. Sin nuevos Workers, dependencias, gates ni presupuestos; GPU física pendiente. Continuidad (`CONTINUITY_09216.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.215 — BC7 Cold Import (candidata)
+# Xacteryx Engine 0.9.215 — BC7 Cold Import (candidata)
 
 - .214 física Low-End 15/16, best-effort 39.60 envíos/s, soak y functional PASS; rAF frío 283.32 ms y espera GPU textureDiskFence 259.565 ms; slice 5.35 ms. No causa única demostrada.
 - Subida BC7 desde la misma banda mapeada del encoder y persistencia incremental <=128 KiB con cesión normal entre fragmentos. Evita relecturas/fences en frío si hay margen GPU; fallback previo, commit e índice validados antes de publicar. Sin nueva cola/Workers/dependencias, límites, formato, shaders o física. Pico temporal puede aumentar una textura BC7, dentro de cap existente.
 - Oráculo no uniforme 353136 B exactos: 0 vs 10 relecturas/fences directo vs fallback; cancelación y fallos liberan recursos. Auditoría nativa conserva bytes KTX2 y compara residentes; pendiente hardware. 1174/1174, producto 320/320, 99/99 focalizadas, 377 JS. Continuidad (`CONTINUITY_09215.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.214 — Low-End Certification Alignment (candidata)
+# Xacteryx Engine 0.9.214 — Low-End Certification Alignment (candidata)
 
 - Base .213 Low-End: best effort PASS (36.80 envíos/s, 16.63 ms deuda observada, cero recovery skips; 3.179 s descartados en ventana optimizada); checkpoint 12/16, producto 320/320. Selección del gate de simulación por política explícita y revalidación de dos ventanas; continuidad estricta separada.
 - Soak: restaurar tamaño real de render targets a escala authored antes de inventario inicial y fence; no filtrar recursos ni relajar igualdad. Diferencia previa 6,981,696 B de render targets por .55→1.
 - LoAF: capturar buffer nativo después del tramo medido, mantener rAF y umbrales. Sin cambios de física, Clock, calidad, dependencias, Workers ni texturas. GPU física pendiente. Continuidad (`CONTINUITY_09214.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.213 — Ceiling-Only / Best-Effort Runtime (candidata)
+# Xacteryx Engine 0.9.213 — Ceiling-Only / Best-Effort Runtime (candidata)
 
 - Nuevo contrato de runtime por defecto en Engine y exportación, mismo Clock con fixedHz independiente. Hasta dos pasos por tick, descarte explícito de exceso, sólo fase fraccional; no saltos visuales para perseguir deuda. Conserva modo continuity para referencia histórica.
 - Admisión auxiliar desde seis hilos, sin nuevas dependencias ni Workers. Sleeping implícito conservador sobre soporte estático único, opt-out y reactivación. Dirty matrices y codec lossless existentes se conservan; sin dt*2 por distancia ni migración de almacenamiento de Transform.
 - Metadatos CPU mean/P95 del Worker, calidad gráfica adaptativa relativa 1/.75/.55, distancia de sombras, LOD y 180 frames de margen para mejorar calidad. No es una garantía de FPS.
 - Auditoría independiente best-effort (5000 Actantes activos y elegibles para sleep, 10 s cada uno), con deuda, descarte, cadencia GPU y telemetría; los 16 gates históricos no se rebajan. Evidencia CPU real local de sleeping y límite de deuda, latencia P95 mixta; GPU nativa pendiente. Continuidad (`CONTINUITY_09213.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.212 — Physics Debt Recovery (candidata)
+# Xacteryx Engine 0.9.212 — Physics Debt Recovery (candidata)
 
 - .211 baja 15/16, alta 16/16; única puerta fallida simulationContinuity en baja. Importación aprobada.
 - Reducir temporalmente capturas visuales bajo deuda, conservar intercambio de control y recuperar cadencia normal; tarea de catch-up en mismo Worker con cancelación, sin segundo Clock ni cambio de solver.
@@ -1508,28 +1581,28 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - A/B CPU real Worker con afinidad a una CPU lógica: menor deuda de calentamiento en ambos órdenes, ambas versiones recuperan ~60 Hz; no prueba física N5030. Experimento de integración descartado por P95 mixto.
 - 1166/1166 en una ejecución, producto 320/320, focalizadas 69/69, 376 JS. AGENTS y .184 intactos. Validación física .212 pendiente. Continuidad (`CONTINUITY_09212.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.211 — Certification Integrity (candidata)
+# Xacteryx Engine 0.9.211 — Certification Integrity (candidata)
 
 - .210 física gama alta 16/16, producto 320/320, soak 300.010345 s, frame abandonado y recreación aislada HDR exactos.
 - Corregir agregación funcional: recuperación nativa obligatoria, estados auxiliares explícitos, publicar resultado sólo después de restaurar el laboratorio; errores conservados. Seis falsos positivos reproducidos, PASS original preservado; GLB ausente sigue incompleto para checkpoint.
 - 1163/1163 en cinco lotes disjuntos, producto 320/320, focalizadas 27/27, sintaxis 376 JS. Núcleo, AGENTS y referencia .184 idénticos. No cambios de rendimiento, gates numéricos ni presupuesto.
 - Medir misma candidata en tres gamas; .205 Low-End 14/16, media no certificada, .206–.210 alta 16/16. Continuidad (`CONTINUITY_09211.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.210 — Render Cache Submission Safety (candidata)
+# Xacteryx Engine 0.9.210 — Render Cache Submission Safety (candidata)
 
 - .209 física gama alta 16/16, luces locales HDR exactas, producto 320/320, recreación de dispositivo aislado PASS.
 - Invalidar resultados de sombras, Hi-Z y clusters antes de codificar cambios; confirmar validez sólo tras retorno de queue.submit. Un frame descartado obliga a regeneración, sin nuevas esperas ni buffers persistentes.
 - Regresión reproducida .209 30/33 → .210 33/33; nueva comprobación nativa de abandono y reintento HDR en renderWork. Pendiente física .210. 1161/1161 en cuatro lotes, producto 320/320, sintaxis 376 JS. AGENTS y .184 intactos.
 - Tras PASS de la candidata en gama alta, priorizar medición de misma versión en gama baja y media; no confundir diagnóstico de presupuesto con certificación real. Continuidad (`CONTINUITY_09210.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.209 — Local Light Upload Reuse (candidata)
+# Xacteryx Engine 0.9.209 — Local Light Upload Reuse (candidata)
 
 - .208 física gama alta 16/16, sombras y recreación nativa de fixture con HDR exacto; RAM global medida sin atribución. Última referencia .205 sigue 14/16.
 - Omitir carga repetida de la lista de luces locales si el prefijo Float32 es exacto y válido; forzar cuando cambia el contenido/capacidad o tras error. No nueva lista, ni cambio de layout, shaders, calidad, Clock, física o gates.
 - A/B Node con GPU simulada: 12/12 comparaciones exactas al final; 100→1 escrituras en cada caso estático, 99% de bytes de transferencia evitados; P95 CPU mixto. Paridad HDR de luz visible nueva en renderWork, pendiente GPU física.
 - 1161/1161 en cuatro lotes disjuntos, producto 320/320, sintaxis 376 JS. AGENTS y .184 intactos. Ruta de cierre por hardware explícita en continuidad (`CONTINUITY_09209.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.208 — Low-End Performance & Recovery (candidata)
+# Xacteryx Engine 0.9.208 — Low-End Performance & Recovery (candidata)
 
 - Evitar writeBuffer de uniforme de sombras sólo cuando payload completo bit idéntico; contadores y paridad HDR nativa en renderWork.
 - Conservar feedback de bandas de geometría entre buffers del mismo import; prueba de bytes exactos.
@@ -1537,7 +1610,7 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Dos experimentos de física revertidos tras 8/8 paridades y P95 mixto. .207 gama alta 16/16, .205 Low-End 14/16; aún no certificada .208 físicamente.
 - 1160 casos distintos aprobados en dos lotes (primer intento interrumpido), 320/320 producto, 376 sintaxis. Continuidad (`CONTINUITY_09208.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.207 — Low-End Consolidation (candidata)
+# Xacteryx Engine 0.9.207 — Low-End Consolidation (candidata)
 
 - .206 gama alta 16/16, .205 Low-End 14/16; no confundir perfil presupuestario con emulación física.
 - Delta lossless: copia contigua de grupos completos, mismas puertas, wire format y paridad; mejora P50 apply ~88% en caso aislado 75% contiguo, P95 mixto en otras fases.
@@ -1545,7 +1618,7 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Evidencia Low-End separada en Unified Update; prueba interna con afinidad a una CPU lógica, no emulación de UHD605/N5030. Experimentos físicos revertidos por P95 mixto. Física, Clock y .184 íntegros.
 - Suite 1157/1157, producto 320/320, sintaxis 376 JS; sin nueva certificación física. Continuidad (`CONTINUITY_09207.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.206 — Low-End Efficiency (candidata)
+# Xacteryx Engine 0.9.206 — Low-End Efficiency (candidata)
 
 - .205 física PASS funcional, producto 320/320, soak 300 s, checkpoint 14/16. 2500/5000 físicos 35.471/15.454 Hz, descarte .249228/.951358 s. rAF frío 449.965 ms, slice 47.800 ms. Rechazo del auxiliar por latencia tras un paso paralelo en las dos cargas masivas.
 - Reutilizar vistas predeterminadas idénticas de textura sólo dentro de la construcción síncrona de los grupos de material o reemplazo de textura. Sin caché persistente ni cambios de formatos, texturas, shaders o política de recursos. Pruebas de identidad de vistas, slots y rollback.
@@ -1554,34 +1627,34 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Suite completa 1154/1154, producto 320/320, sintaxis 376 JS y dos MJS; Node 22.16.0 Linux. Sin certificación GPU física.
 - Continuidad vigente (`CONTINUITY_09206.md`, archivo histórico de la rama 0.9). Desarrollo diario en equipo potente; checkpoint Low-End pendiente.
 
-# Xactora Engine 0.9.205 — Adaptive Latency Guard (candidata)
+# Xacteryx Engine 0.9.205 — Adaptive Latency Guard (candidata)
 
 - .204 física PASS funcional, 320/320 producto, 300 s soak, checkpoint 14/16; 2500/5000 físicos 31.991/10.464 Hz pared y descarte .372413/1.064762 s. rAF frío 216.660 ms, slice 37.720 ms.
 - Mantener control de regresión después de las ocho muestras iniciales; ventana rodante de ocho, mismos límites de mediana y máximo, fallback conservador existente. Sin cambios al solver, Clock, importador, presupuestos, ABI, texturas ni criterios.
 - Node Linux 22.16.0: A/B real serial/adaptativo 24/24 exacto, P95 mixto, no acelerar por decreto; cuarta corrida reintentada tras interrupción. Suite 1152/1152 en cuatro lotes disjuntos, producto 320/320, 375 JS sintaxis. No solicitar repetición en N5030 sin mejora integral demostrada. Continuidad vigente (`CONTINUITY_09205.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.204 — Authoritative Physics Data Path (prototipo / diagnóstico)
+# Xacteryx Engine 0.9.204 — Authoritative Physics Data Path (prototipo / diagnóstico)
 
 - .203 físico: PASS funcional, 320/320 producto, 300 s, checkpoint 14/16; 5000 físicos 27.986 Hz, descarte .478160 s; rAF frío 199.965 ms, slice 13.425 ms.
 - Dos prototipos de backing contiguo antes del primer paso, únicamente en tests. 24/24 A/B exactos, 960 pares de pasos; P95 mixto, no se migra almacenamiento ni se modifica la API. Misma física, reloj y referencia .184.
 - Diagnóstico existente: duración pack, snapshot round trip y ciclo completo en prueba adaptativa; distinción de timestamps rAF/entrada y layout nativo LoAF. Mismo trabajo, criterios y presupuesto.
 - Linux Node 22.16.0: 1104 resultados aprobados antes de interrupción de herramienta, restantes 47/47 por separado; 1151 casos cubiertos. Producto 320/320; sintaxis 375 JS y dos MJS nuevos. Pendiente certificación física; no pedir repetición en N5030 sin mejora medida. Continuidad vigente (`CONTINUITY_09204.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.203 — Import Scheduling & Evidence (candidata)
+# Xacteryx Engine 0.9.203 — Import Scheduling & Evidence (candidata)
 
 - .202 físico: PASS funcional, 320/320 producto, 300 s soak, checkpoint 14/16. Persisten `simulationContinuity` e `importTiming`. 2.500/5.000 físicos: 39,99/27,96 Hz; descarte 0,062315/0,477530 s. rAF frío 283,345 ms; slice máximo 134,445 ms.
 - Arranque del Worker de geometría dentro del lease y reservas vigentes, antes de copia de entrada, con cesión cooperativa normal si agota el presupuesto. Contabilización de construcción separada de despacho; ambos siguen dentro de la importación fría. Se conserva el Worker existente y su retiro, transferencia, cancelación y presupuestos. No cambiar bandas RGBA, BC7, texturas, Clock ni gates.
 - Experimento de consultas espaciales exacto pero A/B integral mixto entre órdenes; descartado por completo. Física, snapshot delta, referencia A/B .184 y solver intactos.
 - Linux Node 22.16.0: 1124 pruebas aprobadas en ejecución general interrumpida tras 1125 resultados (una expectativa de cesión corregida), 30/30 focalizadas tras corrección, 23/23 restantes del Worker, 320/320 auditoría producto, 374 JS de sintaxis. Cobertura de 1148 casos en lotes, no una ejecución única final completa. Sin GPU física local. Continuidad vigente (`CONTINUITY_09203.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.202 — Consolidation (candidata)
+# Xacteryx Engine 0.9.202 — Consolidation (candidata)
 
 - Base .201: PASS funcional, 320/320 producto Windows/Node 26.14, estabilidad real 300 s, checkpoint 14/16. No afirmar 16/16. .196 conserva 15/16, .184 referencia congelada.
 - Evitar recorrer/validar todos los cuerpos en pasos de calibración serial o mientras el auxiliar no está listo; revalidar campos vivos al despachar. Rechazo temprano si una muestra supera el máximo permitido del baseline serial: matemáticamente imposible cumplir el criterio original de ocho muestras. No cambiar el límite ni los gates.
 - A/B local en procesos separados .201/.202 y .202/.201: 12/12 escenarios comparados exactos (6 por orden), validación acumulada 152.711→44.363 ms y 150.430→47.568 ms; pasos auxiliares completados 48→11 y 32→7; 0 fallbacks en candidata, dos en el segundo orden de la referencia. No prueba aceleración sostenida ni equivalencia de carga física del host entre procesos.
 - Linux Node 22.16.0: 1146/1146 suite, 320/320 producto, sintaxis 374 JS, 9/9 focalizadas. Sin cambio en Clock, solver, importador, shaders, texturas, presupuestos, arquitectura ni referencia A/B. Pendiente validar en hardware físico. Continuidad vigente (`CONTINUITY_09202.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.201 — Stability Recovery (candidata)
+# Xacteryx Engine 0.9.201 — Stability Recovery (candidata)
 
 - .200 FAIL físico de continuidad: 1,423 s descartados, 5.914 pasos en 100 s, 997 cuerpos dinámicos, cero pasos del auxiliar. No hay prueba causal de una regresión concreta del solver. .200 producto 319/319, checkpoint 4/16, nueve incompletos.
 - Tres ventanas de 100 s con resultado individual y motivos exactos. No retornar prematuramente por una pérdida de continuidad; conservar FAIL y ejecutar pruebas independientes de snapshots, escalabilidad, A/B, render, texturas, GLB y producto tras restaurar fixtures. No ejecutar GPU sobre dispositivo inválido o fixtures no restaurados. Mantener gates.
@@ -1589,7 +1662,7 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - A/B serial .196/.199/.200 y .200/.201 exacto en ambas direcciones; latencias mixtas. Se conserva el caché exacto y no se revierte código sin evidencia reproducible. Prototipo Node de almacenamiento compartido directo: 19–23% menos P50 de un kernel lineal aislado, no equivale a integración de autoridad de producción.
 - Linux Node 22.16.0: suite 1144/1144, producto 320/320, sintaxis 374 JS. Ensayo adaptativo real 6/6, 240 pasos exactos, 48 paralelos, sin fallos de barrera; P95 regresivo, política de protección intacta. Regresión del FAIL inyectado y mapeo BC7 lento/error de sink con doubles. Recuperación física de 300 s y BC7 real pendientes. Continuidad vigente (`CONTINUITY_09201.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.200 — Shared Physics Optimization (candidata)
+# Xacteryx Engine 0.9.200 — Shared Physics Optimization (candidata)
 
 - Dirty tracking bit-exacto de campos compartidos, caché de aristas ordenadas y extremos de articulaciones, consolidación sólo del roster remoto y sin escrituras iguales; reutilización de extremos de contactos y collider estático del auxiliar.
 - Scratch contabilizado dentro del presupuesto existente de 4 MiB; invalidación conservadora. Sin nuevo Worker, cambio de solver, Clock o protocolo de snapshots.
@@ -1597,14 +1670,14 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - A/B local .196/.198/.199 en ambos órdenes, paridad exacta, tiempos mixtos. En suelo 5.000 cuerpos, 2.221.048 de 3.001.200 bytes de escrituras de campos evitados. No equivale a ahorro de RAM ni aceleración sostenida. 480 pasos comparados en runtime, 88 paralelos y un fallback exacto.
 - Linux Node 22.16.0: 1140/1140, producto 319/319, sintaxis 374/374. Pendiente validación física. Continuidad vigente (`CONTINUITY_09200.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.198 — Import Handoff & Physics Islands (candidata)
+# Xacteryx Engine 0.9.198 — Import Handoff & Physics Islands (candidata)
 
 - Base .197 física PASS funcional, 318/318 producto, checkpoint 14/16; .196 conserva 15/16. A/B local directo .196/.197 en ambos órdenes y paridad exacta; rendimiento mixto.
 - Ruta binaria directa con comprobación de backing y límites; medir máximos de recepción/postMessage. Cesión de tareas normal después de roundtrip raster lento y guard de slice también con motor detenido. Reutilizar vista de scratch; conservar memoria, bytes y fences.
 - Reusar validación de meshes/materiales compartidos en cada publicación síncrona, sin caché entre snapshots ni alterar ABI.
 - Ensayo adicional automático Unified Update de 1.004 cuerpos con contactos y articulaciones, dos órdenes, Workers reales, paridad binaria. Admisión adaptativa explícita y P95 mixto/regresivo: no activar segundo Worker en gameplay. Diseñar descubrimiento/migración segura sin duplicar autoridad. No modificar gates, Clock, texturas, shaders, solver ni presupuestos. Continuidad vigente (`CONTINUITY_09198.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.197 — Mass Physics Recovery (candidata)
+# Xacteryx Engine 0.9.197 — Mass Physics Recovery (candidata)
 
 - Base .196 física PASS funcional, producto 318/318, checkpoint 15/16; importación y recargas aprobadas, continuidad física pendiente. No se certifica .197 aún.
 - Índices GLB unsigned compactos alineados: préstamo de lectura y escritura del índice final con winding y validación, sin array intermedio; fallback intacto. A/B sintético exacto de 530.808 vértices y 800.000 triángulos: 87,18→28,40 ms, inverso 88,06→28,33 ms, asignaciones iguales; fixture de índices 16 bits evita 9,6 MB explícitos.
@@ -1612,7 +1685,7 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Experimento Node con 1/2 Workers para grupos independientes sin contactos entre ellos: mediana mejora, P95 mixto; no cambia arquitectura ni incorpora Workers al runtime. Requiere autorización y diseño de fronteras, articulaciones, ownership y memoria antes de implementación general.
 - Linux Node 22.16.0: 1128/1128 suite completa, 318/318 producto, 122/122 focalizadas, 369 JS. AGENTS.md, Clock, texturas, shaders, presupuestos, gates y referencia .184 intactos. Validación física pendiente. Continuidad vigente (`CONTINUITY_09197.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.196 — Diagnostic & Memory Recovery (candidata)
+# Xacteryx Engine 0.9.196 — Diagnostic & Memory Recovery (candidata)
 
 - Base .195 física PASS funcional, 318/318 producto, checkpoint 14/16. Importación 11.187 ms; máximo rAF 283,395 ms, mayor slice 13,265 ms; LoAF atribuye 181,73 ms a un callback del observador, sin prueba causal exclusiva.
 - Captura LoAF acotada, extracción de scripts diferida al informe, contadores del callback; mismas entradas, mediciones y puertas. Sin reducción de cobertura.
@@ -1620,7 +1693,7 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Reutilización de vistas de scratch BC7 completas, copia bit-exacta delta sin subarrays por bloque y comparación directa del mismo frame/época. Sin cambios de ABI, presupuesto o gates. Variantes físicas descartadas por falta de mejora consistente.
 - Linux Node 22.16.0: 1125/1125 suite completa, 318/318 producto, 130/130 focalizadas, 369 JS. Sin WebGPU físico ni certificación de navegador Windows. AGENTS.md y referencia .184 intactos. Continuidad vigente (`CONTINUITY_09196.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.195 — Geometry Import Optimization (candidata)
+# Xacteryx Engine 0.9.195 — Geometry Import Optimization (candidata)
 
 - Base .194 PASS funcional, producto 318/318, checkpoint 14/16. Importación fría 15.87 s, slice 21.02 ms, rAF máximo 199.98 ms durante preparación de geometría. No se demuestra causa única.
 - Atributos Float32 densos y alineados de posición/normal/UV se leen sin asignación intermedia; no modificar el original ni retener vistas en geometría de salida. Fallback general para stride, sparse, desalineación, backing compartido o endian distinto. Índices y UV2 conservan propiedad.
@@ -1628,35 +1701,35 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Captura del roster físico propio reutiliza únicamente elegibilidad del padre anterior durante la misma captura, sin estado persistente ni omitir revalidación durante integración. Paridad exacta; A/B de ciclo integral mixto.
 - Benchmark CPU denso 300.000 vértices: P50 89.32→26.63 ms y 91.65→27.36 ms; asignaciones explícitas 20.4→10.8 MB. No es tiempo GLB completo ni memoria física. Linux Node 22.16.0: 1122/1122, producto 318/318, focalizadas 63/63, 369 JS. Validación WebGPU física pendiente. Ver continuidad (`CONTINUITY_09195.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.194 — Bounded Raster Overlap (candidata)
+# Xacteryx Engine 0.9.194 — Bounded Raster Overlap (candidata)
 
 - Base .193 PASS funcional, producto 318/318, checkpoint 14/16. SHA-256 Worker confirmado; tres recargas aprobadas. Pendientes importTiming y simulationContinuity.
 - Solapa lectura raster y drenaje GPU sin incrementar scratch, Workers o límite de bytes pendientes. Conserva la adaptación de escrituras, fence antes de exceder el límite y antes de mipmaps; limpieza con fence en cancelación. Las bandas completas conservan el número de fences; bandas pequeñas pueden compartir uno dentro del mismo límite.
 - Comparación determinista de 256 bandas con GPU simulada: 1796→1537 ms virtuales; 256 fences, 260 escrituras, 67,108,864 bytes y pico pendiente 262,144 bytes en ambas rutas. No es tiempo físico.
 - Linux Node 22.16.0: 1116/1116 pruebas en dos lotes disjuntos, 318/318 producto, 30/30 focalizadas, 369 JS. Worker real Node con decoder/GPU dobles, identidad exacta de bytes y liberación. Navegación a origen seguro bloqueada; WebGPU físico pendiente. Sin cambios físicos, Clock, dimensiones, shaders, dependencias ni gates. Continuidad vigente (`CONTINUITY_09194.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.193 — Non-Blocking Import (candidata)
+# Xacteryx Engine 0.9.193 — Non-Blocking Import (candidata)
 
 - Base .192 PASS funcional, 318/318 producto, checkpoint 14/16. repeatedTiming recuperado; importTiming y simulationContinuity pendientes.
 - SHA-256 nativo BC7 en el Worker de recursos existente, admisión serializada, copia de entrada cooperativa de hasta 256 KiB por tramo y transferencia de su buffer propio. Identidad de caché intacta. Fallback directo observable si no hay Worker o no cabe la copia; no ampliar presupuesto. Reutilización dentro del GLB y liberación en finally.
 - Copias raster existentes también cooperativas. Medir creación/envío de Worker en Main; diagnóstico RGBA más lenta con bytes, filas y posición. No modificar política de tamaños ni fences; sin cambios físicos, Clock, shaders, dimensiones ni criterios.
 - Linux Node 22.16.0: 1112/1112 pruebas en dos lotes disjuntos, 318/318 producto, 23/23 focalizadas, 369 JS; paridad PNG/JPEG directa Chromium. Benchmark aislado hash con Worker caliente: 8 MiB P50 operación máxima 12.06→0.33 ms; 20 MiB 49.72→0.98 ms. Arranque frío y copia temporal tienen coste; no equivale a GPU física. Continuidad vigente (`CONTINUITY_09193.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.192 — Physics & Import Recovery (candidata)
+# Xacteryx Engine 0.9.192 — Physics & Import Recovery (candidata)
 
 - Base .191 PASS funcional, 318/318 producto en Windows/Node 26, checkpoint 13/16; nuevo fallo repeatedTiming, además de simulationContinuity e importTiming.
 - Comparación exacta de umbral de norma para barridos de integración y aplicación de impulsos de fricción; fallback al cálculo anterior en casos ambiguos. Paridad exacta, A/B de ciclo completo mixto.
 - Escrituras BC7 de rango persistente adaptativas, inicial 512 KiB y máximo anterior 1 MiB, alineadas a filas de bloques; mismo rango, reserva, fence y rollback. KTX2 inicial 128 KiB, máximo anterior 256 KiB. No modifica mips, resolución, bytes residentes ni compresión. Diagnósticos de bandas en el informe existente.
 - Linux Node 22.16.0: 1107/1107 pruebas, 318/318 producto, 44/44 focalizadas, 369 JS; Chromium Workers con puente de prueba, ambos órdenes y paridad PASS. No se certifica GPU física ni cierre de los tres gates. Continuidad vigente (`CONTINUITY_09192.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.191 — Physics Regression Recovery (candidata)
+# Xacteryx Engine 0.9.191 — Physics Regression Recovery (candidata)
 
 - Base .190 PASS funcional, 318/318 producto en Windows/Node 26, checkpoint 14/16.
 - Corrige identidad de referencia/candidata en A/B inverso: roles explícitos y métricas orientadas por versión, sin modificar resultados, fixtures ni gates. La regresión consistente atribuida anteriormente a .190 no está demostrada.
 - Elimina consultas redundantes de mapa de tasas vacío y del controlador de personajes para un rigidbody dinámico habilitado; conserva cancelación y alternativa Character. A/B local de ciclo total mixto, paridad exacta. Solver, grid, Clock, importador, calidad y referencia .184 intactos.
 - Linux Node 22.16.0: 1105/1105 suite completa con concurrencia 2, 318/318 producto, 24/24 focalizadas, 369 JS comprobados; Chromium Workers (puente de prueba), ambos órdenes y cancelación PASS. Pendientes validación física, simulationContinuity, importTiming y certificación integral. Continuidad vigente (`CONTINUITY_09191.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.190 — Diagnostic Efficiency (candidata)
+# Xacteryx Engine 0.9.190 — Diagnostic Efficiency (candidata)
 
 - Base .189: PASS funcional, producto 318/318 en Windows/Node 26.14.0, checkpoint 14/16.
 - Consulta de memoria de texturas sin histogramas, cálculo de niveles completos ni diagnósticos ajenos a memoria; misma fuente de verdad y paridad de contadores. Informe detallado por defecto intacto en contenido.
@@ -1665,21 +1738,21 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Solver experimental descartado por resultados mixtos pese a paridad exacta. Física .189, Clock, importador, shaders, referencia .184 y puertas intactos.
 - Linux Node 22.16.0: 1103/1103 pruebas, 318/318 producto, 20/20 focalizadas, 369 JS verificados. Pendiente validación física .190. Continuidad vigente (`CONTINUITY_09190.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.189 — Physics Hot Path (candidata)
+# Xacteryx Engine 0.9.189 — Physics Hot Path (candidata)
 
 - Base .188 física PASS funcional, 318/318 producto, checkpoint 14/16; continuidad física e importación pendientes.
 - Comprobación explícita de 16 componentes de matriz identidad y acceso directo a los nueve endpoints TRS; conserva validación, jerarquías, interpolación y orden de simulación. Sin nuevas cachés ni dependencias.
 - Linux Node 22.16.0: 1102/1102 pruebas, 318/318 producto, 369 archivos JS comprobados; paridad A/B CPU experimental exacta. Medición aislada de captura P50 15–27% mejor; rendimiento integral no demostrado. Gates y referencia .184 intactos.
 - Continuidad vigente (`CONTINUITY_09189.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.188 — Import Scheduling (candidata)
+# Xacteryx Engine 0.9.188 — Import Scheduling (candidata)
 
 - Base .187 física PASS funcional, 318/318 producto, checkpoint 14/16. Persistencia HTTP confirmada en Windows Node 26.
 - Reducir cesiones redundantes entre bandas raster del Worker, mantener guard temporal y ruta directa; diagnóstico opcional de transporte en el informe existente.
 - Linux Node 22.16.0: 1101/1101 pruebas, 369 archivos JS; paridad regional Chromium directa aprobada. Sin nueva dependencia, cambios de Clock, física, WGSL, presupuesto ni gates. Pendiente validar GPU y rendimiento físico.
 - Continuidad vigente (`CONTINUITY_09188.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.187 — Product Reliability (candidata)
+# Xacteryx Engine 0.9.187 — Product Reliability (candidata)
 
 - Rechazo HTTP de JSON sobredimensionado con descarte acotado y plazo finito. No se aumenta el presupuesto de admisión ni se procesa contenido rechazado.
 - Regresión de JSON chunked sobredimensionado; prueba existente de 10.000 Actantes intacta.
@@ -1687,7 +1760,7 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Núcleo y AGENTS.md idénticos a .186. Sin nuevas dependencias. Windows/Node 26, importTiming, simulationContinuity y certificación integral pendientes.
 - Continuidad vigente (`CONTINUITY_09187.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.186 — Product Completion (validación parcial)
+# Xacteryx Engine 0.9.186 — Product Completion (validación parcial)
 
 - Reporter nativo de Node: eventos de fallo completos, errores anidados, ubicación, stack y resumen, sin recortar TAP; opción Solo producto en Unified Update.
 - Contexto de errores de constructor y lifecycle de scripts authored, conservando la causa en el Worker.
@@ -1695,16 +1768,16 @@ Validación y límites (`CONTINUITY_09234.md`, archivo histórico de la rama 0.9
 - Única referencia A/B .184; núcleo de física, renderizador, Clock, shaders y presupuestos congelado. Validación Windows/Node 26 pendiente, fallo .185 sin identidad recuperable.
 - Continuidad vigente (`CONTINUITY_09186.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.185 — Product Integration
+# Xacteryx Engine 0.9.185 — Product Integration
 
 - Preservar `src/` de .184 byte por byte, AGENTS.md y gates originales.
 - Capturar destino de guardado al encolar; publicación atómica de nueva escena.
-- Preflight de scripts exportados con parser/linker nativo Node sin evaluación; adaptación de imports estáticos de xactora; dependencias ausentes y exports inválidos rechazan el build. Orden determinista de derivados de texturas.
+- Preflight de scripts exportados con parser/linker nativo Node sin evaluación; adaptación de imports estáticos de xacteryx; dependencias ausentes y exports inválidos rechazan el build. Orden determinista de derivados de texturas.
 - Mostrar detalle de errores terminales del preview en el editor, sin ejecutar código authored en Main.
 - Integrar 15 suites de producto en Unified Update con operación local fija, sin comandos ni rutas suministrados por el cliente. Referencia A/B única .184.
 - Certificación integral pendiente: bake authored y persistencia WGLM, diagnóstico contextual completo de scripts, interacción y juego autónomo WebGPU real. Ver continuidad (`CONTINUITY_09185.md`, archivo histórico de la rama 0.9).
 
-# Xactora Engine 0.9.184 — Stable Core Low-End (candidata)
+# Xacteryx Engine 0.9.184 — Stable Core Low-End (candidata)
 
 - Consolidar documentación vigente y archivar 175 documentos de continuidad históricos (conservar 0.9.70), README, CHANGELOG y ROADMAP originales sin pérdida en el ZIP histórico separado.
 - Mejorar legibilidad de siete módulos mediante cambios de espacios y saltos de línea con AST idéntico. Compartir selección de matrices locales de descendientes GLB en el Worker, sin nueva capa ni estado.

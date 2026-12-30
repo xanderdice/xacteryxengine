@@ -34,9 +34,9 @@ export function fixturesForFailure(failure,missingFixtures){
 }
 
 // External fixtures live beside the source distribution by default.
-// An explicit XACTORA_TEST_ASSETS overrides that location for CI.
+// An explicit XACTORYX_TEST_ASSETS overrides that location for CI.
 export function productFixtureDirectory(root){
-    return resolve(process.env.XACTORA_TEST_ASSETS || resolve(root,'..','xactora-test-assets'));
+    return resolve(process.env.XACTORYX_TEST_ASSETS || resolve(root,'..','xacteryx-test-assets'));
 }
 
 // External fixtures mirror their repository-relative paths under the fixture directory.

@@ -1,4 +1,4 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
 async function fixturePublication(){const manifest=await (await fetch(new URL('./runtime-package/game.json',import.meta.url))).json();return {manifest,baseURL:new URL('./runtime-package/assets/',import.meta.url)};}
 import {auditVFX} from './vfx-audit.js';
 import {auditGaussianSplats} from './gaussian-splat-audit.js';
@@ -18,13 +18,14 @@ import {auditBackgroundPanorama} from './background-panorama-audit.js';
 import {auditExternalGLB} from './glb-lod-audit.js';
 import {renderProfiler,applyViewportQuality} from '../editor/public/visual-tools.js';
 import {captureAssetPreview} from '../editor/public/asset-preview.js';
-const {newMaterialDocument}=__xactoraModule('src/assets/material-document.js');
+const {newMaterialDocument}=__xacteryxModule('src/assets/material-document.js');
 import {auditPanels} from './panel-audit.js';
+import {auditAnimGraph} from './anim-graph-audit.js';
 import {proceduralSource} from './procedural-source.js';
 import {auditInspector} from './inspector-audit.js';
 import {auditPackagedRuntime} from './packaged-runtime-audit.js';
 import {projectRequest} from '../editor/public/projects.js';
-import {openProjectGame} from '../build/xactora-engine.min.js';
+import {openProjectGame} from '../build/xacteryx-engine.min.js';
 import {planSceneEdit} from '../editor/public/scene-edits.js';
 import {viewportDocument,readViewportPose} from '../editor/public/authoring.js';
 import {insertPrimitive} from '../editor/public/panel-tools.js';
@@ -159,6 +160,7 @@ const checks=[
  ['externalGLB',()=>auditExternalGLB(document.querySelector('#glbCapture').files[0])],
  ['inspector',auditInspector],
  ['panels',auditPanels],
+ ['animGraph',auditAnimGraph],
  ['editorScale',auditEditorScale],
  ['videoLoop',auditVideoLoop],
  ['projectBrowser',auditProjectBrowser],
@@ -183,7 +185,7 @@ button.onclick=async()=>{
  output.textContent='Ejecutando pruebas nativas…';
  const report={
   version,soakMode,requestedSoakDurationsMs:soakDurations[soakMode],
-  scope:`${version}: packaged runtime, common rendering, physical multi-light shadows, raster panorama background HDR pixel verification, authoritative editing, management panels, virtual list scale, preferences navigation and independent scroll, video loop, web example, native build, temporal AA, performance fixtures, native bundles, adaptive quality and selectable presentation/physics soaks, historical native asset oracles, authored particles, AVI, Effects workspace and native instancing, Gaussian ranged PLY/XGS, SOG v1/v2/v3, native stable radix and indirect rendering, optional cafe and operator GLB captures, expanded Node suite, browser dual-authority WebSocket certification; not the historical 16-gate Unified Update Lab`,
+  scope:`${version}: packaged runtime, common rendering, physical multi-light shadows, raster panorama background HDR pixel verification, authoritative editing, management panels, virtual list scale, preferences navigation and independent scroll, video loop, web example, native build, temporal AA, performance fixtures, native bundles, adaptive quality and selectable presentation/physics soaks, historical native asset oracles, authored particles, AVI, Effects workspace and native instancing, Gaussian ranged PLY/XGS, SOG v1/v2/v3, native stable radix and indirect rendering, optional cafe and operator GLB captures, expanded Node suite, native Animator Graph authoring and Worker pose audit, browser dual-authority WebSocket certification; not the historical 16-gate Unified Update Lab`,
   checks:{}
  };
   for(const [name,run] of checks){
@@ -197,7 +199,7 @@ button.onclick=async()=>{
   const a=document.createElement('a');
   const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));
   a.href=url;
-  a.download=`xactora-native-${version}-${soakMode}.json`;
+  a.download=`xacteryx-native-${version}-${soakMode}.json`;
   a.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
  }catch(error){output.textContent=String(error.message??error);}

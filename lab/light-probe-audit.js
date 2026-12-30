@@ -1,4 +1,4 @@
-import {openProjectGame} from '../build/xactora-engine.min.js';
+import {openProjectGame} from '../build/xacteryx-engine.min.js';
 import {insertNode,nodeDocument} from '../editor/public/authoring.js';
 import {proceduralSource} from './procedural-source.js';
 

@@ -310,7 +310,7 @@ test('preview cache stores exact pixels in OS temp, invalidates linked texture e
     await request('materialSave',{id,document:{version:1,baseColor:[1,1,1,1],roughness:.5,metallic:0,maps:{texture:image.id}}});
     const first=await request('previewRead',{id});assert.equal(first.base64,null);const pixels=Buffer.alloc(256*256*4,77),base64=pixels.toString('base64');
     await assert.rejects(request('previewWrite',{id,key:first.key,base64:'AA=='}),/Invalid preview size/);
-    assert.deepEqual(await request('previewWrite',{id,key:first.key,base64}),{stored:true});assert.ok(service.previewDir.startsWith(join(tmpdir(),'xactora-preview-')));assert.deepEqual(await readFile(join(service.previewDir,first.key)),pixels);
+    assert.deepEqual(await request('previewWrite',{id,key:first.key,base64}),{stored:true});assert.ok(service.previewDir.startsWith(join(tmpdir(),'xacteryx-preview-')));assert.deepEqual(await readFile(join(service.previewDir,first.key)),pixels);
     assert.deepEqual(await request('previewRead',{id}),{key:first.key,base64});
     await request('textureReplace',{id:image.id,name:'stone.png',base64:'AQI='});const second=await request('previewRead',{id});assert.notEqual(second.key,first.key);assert.equal(second.base64,null);assert.deepEqual(await request('previewWrite',{id,key:first.key,base64}),{stored:false});
     await assert.rejects(request('previewRead',{id:image.id}),/Expected 3D/);await assert.rejects(request('previewRead',{id:'../secret'}),/Unknown asset/);
@@ -881,7 +881,7 @@ test('asset inspector exposes KTX2 header and signed audio preview, not binary p
 test('catalogue uses the Documents project folder and lists only valid direct projects without opening scenes',async t=>{
     const {dir,base,service}=await fixture(t);
     const {defaultProjectBase}=await import('../editor/editor-projects.js');
-    assert.equal(await defaultProjectBase({documents:join(dir,'Documentos redirigidos')}),join(dir,'Documentos redirigidos','xactora proyects'));
+    assert.equal(await defaultProjectBase({documents:join(dir,'Documentos redirigidos')}),join(dir,'Documentos redirigidos','xacteryx proyects'));
     assert.deepEqual(await service.run('projectCatalogue'),{base,projects:[],unavailable:[]});
     const {newDocument}=await import('../editor/public/authoring.js');
     const first=await service.run('create',{base,name:'Juego uno',document:newDocument()});

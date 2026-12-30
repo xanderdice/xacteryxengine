@@ -1,5 +1,5 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-const {openProjectGame}=__xactoraModule('src/assets/project-game.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+const {openProjectGame}=__xacteryxModule('src/assets/project-game.js');
 import {proceduralSource} from './procedural-source.js';
 
 const PHASES=8,WARMUP=32,SAMPLES=64;

@@ -1,7 +1,7 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
 import {renderSceneSettings,renderProjectRuntimeSettings} from '../editor/public/scenes.js';
-const {gameSettings}=__xactoraModule('src/assets/project-settings.js');
-const {sceneSettings}=__xactoraModule('src/core/scene-settings.js');
+const {gameSettings}=__xacteryxModule('src/assets/project-settings.js');
+const {sceneSettings}=__xacteryxModule('src/core/scene-settings.js');
 import {openGameInterface} from '../editor/public/game-interface.js';
 import {hierarchyItems,setHierarchyLabel,projectFields,properties,actionButton,rangeSelection,primitiveRecipe,subassetProperties} from '../editor/public/panel-tools.js';
 import {newDocument,nodeDocument,insertNode} from '../editor/public/authoring.js';

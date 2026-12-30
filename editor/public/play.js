@@ -1,5 +1,5 @@
 // Play owns its engine, Worker session and event listeners independently of Editor.
-import {openProjectGame} from '../../build/xactora-engine.min.js';
+import {openProjectGame} from '../../build/xacteryx-engine.min.js';
 
 // Browser-only movement input. No per-frame objects, and no engine/editor dependency.
 function createDualControls(target = window) {
@@ -45,17 +45,17 @@ async function onEditorMessage(event){
     if(disposed)return;
     const request=event.data;
     if(event.origin!==editorOrigin||event.source!==window.opener||!request||
-       request.channel!=='xactora-play-inspection'||params.has('dual')||
+       request.channel!=='xacteryx-play-inspection'||params.has('dual')||
        request.session!==params.get('project'))return;
     try{
         if(!game)throw Error('Play not ready');
         const inspection=request.type==='inspect' ? await game.inspectActant(request.guid) :
             request.type==='edit' ? await game.setScriptAttribute(request.guid,request.asset,request.key,request.value) : null;
         if(disposed)return;
-        window.opener?.postMessage({channel:'xactora-play-inspection',id:request.id,session:request.session,inspection},editorOrigin);
+        window.opener?.postMessage({channel:'xacteryx-play-inspection',id:request.id,session:request.session,inspection},editorOrigin);
     }catch(error){
         if(disposed)return;
-        window.opener?.postMessage({channel:'xactora-play-inspection',id:request.id,session:request.session,error:error.message},editorOrigin);
+        window.opener?.postMessage({channel:'xacteryx-play-inspection',id:request.id,session:request.session,error:error.message},editorOrigin);
     }
 }
 window.addEventListener('message',onEditorMessage);
@@ -66,7 +66,7 @@ let dualEngine=null,dualNetwork=null,dualFrame=0,dualLast=0,dualTelemetryTimer=n
 const dualHud=document.getElementById('dualHud');
 
 function fail(error){
-    console.error('Xactora Play:',error);
+    console.error('Xacteryx Play:',error);
     overlay.hidden=false;
     overlay.textContent=error?.stack??String(error);
 }
@@ -114,8 +114,8 @@ async function mainDual(){
     const info=await response.json();
     if(!response.ok||!info.ok)throw Error(info.error??'Dual-Authority session unavailable');
     if(!navigator.gpu)throw Error('WebGPU is not available in this browser');
-    const {xactoraengine,NetworkSession}=await import('../../build/xactora-engine.min.js');
-    const engine=await xactoraengine.create(canvas,{quality:'performance'});
+    const {xacteryxengine,NetworkSession}=await import('../../build/xacteryx-engine.min.js');
+    const engine=await xacteryxengine.create(canvas,{quality:'performance'});
     dualEngine=engine;
     if(disposed)return;
     // Load only client/shared modules before the first welcome. Never request server-only IDs.
@@ -134,7 +134,7 @@ async function mainDual(){
     endpoint.protocol=location.protocol==='https:'?'wss:':'ws:';
     network.connect(endpoint.href);
     dualHud.hidden=false;
-    if(typeof BroadcastChannel==='function')dualMetrics=new BroadcastChannel('xactora-dual-metrics');
+    if(typeof BroadcastChannel==='function')dualMetrics=new BroadcastChannel('xacteryx-dual-metrics');
     const hudText=dualHud.querySelector('span');
     dualTelemetryTimer=setInterval(()=>{
         if(disposed||!dualNetwork)return;

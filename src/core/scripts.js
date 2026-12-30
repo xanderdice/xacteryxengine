@@ -81,6 +81,38 @@ function resolvedAttributes(schema, overrides) {
     return result;
 }
 
+// Bind once at scene preparation. Gameplay scripts use actant.animator;
+// the graph remains authoritative in the simulation context.
+const graphScriptListeners = new WeakMap();
+export function bindAnimatorGraphScripts(world) {
+    for (const component of world.components.get('animator') ?? empty) {
+        const graph = component._animGraph;
+        if (!graph || component._scriptGraph === graph) continue;
+        let listeners = graphScriptListeners.get(graph);
+        if (!listeners) {
+            listeners = [];
+            graphScriptListeners.set(graph, listeners);
+            const update = graph.update.bind(graph);
+            graph.update = (dt, pose) => update(dt, pose, (name, value) => {
+                for (let i = 0; i < listeners.length; i++) listeners[i](name, value);
+            });
+        }
+        for (const name of ['setFloat', 'setInteger', 'setBool', 'setTrigger', 'play',
+            'setLayerWeight', 'blendLayerWeight', 'getStateInfo']) {
+            Object.defineProperty(component, name, {value: graph[name].bind(graph), configurable: true});
+        }
+        Object.defineProperty(component, 'onEvent', {configurable: true, value(callback) {
+            if (typeof callback !== 'function') throw Error('Expected animator event callback');
+            listeners.push(callback);
+            return () => {const index = listeners.indexOf(callback); if (index >= 0) listeners.splice(index, 1);};
+        }});
+        if (!Object.hasOwn(component.actant, 'animator'))
+            Object.defineProperty(component.actant, 'animator', {configurable: true,
+                get() {return this.getComponent('animator') ?? null;}});
+        component._scriptGraph = graph;
+    }
+}
+
 // Packaged modules are imported only in the selected simulation context.
 export async function registerModuleScripts(registry, entries){
     for(const [id,url] of entries){

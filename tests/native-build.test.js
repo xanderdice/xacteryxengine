@@ -36,38 +36,38 @@ test('editor uses the compiled public namespace and no source imports',async()=>
   for(const m of code.matchAll(/(?:from\s*|import\s*(?:\(\s*)?)["'](\.\.\/\.\.\/src\/[^"']+)["']/g))links.push([file,m[1]]);
  }
  assert.deepEqual(links,[]);
- assert.match(await readFile(join(root,'editor/public/engine-api.js'),'utf8'),/build\/xactora-engine\.min\.js/);
+ assert.match(await readFile(join(root,'editor/public/engine-api.js'),'utf8'),/build\/xacteryx-engine\.min\.js/);
  const standalone=await readFile(join(root,'editor/public/play.js'),'utf8');
- assert.match(standalone,/import \{openProjectGame\} from '\.\.\/\.\.\/build\/xactora-engine\.min\.js'/);
+ assert.match(standalone,/import \{openProjectGame\} from '\.\.\/\.\.\/build\/xacteryx-engine\.min\.js'/);
  assert.doesNotMatch(standalone,/from ['"]\.\//);
 });
 const workerURL=(url,id)=>{const u=new URL(url);u.searchParams.set('xeModule',id);return u;};
 test('native build: one engine, one HTML, original API and real thread transports', {timeout:60000}, async()=>{
- const dir=await mkdtemp(join(tmpdir(),'xactora-build-'));
+ const dir=await mkdtemp(join(tmpdir(),'xacteryx-build-'));
  try{
   const result=spawnSync(process.execPath,['--experimental-vm-modules','tools/build.js',dir],{cwd:root,encoding:'utf8',timeout:20000});assert.equal(result.status,0,result.stderr);
-  assert.deepEqual((await readdir(dir)).sort(),['editor.html','xactora-engine.min.js']);
-  const html=await readFile(join(dir,'editor.html'),'utf8');assert.ok(html.includes("const __xeEngine=await import('./xactora-engine.min.js')"));assert.ok(!html.includes('__xeEngine('));assert.ok(!html.includes('__xeGet("src/'));assert.equal((html.match(/<script\b/g)??[]).length,1);assert.ok(!/<script[^>]+src=|<link[^>]+rel="stylesheet"/.test(html));assert.ok(html.includes('data:image/webp;base64,'));
+  assert.deepEqual((await readdir(dir)).sort(),['editor.html','xacteryx-engine.min.js']);
+  const html=await readFile(join(dir,'editor.html'),'utf8');assert.ok(html.includes("const __xeEngine=await import('./xacteryx-engine.min.js')"));assert.ok(!html.includes('__xeEngine('));assert.ok(!html.includes('__xeGet("src/'));assert.equal((html.match(/<script\b/g)??[]).length,1);assert.ok(!/<script[^>]+src=|<link[^>]+rel="stylesheet"/.test(html));assert.ok(html.includes('data:image/webp;base64,'));
   // A direct file:// open must show the instructions without importing anything.
   const script=html.match(/<script type="module">([\s\S]*?)<\/script>/)[1],elements=[];
   const document={createElement(tag){const element={tag,append(...children){this.children=children;},showModal(){this.open=true;},addEventListener(){}};elements.push(element);return element;},body:{append(){}}};
   const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
   await new AsyncFunction('location','document',script)({protocol:'file:'},document);
   assert.equal(elements[0].tag,'dialog');assert.equal(elements[0].open,true);assert.match(elements[2].textContent,/START\.bat/);
-  const bundled=await readFile(join(dir,'xactora-engine.min.js'),'utf8');
-  assert.ok(bundled.startsWith(`// Xactora Engine — generated; do not edit.\n// Xactora source SHA256: ${buildFingerprint(root)}\n`));
+  const bundled=await readFile(join(dir,'xacteryx-engine.min.js'),'utf8');
+  assert.ok(bundled.startsWith(`// Xacteryx Engine — generated; do not edit.\n// Xacteryx source SHA256: ${buildFingerprint(root)}\n`));
   for(const id of ['src/assets/gltf-material.js','src/assets/texture-pages.js'])assert.ok(!bundled.includes(JSON.stringify(id)+':()=>{'),id);
   await writeFile(join(dir,'package.json'),'{"type":"module"}');
-  const url=pathToFileURL(join(dir,'xactora-engine.min.js')),api=await import(url.href);
-  assert.deepEqual(Object.keys(api).filter(k=>k!=='__xactoraModule'),Object.keys(source));
+  const url=pathToFileURL(join(dir,'xacteryx-engine.min.js')),api=await import(url.href);
+  assert.deepEqual(Object.keys(api).filter(k=>k!=='__xacteryxModule'),Object.keys(source));
   for(const k of Object.keys(source))assert.equal(typeof api[k],typeof source[k],k);
-  assert.equal(api.Engine,api.xactoraengine);assert.equal(api.openProjectGame,api.__xactoraModule('src/assets/project-game.js').openProjectGame);assert.equal(api.__xactoraModule('src/core/world.js').Actant,api.Actant);
+  assert.equal(api.Engine,api.xacteryxengine);assert.equal(api.openProjectGame,api.__xacteryxModule('src/assets/project-game.js').openProjectGame);assert.equal(api.__xacteryxModule('src/core/world.js').Actant,api.Actant);
   const positions=new Float32Array([0,0,0,1,0,0,0,1,0]),indices=new Uint16Array([0,1,2]);
   const previous=globalThis.Worker;globalThis.Worker=BrowserWorkerAdapter;
   try{
    const cooked=await api.cookTriangleMeshAsync(positions,indices);assert.deepEqual(cooked.vertices,source.cookTriangleMesh(positions,indices).vertices);
-   const {LODJobs}=api.__xactoraModule('src/assets/lod-jobs.js'),lod=new LODJobs();try{const levels=await lod.generate(api.sphereGeometry(32,24));assert.ok(levels.length>0);}finally{lod.close();}
-   const {VisualChunkJobs}=api.__xactoraModule('src/streaming/chunk-jobs.js');
+   const {LODJobs}=api.__xacteryxModule('src/assets/lod-jobs.js'),lod=new LODJobs();try{const levels=await lod.generate(api.sphereGeometry(32,24));assert.ok(levels.length>0);}finally{lod.close();}
+   const {VisualChunkJobs}=api.__xacteryxModule('src/streaming/chunk-jobs.js');
    for(const [id,exportName,input,verify] of [
     ['src/assets/glb.js','prepareAssetTask',()=>{const scratch=new Uint8Array(64);new Float32Array(scratch.buffer).set([1,2,3,0,1,0,.5,-.5]);return {kind:'packVertices',scratch,stride:20,count:1};},p=>assert.equal(new DataView(p.buffer).getFloat32(0,true),1)],
     ['src/streaming/static-partition.js','prepareStaticPartition',()=>({geometry:api.boxGeometry(),options:{}}),p=>assert.ok(p.geometry.indices.length)],

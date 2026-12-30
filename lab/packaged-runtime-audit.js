@@ -1,8 +1,8 @@
 import {packagedRuntimeOpticalSettings} from './packaged-runtime-settings.js';
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-import {openProjectGame} from '../build/xactora-engine.min.js';
-const {applySceneSettings}=__xactoraModule('src/core/scene-settings.js');
-const {VOLUME_FLAG}=__xactoraModule('src/renderer/postprocessing-shaders.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+import {openProjectGame} from '../build/xacteryx-engine.min.js';
+const {applySceneSettings}=__xacteryxModule('src/core/scene-settings.js');
+const {VOLUME_FLAG}=__xacteryxModule('src/renderer/postprocessing-shaders.js');
 // A WebGPU fence completes queue work, but does not pin the browser's
 // presented drawing buffer. Capture the actual canvas in the submitting task,
 // then await the fence. This is audit-only, never a production per-frame hook.

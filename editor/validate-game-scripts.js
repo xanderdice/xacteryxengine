@@ -17,14 +17,14 @@ function dependencies(source){
 async function adapt(path){
     const file=resolve(base,path);insidePackage(file);
     const source=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await readFile(file));
-    if(!source.includes('xactora'))return;
+    if(!source.includes('xacteryx'))return;
     let imports;
     try{imports=dependencies(source);}catch{return;} // Unlinked files may be drafts; linked files are checked below.
-    if(!imports.includes('xactora'))return;
-    const matches=[...source.matchAll(/(['"])xactora\1/g)];
-    if(matches.length>128)throw Error('Too many xactora import candidates: '+path);
+    if(!imports.includes('xacteryx'))return;
+    const matches=[...source.matchAll(/(['"])xacteryx\1/g)];
+    if(matches.length>128)throw Error('Too many xacteryx import candidates: '+path);
     const relativeModule=path=>{const url=relative(dirname(file),join(base,path)).split(sep).join('/');return url.startsWith('.')?url:'./'+url;};
-    const header=/^(\uFEFF?[ \t]*)import[ \t]*\{[ \t]*Script[ \t]*\}[ \t]*from[ \t]*(['"])xactora\2[ \t]*;/.exec(source);
+    const header=/^(\uFEFF?[ \t]*)import[ \t]*\{[ \t]*Script[ \t]*\}[ \t]*from[ \t]*(['"])xacteryx\2[ \t]*;/.exec(source);
     let result=source;
     for(const match of matches.reverse()){
         let marker='./__xe_static_import_probe__.js';while(imports.includes(marker)||source.includes(marker))marker='./_'+marker.slice(2);
@@ -35,7 +35,7 @@ async function adapt(path){
         const specifier=relativeModule(header&&start<header[0].length?'src/core/scripts.js':'src/engine.js');
         result=result.slice(0,start)+JSON.stringify(specifier)+result.slice(end);
     }
-    if(dependencies(result).includes('xactora'))throw Error('Unsupported xactora import spelling: '+path);
+    if(dependencies(result).includes('xacteryx'))throw Error('Unsupported xacteryx import spelling: '+path);
     if(result!==source)await writeFile(file,result);
 }
 async function moduleAt(url){
@@ -69,7 +69,7 @@ async function inventory(entries, scripts) {
         const file = resolve(base,path);
         insidePackage(file);
         for (const specifier of dependencies(await readFile(file,'utf8'))) {
-            if (specifier === 'xactora') continue;
+            if (specifier === 'xacteryx') continue;
             if (!specifier.startsWith('./') && !specifier.startsWith('../')) throw Error('Expected relative import');
             const url = new URL(specifier,pathToFileURL(file));
             if (url.protocol !== 'file:' || url.search || url.hash) throw Error('Invalid client module URL');

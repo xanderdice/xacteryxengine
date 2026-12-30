@@ -14,7 +14,7 @@ Scene and prefab documents require explicit Actants. Reimport any closed GLB ins
 
 ## Project Browser
 
-The local project service resolves the OS Documents folder on Windows through the system known-folder API exposed by .NET PowerShell. Other supported hosts use `~/Documents`. The default subdirectory is exactly `xactora proyects`; it is created on the first successful project creation, not merely by opening the browser. Existing projects under other paths remain untouched and can be opened using an absolute directory or `.xac` manifest. Search and select a project, double-click to open, or choose New Project, enter its name and confirm the destination. Creation is exclusive and reports conflicts; a project created on disk but failing to initialize WebGPU is not claimed as successfully opened. Cataloguing reads manifests and checks entry scene existence without loading assets or opening scenes. Invalid project candidates are reported and symbolic-link directories are skipped. The last successfully opened project and scene use the existing `xeProjectName`, `xeProjectPath`, `xeProjectScene` localStorage keys, not sessionStorage, so browser restarts do not discard them. If restoration fails, the browser displays the error and allows selecting another project. The old `.259` scene v1 limitation of the 0.10 editor is unchanged.
+The local project service resolves the OS Documents folder on Windows through the system known-folder API exposed by .NET PowerShell. Other supported hosts use `~/Documents`. The default subdirectory is exactly `xacteryx proyects`; it is created on the first successful project creation, not merely by opening the browser. Existing projects under other paths remain untouched and can be opened using an absolute directory or `.xac` manifest. Search and select a project, double-click to open, or choose New Project, enter its name and confirm the destination. Creation is exclusive and reports conflicts; a project created on disk but failing to initialize WebGPU is not claimed as successfully opened. Cataloguing reads manifests and checks entry scene existence without loading assets or opening scenes. Invalid project candidates are reported and symbolic-link directories are skipped. The last successfully opened project and scene use the existing `xeProjectName`, `xeProjectPath`, `xeProjectScene` localStorage keys, not sessionStorage, so browser restarts do not discard them. If restoration fails, the browser displays the error and allows selecting another project. The old `.259` scene v1 limitation of the 0.10 editor is unchanged.
 
 The project browser adapts to the browser width and height. In the open-project view only the project list scrolls; the heading, search and action buttons stay in place. Drag the heading to move the dialog. It is clamped to the viewport when the browser is resized. The create form can scroll internally when needed, and exceptionally short viewports (320 CSS pixels high or less) allow the form to scroll to preserve access to all controls.
 
@@ -98,7 +98,7 @@ The original four-category preferences dialog was reduced to Interface, Tools an
 
 ## 0.10.17 — Shared engine namespace
 
-All production editor modules access engine functions through `engineAPI` from `editor/public/engine-api.js`. Do not import implementation modules from `src/` in the editor. The generated HTML contains only one external module import, `./xactora-engine.min.js`. Local editor-to-editor imports remain modular during development.
+All production editor modules access engine functions through `engineAPI` from `editor/public/engine-api.js`. Do not import implementation modules from `src/` in the editor. The generated HTML contains only one external module import, `./xacteryx-engine.min.js`. Local editor-to-editor imports remain modular during development.
 
 ## 0.10.18 — Local HTTP build launch
 
@@ -167,17 +167,17 @@ Import a compatible `.ply`, `.xgs` or bundled `.sog` v2/v3 file, then double-cli
 - `editor/public/`: browser HTML, CSS, ES modules, images and audit fixtures.
 - `editor/`: Node server, project management, game preview/export, GLB packaging and texture processing.
 - `tools/`: engine build, validation, conversion and product-audit utilities.
-- `START.bat` verifies the shared compiled engine and editor, builds them if absent or stale, then starts `editor/server.js`. The source-layout editor is served at `/editor/public/`; the generated editor is `/build/editor.html`. Both import `/build/xactora-engine.min.js`. The editor backend is not publicly served.
+- `START.bat` verifies the shared compiled engine and editor, builds them if absent or stale, then starts `editor/server.js`. The source-layout editor is served at `/editor/public/`; the generated editor is `/build/editor.html`. Both import `/build/xacteryx-engine.min.js`. The editor backend is not publicly served.
 
 ## Direct Play tab (0.10.72 development)
 
-The editor's Play button saves the current scene and any edited project script, then opens a standalone browser tab at `http://localhost:<port>/editor/public/play.html`. The tab imports only `../../build/xactora-engine.min.js` and reads a short-lived, read-only view of the saved scene and registered project assets through `/__play/<session>/`. It does not export a package or copy the project and does not reuse the editor's GPU/Worker state. Stop attempts to close the tab and revoke the session.
+The editor's Play button saves the current scene and any edited project script, then opens a standalone browser tab at `http://localhost:<port>/editor/public/play.html`. The tab imports only `../../build/xacteryx-engine.min.js` and reads a short-lived, read-only view of the saved scene and registered project assets through `/__play/<session>/`. It does not export a package or copy the project and does not reuse the editor's GPU/Worker state. Stop attempts to close the tab and revoke the session.
 
 The preview uses a separate loopback browser origin so authored game scripts cannot call the editor's privileged `/__editor/project` endpoint. Browsers enforcing COOP may detach the window reference after cross-origin navigation; in that case the editor cannot reliably focus, reuse or close the old tab. Close it manually if needed. This is not a substitute for a physical browser integration test.
 
 ## Project publication (0.10.84)
 
-**Exportar juego** invokes `projectBuild` and publishes `<project>/build/`: `index.html`, `xactora-engine.min.js`, `run.bat`, and `assets/` (scene JSON and referenced project resources). `run.bat` starts a loopback HTTP server using the installed Node.js and opens the game; `file://` is unsupported for browser modules and WebGPU assets. The HTML embeds the validated manifest and starts the default scene. The published engine is a byte-exact copy of the fingerprint-verified runtime.
+**Exportar juego** invokes `projectBuild` and publishes `<project>/build/`: `index.html`, `xacteryx-engine.min.js`, `run.bat`, and `assets/` (scene JSON and referenced project resources). `run.bat` starts a loopback HTTP server using the installed Node.js and opens the game; `file://` is unsupported for browser modules and WebGPU assets. The HTML embeds the validated manifest and starts the default scene. The published engine is a byte-exact copy of the fingerprint-verified runtime.
 
 `EditorProjects.collectBuildAssets` is the only asset collection and script-validation stage. It validates scene identities, registered dependencies, authored script imports and optional runtime prefabs before publication. Temporary preflight files are discarded. The build is published atomically; the previous build survives failures. The independent Play tab uses read-only scene/asset sessions and never calls the project publisher.
 
@@ -186,5 +186,5 @@ The preview uses a separate loopback browser origin so authored game scripts can
 ### Laboratory runtime
 
 Launch with `START.bat` and open `/lab/` on the editor server. Laboratory audits
-reuse `build/xactora-engine.min.js`; source modules under `/src/` are not served.
+reuse `build/xacteryx-engine.min.js`; source modules under `/src/` are not served.
 Development and Certification are duration profiles, not separate engine builds.

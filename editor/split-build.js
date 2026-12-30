@@ -37,16 +37,16 @@ export async function exportSplitBuild(project,{outputDir}={}){
     const sourceText=await readFile(dest,'utf8');
     const scriptModule=relative(dirname(dest),join(serverDir,'src/core/scripts.js')).replaceAll('\\','/');
     const specifier=scriptModule.startsWith('.')?scriptModule:'./'+scriptModule;
-    await writeFile(dest,sourceText.replace(/([\"'])xactora\1/g,(_,quote)=>quote+specifier+quote));
+    await writeFile(dest,sourceText.replace(/([\"'])xacteryx\1/g,(_,quote)=>quote+specifier+quote));
    }
   }
  }
  await writeFile(join(clientDir,'scene.json'),JSON.stringify(clientScene));
  await writeFile(join(clientDir,'scripts.json'),JSON.stringify(Object.fromEntries([...summary.clientScriptAssets].map(id=>[id,project.registry.get(id)]))));
  await writeFile(join(serverDir,'scene.json'),JSON.stringify(scene));
- const bundle=join(engineRoot,'build','xactora-engine.min.js');
+ const bundle=join(engineRoot,'build','xacteryx-engine.min.js');
  if(!(await stat(bundle).catch(()=>null))?.isFile())throw Error('Run npm run build before split export');
- await copyFile(bundle,join(clientDir,'xactora-engine.min.js'));
+ await copyFile(bundle,join(clientDir,'xacteryx-engine.min.js'));
  // Source module dependencies include the renderer's shared data types; no editor or lab.
  for(const dir of headless)await cp(join(engineRoot,'src',dir),join(serverDir,'src',dir),{recursive:true,filter:path=>!path.endsWith('.map')});
  await writeFile(join(serverDir,'package.json'),'{"type":"module","private":true}\n');
@@ -99,17 +99,17 @@ const detach=attachAuthorityWebSocket(http,room,{path:'/ws',authorize:req=>{
  return allowed.size?allowed.has(req.headers.origin):req.headers.origin==='http://'+host;
 }});
 room.start(error=>{console.error(error);shutdown();});
-http.listen(port,'0.0.0.0',()=>console.log('Xactora authority on port '+port));
+http.listen(port,'0.0.0.0',()=>console.log('Xacteryx authority on port '+port));
 function shutdown(){detach();room.close();http.close();http.closeAllConnections();}
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{shutdown();});
 `;
-const CLIENT_HTML=`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xactora Dual Authority</title><style>html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;background:#000}canvas{display:block}#hud{position:fixed;right:12px;top:12px;background:#141d26;color:white;padding:8px;font:12px monospace}</style></head><body><canvas id="game" tabindex="0"></canvas><output id="hud"></output><script type="importmap">{"imports":{"xactora":"./xactora-engine.min.js"}}</script><script type="module" src="./client.js"></script></body></html>`;
-const CLIENT_ENTRY=`import {xactoraengine,NetworkSession} from './xactora-engine.min.js';
+const CLIENT_HTML=`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xacteryx Dual Authority</title><style>html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;background:#000}canvas{display:block}#hud{position:fixed;right:12px;top:12px;background:#141d26;color:white;padding:8px;font:12px monospace}</style></head><body><canvas id="game" tabindex="0"></canvas><output id="hud"></output><script type="importmap">{"imports":{"xacteryx":"./xacteryx-engine.min.js"}}</script><script type="module" src="./client.js"></script></body></html>`;
+const CLIENT_ENTRY=`import {xacteryxengine,NetworkSession} from './xacteryx-engine.min.js';
 import {createDualControls} from './dual-controls.js';
 import {renderDualTelemetry} from './dual-telemetry.js';
 const canvas=document.getElementById('game'),hud=document.getElementById('hud');
 const url=new URL(location.href),endpoint=url.searchParams.get('server')||((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
-const engine=await xactoraengine.create(canvas,{quality:'performance'});
+const engine=await xacteryxengine.create(canvas,{quality:'performance'});
 const scene=await (await fetch('./scene.json')).json();
 const classes=new Map();
 const assets=await (await fetch('./scripts.json')).json();

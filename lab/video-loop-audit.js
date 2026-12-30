@@ -1,5 +1,5 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-const {openEnvironmentVideo,VideoIBL,videoOptions}=__xactoraModule('src/renderer/environment-video.js');
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+const {openEnvironmentVideo,VideoIBL,videoOptions}=__xacteryxModule('src/renderer/environment-video.js');
 export async function auditVideoLoop(){
     const result={scope:'Actual looping 64x32 WebM decoder and WebGPU external frame import; no raster comparison or seamless-content assertion'};
     let device,media,producer,scope=false;

@@ -1,10 +1,10 @@
-import {__xactoraModule} from '../../build/xactora-engine.min.js';
-const {xactoraengine}=__xactoraModule('src/engine.js');
-const {VisualStreaming}=__xactoraModule('src/streaming/visual.js');
-const {boxGeometry}=__xactoraModule('src/renderer/geometry.js');
-const {World}=__xactoraModule('src/core/world.js');
-const {StaticAssetStreaming}=__xactoraModule('src/streaming/static-assets.js');
-const {loadGLB}=__xactoraModule('src/assets/glb.js');
+import {__xacteryxModule} from '../../build/xacteryx-engine.min.js';
+const {xacteryxengine}=__xacteryxModule('src/engine.js');
+const {VisualStreaming}=__xacteryxModule('src/streaming/visual.js');
+const {boxGeometry}=__xacteryxModule('src/renderer/geometry.js');
+const {World}=__xacteryxModule('src/core/world.js');
+const {StaticAssetStreaming}=__xacteryxModule('src/streaming/static-assets.js');
+const {loadGLB}=__xacteryxModule('src/assets/glb.js');
 // Standard, indexed GLB fixture, intentionally one large primitive. No bespoke
 // streaming provider: the exact same importer used by application code is tested.
 export function staticWorldGLB({segments=96,extent=768,alphaMode='OPAQUE',twoNodes=false}={}){
@@ -30,7 +30,7 @@ export async function auditStaticStreaming(renderer){
  const material=[...manager.sources][0].config.material,geometry=boxGeometry();
  procedural.configure({contains:(x,z)=>x>=4&&x<=8&&z>=4&&z<=8,source:(x,z)=>[{geometry,material,position:[x*64,0,z*64]}]});
  const turnOrder=[];let maxCommits=0,firstProcedural=null,firstImported=null,ticks=0;
- for(;ticks<1024;ticks++){const a=procedural.loaded,b=manager.loaded;xactoraengine.prototype.updateStreaming.call(engine);const p=procedural.loaded-a,g=manager.loaded-b;maxCommits=Math.max(maxCommits,p+g);if(p&&firstProcedural===null)firstProcedural=ticks;if(g&&firstImported===null)firstImported=ticks;if(turnOrder.length<12&&(p||g))turnOrder.push(p?'procedural':'GLB');if(procedural.settled&&manager.cursor>=manager.candidates.length&&!manager.dirty)break;}
+ for(;ticks<1024;ticks++){const a=procedural.loaded,b=manager.loaded;xacteryxengine.prototype.updateStreaming.call(engine);const p=procedural.loaded-a,g=manager.loaded-b;maxCommits=Math.max(maxCommits,p+g);if(p&&firstProcedural===null)firstProcedural=ticks;if(g&&firstImported===null)firstImported=ticks;if(turnOrder.length<12&&(p||g))turnOrder.push(p?'procedural':'GLB');if(procedural.settled&&manager.cursor>=manager.candidates.length&&!manager.dirty)break;}
  if(ticks>=1024||firstProcedural===null||firstImported===null||firstProcedural>1||firstImported>1||maxCommits>1||procedural.errors.size||manager.failures||procedural.tiles.size!==25)throw Error('Mixed streaming scheduling failed');
  const mixed={firstProceduralTick:firstProcedural,firstImportedTick:firstImported,maxCommitsPerTick:maxCommits,turnOrder,proceduralChunks:procedural.tiles.size,importedPages:manager.resident.size,combinedGeometryBytes:procedural.bytes+manager.bytes};
  procedural.disable();model.destroy();model=null;const released=manager.report();

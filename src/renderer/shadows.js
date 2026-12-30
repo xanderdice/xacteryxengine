@@ -144,7 +144,7 @@ export class ShadowManager {
         const requested=finite(this.resolution,1024,128,this.device.limits.maxTextureDimension2D);
         // Bound the authored atlas by a fraction of the tracked resource budget.
         const budget=this.qualitySettings&&this.renderer.resourcePolicy?.plan.trackedTarget;
-        const cap=budget?Math.max(128,Math.sqrt(budget/4/(Math.max(1,this.maxViews)*4))):requested;
+        const cap=budget?Math.max(128,Math.sqrt(budget/4/(Math.max(1,this.maxViews)*2))):requested;
         this.requestedSize=2**Math.floor(Math.log2(Math.min(requested,cap)));
     }
     register(light,position,direction,maskBake=null) {
@@ -170,7 +170,7 @@ export class ShadowManager {
         const n=this.pending.length, layers=Math.max(1,n), size=n?this.requestedSize:1;
         if(this.layers===layers && this.size===size)return;
         this.resources.release(this.texture);
-        this.texture=this.resources.texture('shadow depth array',{size:[size,size,layers],format:'depth32float',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING},size*size*layers*4);
+        this.texture=this.resources.texture('shadow depth array',{size:[size,size,layers],format:'depth16unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING},size*size*layers*2);
         this.arrayView=this.texture.createView({dimension:'2d-array'});
         this.group=makeGroup(this.device,this.renderer.pipeline,2,[buf(this.uniform),this.arrayView,this.sampler]);
         this.layers=layers; this.size=size;
@@ -259,7 +259,7 @@ export class ShadowManager {
     }
     // Depth is reusable only after the enclosing command buffer is submitted.
     submitted(){for(const v of this.views)if(v.dirty)v.valid=true;}
-    stats() {return {shadowViews:this.views.length,shadowCachedViews:this.cached,shadowSpatiallyCachedViews:this.spatiallyCached,shadowDrawCalls:this.drawCalls,shadowDirectDraws:this.directDraws,shadowCoarseRejectedBatches:this.coarseRejected,shadowCoarseRejectedInstances:this.coarseInstances,shadowDispatches:this.dispatches,shadowUniformUploads:this.uniformUploads,shadowUniformUploadBytes:this.uniformUploadBytes,shadowMapBytes:this.size*this.size*this.layers*4,shadowDroppedLights:this.dropped,shadowCascades:this.cascades.length||Number(this.pending.some(p=>p.directional)),shadowCascadeSplits:this.cascades.map(c=>c.split),shadowCascadeTexelMeters:this.cascades.map(c=>c.texel),shadowPCSSViews:this.pending.filter(p=>p.soft[0]>0).length};}
+    stats() {return {shadowViews:this.views.length,shadowCachedViews:this.cached,shadowSpatiallyCachedViews:this.spatiallyCached,shadowDrawCalls:this.drawCalls,shadowDirectDraws:this.directDraws,shadowCoarseRejectedBatches:this.coarseRejected,shadowCoarseRejectedInstances:this.coarseInstances,shadowDispatches:this.dispatches,shadowUniformUploads:this.uniformUploads,shadowUniformUploadBytes:this.uniformUploadBytes,shadowMapBytes:this.size*this.size*this.layers*2,shadowDroppedLights:this.dropped,shadowCascades:this.cascades.length||Number(this.pending.some(p=>p.directional)),shadowCascadeSplits:this.cascades.map(c=>c.split),shadowCascadeTexelMeters:this.cascades.map(c=>c.texel),shadowPCSSViews:this.pending.filter(p=>p.soft[0]>0).length};}
 }
 
 export const shadowFields=freezeSchema({

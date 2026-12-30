@@ -1,8 +1,16 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
-import {openProjectGame} from '../build/xactora-engine.min.js';
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
+import {openProjectGame} from '../build/xacteryx-engine.min.js';
 import {proceduralSource} from './procedural-source.js';
-const {loadGLB,parseGLB}=__xactoraModule('src/assets/glb.js');
-const {LOD_COLORS,transitionDepth}=__xactoraModule('src/renderer/lod-policy.js');
+const {loadGLB,parseGLB}=__xacteryxModule('src/assets/glb.js');
+const {LOD_COLORS,transitionDepth}=__xacteryxModule('src/renderer/lod-policy.js');
+const {worldBounds}=__xacteryxModule('src/core/math.js');
+
+// Compare corresponding render resources, not the number of primitives in a GLB.
+export function sharedRenderMeshIdentity(renderMeshes){
+    const reference=renderMeshes[0];
+    return !!reference?.length&&renderMeshes.every(meshes=>
+        meshes.length===reference.length&&meshes.every((mesh,index)=>mesh===reference[index]));
+}
 
 // Optional operator-supplied GLB; no model data is retained or sent to the server.
 // This is a native GPU test, not the isolated one-object probe in viewport-audit.
@@ -15,7 +23,7 @@ export async function auditExternalGLB(file){
     }
     const canvas=document.createElement('canvas');canvas.width=640;canvas.height=360;
     canvas.style.cssText='width:640px;height:360px;display:block';document.body.append(canvas);
-    let game,model,camera,other=[],renderer,previous;
+    let game,model,camera,other=[],probes=[],renderer,previous;
     try{
         const bytes=await file.arrayBuffer();
         const parsed=parseGLB(bytes);
@@ -24,10 +32,11 @@ export async function auditExternalGLB(file){
         renderer=game.engine.renderer;
         model=await loadGLB(game.engine,bytes,{autoLOD:true,autoImpostor:false,streaming:false,maxInputBytes:64*1048576});
         other=[model.instantiate({name:'GLB LOD B'}),model.instantiate({name:'GLB LOD C'})];
-        const instances=[model,...other];
+        const imported=[model,...other];
+        let instances=imported;
         // Resolve the actual render resource, not the model's public mesh list:
         // the list may be empty while async uploads/streaming are being published.
-        const renderMeshes=instances.map(instance=>{
+        const renderMeshes=imported.map(instance=>{
             const found=[];
             const queue=[instance.root];
             for(let i=0;i<queue.length;i++){
@@ -38,14 +47,34 @@ export async function auditExternalGLB(file){
             }
             return found;
         });
-        result.streaming=instances.map(instance=>instance.streaming);
-        result.meshSharing={publicMeshCounts:instances.map(instance=>instance.meshes.length),
+        result.streaming=imported.map(instance=>instance.streaming);
+        result.meshSharing={publicMeshCounts:imported.map(instance=>instance.meshes.length),
             renderMeshCounts:renderMeshes.map(meshes=>meshes.length),
-            identical:renderMeshes[0].length===1&&renderMeshes.every(meshes=>meshes.length===1&&meshes[0]===renderMeshes[0][0])};
+            identical:sharedRenderMeshIdentity(renderMeshes)};
         result.sharedMesh=result.meshSharing.identical;
         if(!result.sharedMesh)throw Error('No se pudo verificar una malla de render compartida: '+JSON.stringify(result.meshSharing));
-        await Promise.all(instances.map(instance=>instance.lodReady));
-        const mesh=renderMeshes[0][0];
+        await Promise.all(imported.map(instance=>instance.lodReady));
+        // A GLB can contain dozens of distinct primitives. Verify sharing for
+        // every primitive, then use one actual imported primitive for the LOD
+        // pixel probe; other primitives must not contaminate its measurements.
+        const candidate=renderMeshes[0].filter(mesh=>(mesh.lod?.meshes.length??1)>=3)
+            .sort((a,b)=>(b.boundsRadius??b.radius??0)-(a.boundsRadius??a.radius??0))[0];
+        if(!candidate)throw Error('El GLB no contiene una malla con LOD0, LOD1 y LOD2');
+        const mesh=candidate;
+        if(!mesh.bounds?.low||!mesh.bounds?.high)throw Error('La primitiva LOD no tiene bounds locales válidos');
+        if(renderMeshes[0].length>1){
+            const sourceRender=[...game.engine.world.query('render')].find(component=>component.mesh===mesh);
+            if(!sourceRender)throw Error('La malla compartida no tiene material de render');
+            for(const instance of imported)instance.root.setEnabled(false);
+            for(let i=0;i<3;i++){
+                const root=game.engine.createActant('External GLB LOD probe '+i);
+                const {actant,...config}=sourceRender;
+                root.addComponent('render',{...config,mesh});
+                probes.push({root,destroy(){root.destroy();}});
+            }
+            instances=probes;
+            result.lodProbe={mode:'shared-primitive',importedPrimitives:renderMeshes[0].length};
+        }else result.lodProbe={mode:'original-instances',importedPrimitives:1};
         result.lod={levels:mesh.lod?.meshes.length??1,error:mesh.lodError??null,diagnostic:mesh.lodDiagnostic??null};
         if(result.lod.levels<3)throw Error('El GLB no generó LOD0, LOD1 y LOD2: '+(mesh.lodError??mesh.lodDiagnostic??'sin niveles suficientes'));
         previous={enabled:renderer.lod.enabled,debug:renderer.lod.debug,mode:renderer.lod.mode,
@@ -59,50 +88,66 @@ export async function auditExternalGLB(file){
         renderer.lod.enabled=true;renderer.lod.debug=true;renderer.occlusion.enabled=false;renderer.impostors.enabled=false;
         renderer.lod.configure({mode:'manual',thresholds:[160,80,30]});
         camera=game.engine.createActant('External GLB LOD camera');
-        camera.transform.setPosition(0,10000,0);
-        camera.addComponent('camera',{target:[0,10000,-1],fov:60,near:.1,far:1000});
+        const focusY=10000;
+        camera.transform.setPosition(0,focusY,0);
+        const cameraComponent=camera.addComponent('camera',{target:[0,focusY,-1],fov:60,near:.1,far:100000});
         const decode=value=>{
             const sign=value&0x8000?-1:1,exponent=(value>>10)&31,mantissa=value&1023;
             return sign*(exponent===0?mantissa*2**-24:exponent===31?Infinity:(1+mantissa/1024)*2**(exponent-15));
         };
         const positions=[-0.65,0,0.65],sizes=[210,115,45];
-        result.policy={thresholds:renderer.lod.effectiveThresholds(mesh.lod),radius:mesh.radius,viewport:[renderer.width,renderer.height]};
-        // The renderer selects LOD from the world-space bounds sphere, not
-        // from the root's authored position. Record the exact CPU inputs so a
-        // failed GPU capture can be compared with the same policy on the CPU.
+        // The imported primitive can be far from the GLB root origin. Derive
+        // its actual bounds in each Actant's world space before positioning it.
+        const boundsOf=actant=>{
+            const bounds=worldBounds(mesh.bounds,actant.transform.update());
+            const center=bounds.low.map((low,axis)=>(low+bounds.high[axis])*.5);
+            const radius=(mesh.boundsRadius??mesh.radius)*Math.max(
+                Math.hypot(...actant.transform.update().slice(0,3)),
+                Math.hypot(...actant.transform.update().slice(4,7)),
+                Math.hypot(...actant.transform.update().slice(8,11)));
+            if(!Number.isFinite(radius)||radius<=0)throw Error('Radio mundial de la primitiva LOD inválido');
+            return {center,radius,bounds};
+        };
+        const place=(instance,target)=>{
+            const actant=instance.root;
+            if(!actant.active)throw Error('El Actant de la primitiva aislada está deshabilitado');
+            const current=boundsOf(actant).center;
+            const position=actant.transform.position;
+            actant.transform.setPosition(position[0]+target[0]-current[0],
+                position[1]+target[1]-current[1],position[2]+target[2]-current[2]);
+            return boundsOf(actant);
+        };
+        const radius=boundsOf(instances[0].root).radius;
+        result.policy={thresholds:renderer.lod.effectiveThresholds(mesh.lod),radius,viewport:[renderer.width,renderer.height]};
         const snapshot=()=>instances.map((instance,index)=>{
-            const render=(()=>{
-                const queue=[instance.root];
-                for(let i=0;i<queue.length;i++){
-                    const node=queue[i];
-                    if(node.getComponent('render')?.mesh===mesh)return node;
-                    queue.push(...node.children);
-                }
-                throw Error('La instancia perdió su malla de render');
-            })();
-            const matrix=render.transform.update();
-            const localCenter=mesh.boundsCenter??[0,0,0];
-            const center=[0,1,2].map(axis=>matrix[12+axis]+matrix[axis]*localCenter[0]+matrix[4+axis]*localCenter[1]+matrix[8+axis]*localCenter[2]);
-            const scale=Math.max(Math.hypot(matrix[0],matrix[1],matrix[2]),Math.hypot(matrix[4],matrix[5],matrix[6]),Math.hypot(matrix[8],matrix[9],matrix[10]));
-            const radius=(mesh.boundsRadius??mesh.radius)*scale;
-            const distance=Math.hypot(center[0],center[1]-10000,center[2]);
-            const diameter=radius*renderer.height/Math.tan(Math.PI/6)/Math.max(.0001,distance-radius);
+            const {center,radius:worldRadius}=boundsOf(instance.root);
+            const distance=Math.hypot(center[0],center[1]-focusY,center[2]);
+            const diameter=worldRadius*renderer.height/Math.tan(Math.PI/6)/Math.max(.0001,distance-worldRadius);
             const thresholds=renderer.lod.effectiveThresholds(mesh.lod);
             let predictedLOD=0;
             for(const threshold of thresholds)if(diameter<threshold)predictedLOD++;
             return {instance:index,rootPosition:Array.from(instance.root.transform.position),worldCenter:center,
-                boundsRadius:radius,distance,diameterPixels:diameter,thresholds,predictedLOD};
+                boundsRadius:worldRadius,distance,diameterPixels:diameter,thresholds,predictedLOD};
         });
+        const updateCameraRange=()=>{
+            const farthest=Math.max(...instances.map(instance=>{
+                const {center,radius:worldRadius}=boundsOf(instance.root);
+                return Math.hypot(center[0],center[1]-focusY,center[2])+worldRadius;
+            }));
+            cameraComponent.far=Math.max(1000,farthest*1.25);
+            cameraComponent.near=Math.max(.01,Math.min(.1,radius*.001));
+        };
         const capture=async order=>{
             for(let i=0;i<3;i++){
                 // LOD uses radial distance to the bounds centre, not camera Z.
                 // Preserve that distance while separating the three silhouettes.
-                const distance=transitionDepth(mesh.radius,renderer.height,60,sizes[order[i]]);
+                const distance=transitionDepth(radius,renderer.height,60,sizes[order[i]]);
                 const lateral=positions[i]*Math.tan(Math.PI/6)*renderer.width/renderer.height;
                 const depth=distance/Math.hypot(1,lateral);
                 // The camera looks along -Z, so screen-right is world -X.
-                instances[i].root.transform.setPosition(-lateral*depth,10000,-depth);
+                place(instances[i],[-lateral*depth,focusY,-depth]);
             }
+            updateCameraRange();
             const before=snapshot();
             const geometry=await renderer.captureGeometryNow(camera);
             const after=snapshot();
@@ -131,9 +176,10 @@ export async function auditExternalGLB(file){
         result.isolated=[];
         for(let i=0;i<3;i++){
             for(let j=0;j<3;j++){
-                const depth=transitionDepth(mesh.radius,renderer.height,60,sizes[j]);
-                instances[j].root.transform.setPosition(0,j===i?10000:20000,-depth);
+                const depth=transitionDepth(radius,renderer.height,60,sizes[j]);
+                place(instances[j],[0,j===i?focusY:focusY+Math.max(radius*8,10000),-depth]);
             }
+            updateCameraRange();
             const geometry=await renderer.captureGeometryNow(camera);
             const raw=await renderer.readHDR({x:192,y:0,width:256,height:renderer.height});
             const counts=new Array(LOD_COLORS.length).fill(0);
@@ -155,7 +201,7 @@ export async function auditExternalGLB(file){
                 impostor:previous.impostor,errorPixels:previous.errorPixels});
             renderer.occlusion.enabled=previous.occlusion;renderer.impostors.enabled=previous.impostors;
         }
-        camera?.destroy();for(const instance of other)instance.destroy();model?.destroy();
+        camera?.destroy();for(const probe of probes)probe.destroy();for(const instance of other)instance.destroy();model?.destroy();
         try{await game?.dispose();result.released=!!game&&game.engine.renderer.resources.bytes===0;}
         catch(error){result.cleanup=String(error.message??error);result.released=false;}
         result.passed=result.passed&&result.released;canvas.remove();

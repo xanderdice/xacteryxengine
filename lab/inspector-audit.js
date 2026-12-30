@@ -1,9 +1,9 @@
-import {__xactoraModule} from '../build/xactora-engine.min.js';
+import {__xacteryxModule} from '../build/xacteryx-engine.min.js';
 import {renderComponents,renderComponentAdd,componentDefaults,patchComponents,field} from '../editor/public/inspector.js';
 import {renderMaterialFields} from '../editor/public/material.js';
-const {newMaterialDocument,materialDocument}=__xactoraModule('src/assets/material-document.js');
+const {newMaterialDocument,materialDocument}=__xacteryxModule('src/assets/material-document.js');
 import {setLanguage} from '../editor/public/i18n.js';
-const {scriptBindings}=__xactoraModule('src/core/scripts.js');
+const {scriptBindings}=__xacteryxModule('src/core/scripts.js');
 // Exercise the real DOM controls in the same browser as the native GPU audit.
 // Detached fixtures never mutate the operator's scene or load project scripts.
 export async function auditInspector(){

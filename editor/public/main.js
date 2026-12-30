@@ -5,12 +5,13 @@ import {formatViewportStats} from './viewport-stats.js';
 import {migrateSceneMetadata} from './scene-metadata.js';
 import {engineAPI} from './engine-api.js';
 import {EditorGizmos} from './editor-gizmos.js';
-const {openProjectGame,xactoraengine,sceneSettings,materialDocument,materialSnapshot,isMaterialAsset,textureMime,assetBytes,runtimeFieldValue,environmentCubeDocument,isAudioAsset,hudImage,cameraViewTarget,viewAngles,flyAxes,splatModelMatrix,isGaussianSplatAsset}=engineAPI;
+const {openProjectGame,xacteryxengine,sceneSettings,materialDocument,materialSnapshot,isMaterialAsset,textureMime,assetBytes,runtimeFieldValue,environmentCubeDocument,isAudioAsset,hudImage,cameraViewTarget,viewAngles,flyAxes,splatModelMatrix,isGaussianSplatAsset}=engineAPI;
 import {ASSET_LIMIT,JSON_LIMIT,SCENE_LIMIT,ProjectSession,projectRequest,openProjectKTXWriter,readProject,writeProject} from './projects.js';
 import {snapshotJSON, renderSceneSettings, renderProjectRuntimeSettings, environmentAssetEligible} from './scenes.js';
 import {componentSection} from './fields.js';
 import {ScriptEditor} from './script-editor.js';
 import {EffectsEditor} from './effects-editor.js';
+import {AnimGraphEditor,graphTemplate,validateGraphDocument} from './anim-graph-editor.js';
 import {field,renderComponents,renderComponentAdd,componentDefaults,patchComponents} from './inspector.js';
 import {splatInteriorPose,flipSplatZ,viewportDefaults,viewportDocument,firstSceneCamera,readViewportPose,newDocument,nodeDocument,insertNode,insertGLBHierarchy,meshReferenceChoices,assignMeshReference,removeBranch,reparent,duplicateBranch,groupSiblings,transformKeys,gestureTarget,branchPrefab,insertPrefab,reorderSibling,branchMarked,textValidationDocument,validateTextSession,cursorPosition,viewportCursorId,cursorSpawnPosition} from './authoring.js';
 import {renderMaterialFields} from './material.js';
@@ -37,10 +38,10 @@ async function showEngineVersion(){
     if(!response.ok)throw Error('No se pudo consultar la versión del motor');
     const {version}=await response.json();
     if(typeof version!=='string'||!/^\d+\.\d+\.\d+$/.test(version))throw Error('Versión del motor inválida');
-    document.title=`Xactora Engine · Editor ${version}`;
-    $('helpDialog').querySelector('h2').textContent=`Xactora Engine ${version}`;
-    $('engineVersion').textContent=`Xactora Engine ${version}`;
-    $('engineVersion').title=`Xactora Engine ${version}`;
+    document.title=`Xacteryx Engine · Editor ${version}`;
+    $('helpDialog').querySelector('h2').textContent=`Xacteryx Engine ${version}`;
+    $('engineVersion').textContent=`Xacteryx Engine ${version}`;
+    $('engineVersion').title=`Xacteryx Engine ${version}`;
 }
 void showEngineVersion().catch(error=>{
     console.error(error);
@@ -49,6 +50,18 @@ void showEngineVersion().catch(error=>{
 });
 
 const project=new ProjectSession(undefined,saving=>{$('savingIndicator').hidden=!saving;});
+const graphEditor=new AnimGraphEditor({
+    host:$('animgrapheditor'),onClose:()=>run(showViewport),
+    read:async item=>{const file=await project.call('assetRead',{id:item.assetId});return new TextDecoder().decode(file.bytes);},
+    save:async(item,source)=>{
+        const before=await project.call('assetRead',{id:item.assetId});
+        const hash=await crypto.subtle.digest('SHA-256',before.bytes);
+        const expectedHash=Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,'0')).join('');
+        await project.call('scriptSave',{id:item.assetId,expectedHash,source});
+    },validate:validateGraphDocument
+});
+async function openAnimGraph(item){if(!item?.assetId||!/\.animgraph\.json$/i.test(item.id))throw Error('Animator Graph no encontrado');if(await graphEditor.open(item))await showAnimator();}
+
 const viewportId=crypto.randomUUID(),cursorId=viewportCursorId(viewportId);
 let game=null,gizmos=null,authored=null,staged=null,selected=null,view=structuredClone(viewportDefaults),busy=false,dirty=false,folder='',assetItems=[],assetSelection=null,scenePanel=false;
 const treeRows=new VirtualRows(tree),assetRows=new VirtualRows($('assets')),sceneRows=new VirtualRows($('sceneList')),selection=new Set();
@@ -148,7 +161,9 @@ async function run(fn,{refresh=false,refreshOnError=false}={}){
     let ok=false;try{await fn();ok=true;return true;}catch(e){error(e);return false;}finally{busy=false;controls();if((refresh||refreshOnError&&!ok)&&authored)renderInspector();}
 }
 function showDeviceRecovery(){
-    const dialog=$('deviceRecovery'),save=$('recoverGpuSave'),error=$('gpuRecoveryError');
+    const dialog=$('deviceRecovery');
+    const save=$('recoverGpuSave');
+    const error=$('gpuRecoveryError');
     if(dialog.open)return;
     error.textContent='';
     save.disabled=!project.current;
@@ -168,7 +183,9 @@ function showDeviceRecovery(){
     };
     const downloadScene=$('recoverGpuDownload');
     downloadScene.disabled=!authored;
-    downloadScene.onclick=()=>{if(authored)download(snapshotJSON(authored),'scene-recovery.json');};
+    downloadScene.onclick=()=>{
+        if(authored)download(snapshotJSON(authored),'scene-recovery.json');
+    };
     dialog.showModal();
 }
 function download(content,name,type='application/json'){
@@ -225,7 +242,24 @@ const effectsEditor=new EffectsEditor($('effectseditor'),{run,openScene:async()=
     await showViewport();
     await structural(doc=>{doc.entities[id].components[type]=component;});
 }});
+async function showAnimator(){
+    if(viewportPending)await persist();
+    await effectsEditor.hide();scriptEditor.hide();
+    $('scripteditor').hidden=true;$('scripteditor').inert=true;
+    await game?.pause();
+    $('viewport').hidden=true;$('viewport').inert=true;
+    $('animgrapheditor').hidden=false;$('animgrapheditor').inert=false;
+    for(const e of document.querySelectorAll('[data-script-command],[data-scene-menu]'))e.hidden=true;
+    $('workspaceAnimator').setAttribute('aria-pressed','true');
+}
+async function leaveAnimator(){
+    if(!$('animgrapheditor').hidden&&!graphEditor.close())return false;
+    $('animgrapheditor').hidden=true;$('animgrapheditor').inert=true;
+    $('workspaceAnimator').setAttribute('aria-pressed','false');return true;
+}
 async function showEffects(){
+    if(!await leaveAnimator())return;
+
     if(!game||effectsEditor.game)return;if(viewportPending)await persist();
     scriptEditor.hide();$('scripteditor').hidden=true;$('scripteditor').inert=true;
     await game.pause();$('viewport').hidden=true;$('viewport').inert=true;
@@ -235,6 +269,7 @@ async function showEffects(){
     catch(e){await showViewport();throw e;}
 }
 async function showScripts(){
+    if(!await leaveAnimator())return;
     if(!project.current)return;
     await effectsEditor.hide();
     if(viewportPending)await persist();
@@ -248,6 +283,7 @@ async function showScripts(){
     await scriptEditor.show();
 }
 async function showViewport(){
+    if(!await leaveAnimator())return;
     await effectsEditor.hide();
     scriptEditor.hide();
     $('scripteditor').hidden=true;
@@ -266,7 +302,7 @@ function remember(previous){
     while(undo.length>MAX_HISTORY||historyChars>MAX_HISTORY_CHARS)historyChars-=undo.shift().length;
 }
 function projectSource(path,doc,settings){
-    const geometryLOD=doc.settings?.rendering?.geometryLOD;
+    const geometryLOD = doc.settings?.rendering?.geometryLOD;
     const request=(op,data,signal)=>projectRequest(op,{project:path,...data},signal);
     const cache=(id,slot)=>({
         readRange:async(key,signal,{maxBytes,verification,scratch,...range})=>{const result=await request('textureCacheRead',{id,slot,key,maxBytes,range,scratch},signal);return result.bytes?result:null;},
@@ -284,12 +320,12 @@ function projectSource(path,doc,settings){
         lodProvider:{
             read:async({id,meshIndex,identity,signal})=>{
                 const result=await request('lodCacheRead',{id,meshIndex,profile:identity.profile},signal);
-                window.dispatchEvent(new CustomEvent('xactora-lod-status',{detail:{id,status:result.bytes?'Cached':'Cooking...'}}));
+                window.dispatchEvent(new CustomEvent('xacteryx-lod-status',{detail:{id,status:result.bytes?'Cached':'Cooking...'}}));
                 return result.bytes;
             },
             write:async({id,meshIndex,identity,bytes,signal})=>{
                 await request('lodCacheWrite',{id,meshIndex,profile:identity.profile,file:new Blob([bytes])},signal);
-                window.dispatchEvent(new CustomEvent('xactora-lod-status',{detail:{id,status:'Cached'}}));
+                window.dispatchEvent(new CustomEvent('xacteryx-lod-status',{detail:{id,status:'Cached'}}));
             }
         },textureCache:cache};
 }
@@ -300,7 +336,7 @@ async function newGame(path,doc,settings={}){
     configureViewportLayout(canvas,source.manifest.settings.resolution??null);
     try{
         game=await openProjectGame(canvas,null,{source,systems:{scripts:false,physics:false,animation:false,audio:false},createEngine:async(canvas,options)=>{
-            const engine=await xactoraengine.create(canvas,{...options,floatingOrigin:false});
+            const engine=await xacteryxengine.create(canvas,{...options,floatingOrigin:false});
             try{
                 gizmos=await EditorGizmos.create(engine.renderer);
                 gizmos.root=engine.root;
@@ -694,20 +730,20 @@ function renderTree(){
         };
         row.oncontextmenu=context;
         row.ondragstart=e=>{
-            e.dataTransfer.setData('application/x-xactora-actant',id);
+            e.dataTransfer.setData('application/x-xacteryx-actant',id);
             e.dataTransfer.effectAllowed='move';
         };
         row.ondragover=e=>{
-            if(e.dataTransfer.types.some(type=>type==='application/x-xactora-actant'||type==='application/x-xactora-place'))e.preventDefault();
+            if(e.dataTransfer.types.some(type=>type==='application/x-xacteryx-actant'||type==='application/x-xacteryx-place'))e.preventDefault();
         };
         row.ondrop=e=>{
             e.preventDefault();
             e.stopPropagation();
-            if(e.dataTransfer.types.includes('application/x-xactora-place')){
-                void run(()=>dropAsset(e.dataTransfer.getData('application/x-xactora-place'),id));
+            if(e.dataTransfer.types.includes('application/x-xacteryx-place')){
+                void run(()=>dropAsset(e.dataTransfer.getData('application/x-xacteryx-place'),id));
                 return;
             }
-            const child=e.dataTransfer.getData('application/x-xactora-actant');
+            const child=e.dataTransfer.getData('application/x-xacteryx-actant');
             if(child&&!busy)void run(()=>structural(d=>{
                 if(branchMarked(d,id,locked))throw Error('Padre no editable');
                 reparent(d,child,id);
@@ -752,7 +788,7 @@ let playInspectionSequence=0;
 window.addEventListener('message',event=>{
     if(event.source!==playTab||event.origin!==new URL('./play.html',location.href).origin.replace(location.hostname,'localhost'))return;
     const message=event.data;
-    if(!message||message.channel!=='xactora-play-inspection'||message.session!==playSessionId)return;
+    if(!message||message.channel!=='xacteryx-play-inspection'||message.session!==playSessionId)return;
     const pending=playInspectionPending.get(message.id);
     if(!pending)return;
     playInspectionPending.delete(message.id);
@@ -765,7 +801,7 @@ function playInspectionCommand(type,guid,asset,key,value){
     return new Promise((resolve,reject)=>{
         const timer=setTimeout(()=>{playInspectionPending.delete(id);reject(Error('Play inspection timed out'));},3000);
         playInspectionPending.set(id,{resolve,reject,timer});
-        playTab.postMessage({channel:'xactora-play-inspection',type,id,session,guid,asset,key,value},new URL('./play.html',location.href).origin.replace(location.hostname,'localhost'));
+        playTab.postMessage({channel:'xacteryx-play-inspection',type,id,session,guid,asset,key,value},new URL('./play.html',location.href).origin.replace(location.hostname,'localhost'));
     });
 }
 function clearLiveInspector(){
@@ -833,6 +869,7 @@ function activateAsset(item,host){
     if(isGaussianSplatAsset(item.id))return run(()=>addSplat(item));
     if(/\.glb$/i.test(item.id))return run(()=>addModel(item));
     if(isPrefabAsset(item.id))return run(()=>placePrefab(item));
+    if(/\.animgraph\.json$/i.test(item.id))return run(()=>openAnimGraph(item));
     if(isAssetText(item))return run(()=>openAssetScript(item));
 }
 
@@ -864,7 +901,7 @@ function renderLODCacheControls(assetId){
     const profile=engineAPI.resolveGeometryLODProfile(geometryLOD,game?.engine?.renderer?.resourcePolicy?.plan);
     const state=document.createElement('p');
     state.textContent='LOD: '+(mode==='off'?'Off':'Checking...');inspector.append(state);
-    window.addEventListener('xactora-lod-status',event=>{
+    window.addEventListener('xacteryx-lod-status',event=>{
         if(event.detail.id===assetId&&state.isConnected)state.textContent='LOD: '+event.detail.status;
     },{signal:inspectorAbort.signal});
     if(mode!=='off')void projectRequest('lodCacheStatus',{project:project.current.path,id:assetId,meshIndex:0,profile},inspectorAbort.signal)
@@ -971,7 +1008,8 @@ function renderInspectorContent(){
             actionButton(inspector,'Añadir a escena',()=>run(()=>addModel(item)));
             renderLODCacheControls(item.assetId);
         }
-        if(item.assetId&&isAssetText(item))actionButton(inspector,t('Abrir en scripts'),()=>run(()=>openAssetScript(item)));
+        if(item.assetId&&/\.animgraph\.json$/i.test(item.id))actionButton(inspector,'Editar Graph',()=>run(()=>openAnimGraph(item)));
+        else if(item.assetId&&isAssetText(item))actionButton(inspector,t('Abrir en scripts'),()=>run(()=>openAssetScript(item)));
         if(item.assetId&&isMaterialAsset(item.id))void showMaterial(item);
         if(item.assetId&&isPrefabAsset(item.id)){
             actionButton(inspector,'Instanciar prefab',()=>run(()=>placePrefab(item)));
@@ -1049,6 +1087,7 @@ function renderInspectorContent(){
         }),
         clearProbe:()=>run(()=>structural(d=>{d.entities[id].components.lightProbe.bakeData='';})),
         animatorInfo:path?asset=>projectRequest('assetInfo',{project:path,id:asset},inspectionSignal):null,
+        editAnimGraph:async id=>{const items=await project.call('assets',{folder:'',query:'.animgraph.json'});const item=items.find(item=>item.assetId===id&&/\.animgraph\.json$/i.test(item.id));if(!item)throw Error('Animator Graph no encontrado');await openAnimGraph(item);},
         previewClip:(host,asset,file,clip)=>run(()=>showAssetPreview({id:file,assetId:asset,clip},host,inspectionSignal)),
         lodDiagnostic:node=>{
             const r=game?.engine?.renderer,actor=game?.engine?.world?.guids?.get(id);
@@ -1225,7 +1264,7 @@ function renderAssets(){
         if(item.assetId&&(/\.glb$/i.test(item.id)||isPrefabAsset(item.id)||isGaussianSplatAsset(item.id))){
             b.draggable=true;
             b.ondragstart=e=>{
-                e.dataTransfer.setData('application/x-xactora-place',item.assetId);
+                e.dataTransfer.setData('application/x-xacteryx-place',item.assetId);
                 e.dataTransfer.effectAllowed='copy';
             };
         }
@@ -1523,6 +1562,7 @@ async function inspectMaterialReference(id){
 async function chooseReference(kind,current,apply){
     const scene=authored,path=project.current?.path,valid=()=>authored===scene&&project.current?.path===path;
     if(kind==='actant')return showReferencePicker(Object.values(scene.entities).map(n=>({id:n.resource_id,path:n.name})),current,apply,valid);
+    if(kind==='animgraph'){const items=project.current?await project.call('assets',{folder:'',query:'.animgraph.json'}):[];if(valid())return showReferencePicker(items.filter(item=>item.assetId&&/\.animgraph\.json$/i.test(item.id)).map(item=>({id:item.assetId,path:item.path??item.id})),current,apply,valid);return;}
     if(kind==='model'){
         const models=project.current?await project.call('modelAssets'):[];
         if(valid())return showReferencePicker(models,current,apply,valid);
@@ -1580,7 +1620,7 @@ function showReferencePicker(items,id,apply,valid){
 let playTab=null,playSessionId=null,dualSession=null,dualSecondTab=null,dualPoll=null,dualMetrics=null;
 let dualRtt=NaN,dualReconciliation=NaN;
 if(typeof BroadcastChannel==='function'){
-    dualMetrics=new BroadcastChannel('xactora-dual-metrics');
+    dualMetrics=new BroadcastChannel('xacteryx-dual-metrics');
     dualMetrics.onmessage=event=>{
         const data=event.data;
         if(!dualSession||data?.sessionId!==dualSession.sessionId)return;
@@ -1622,7 +1662,7 @@ function dualPlayURL(client=1){
 }
 async function playDual(){
     if(!project.current||!game||busy||dualSession)return;
-    const tab=window.open('about:blank','xactora-dual-primary');
+    const tab=window.open('about:blank','xacteryx-dual-primary');
     if(!tab)throw Error(t('El navegador bloqueó la pestaña'));
     busy=true;controls();
     try{
@@ -1639,7 +1679,7 @@ async function playDual(){
 }
 function secondDualClient(){
     if(!dualSession)return;
-    const tab=window.open(dualPlayURL(2),'xactora-dual-secondary');
+    const tab=window.open(dualPlayURL(2),'xacteryx-dual-secondary');
     if(!tab)throw Error(t('El navegador bloqueó la pestaña'));
     dualSecondTab=tab;tab.focus();
 }
@@ -1657,7 +1697,7 @@ async function stopPlay(){
 async function play(){
     if(!project.current||!game||busy||scriptEditor.saving)return;
     // Open synchronously in the user gesture; a pre-existing tab is reused.
-    const tab=playTab&&!playTab.closed?playTab:window.open('about:blank','xactora-play');
+    const tab=playTab&&!playTab.closed?playTab:window.open('about:blank','xacteryx-play');
     if(!tab)throw Error('El navegador bloqueó la pestaña');
     playTab=tab;
     tab.focus();
@@ -1864,8 +1904,8 @@ async function dropAsset(id,parent=selected??authored.root){
     if(!item)throw Error('Asset no disponible');
     if(isGaussianSplatAsset(item.id))await addSplat(item,parent);else if(/\.glb$/i.test(item.id))await addModel(item,parent);else if(isPrefabAsset(item.id))await placePrefab(item,parent);else throw Error('Asset no instanciable');
 }
-canvas.addEventListener('dragover',e=>{if(!busy&&e.dataTransfer.types.includes('application/x-xactora-place')){e.preventDefault();e.dataTransfer.dropEffect='copy';}});
-canvas.addEventListener('drop',e=>{if(!e.dataTransfer.types.includes('application/x-xactora-place'))return;e.preventDefault();void run(()=>dropAsset(e.dataTransfer.getData('application/x-xactora-place')));});
+canvas.addEventListener('dragover',e=>{if(!busy&&e.dataTransfer.types.includes('application/x-xacteryx-place')){e.preventDefault();e.dataTransfer.dropEffect='copy';}});
+canvas.addEventListener('drop',e=>{if(!e.dataTransfer.types.includes('application/x-xacteryx-place'))return;e.preventDefault();void run(()=>dropAsset(e.dataTransfer.getData('application/x-xacteryx-place')));});
 // Validate replacement with the existing common loader before any disk mutation.
 async function replaceImported(target,file){
     if(!game)throw Error('Motor no disponible');const model=/\.glb$/i.test(target.path),mime=textureMime(target.path);
@@ -1939,12 +1979,16 @@ $('cancelNewAsset').onclick=()=>$('newAssetDialog').close();$('newAsset').onclic
     e.preventDefault();
     const {kind,name}=Object.fromEntries(new FormData(e.currentTarget));
     void run(async()=>{
-        await project.createAsset(folder,kind,name);
+        if(kind==='animgraph'){
+            const filename=name.trim().replace(/\.animgraph\.json$/i,'')+'.animgraph.json';
+            const source=JSON.stringify(graphTemplate(),null,2)+'\n';
+            await project.call('assetImport',{folder,name:filename,file:new Blob([source],{type:'application/json'})});
+        }else await project.createAsset(folder,kind,name);
         $('newAssetDialog').close();
         await refreshAssets();
     });
 };
-$('workspaceEffects').onclick=()=>run(showEffects);$('workspaceScripts').onclick=()=>run(showScripts);$('workspaceViewport').onclick=()=>run(showViewport);$('workspaceSettings').onclick=()=>showPreferences();$('showScripts').onclick=()=>run(showScripts);$('showViewport').onclick=()=>run(showViewport);for(const b of document.querySelectorAll('[data-script-command]'))b.onclick=()=>scriptEditor.command(b.dataset.scriptCommand);
+$('workspaceAnimator').onclick=()=>run(async()=>{if(graphEditor.document)await showAnimator();else status('Abrí un asset .animgraph.json desde Assets');});$('workspaceEffects').onclick=()=>run(showEffects);$('workspaceScripts').onclick=()=>run(showScripts);$('workspaceViewport').onclick=()=>run(showViewport);$('workspaceSettings').onclick=()=>showPreferences();$('showScripts').onclick=()=>run(showScripts);$('showViewport').onclick=()=>run(showViewport);for(const b of document.querySelectorAll('[data-script-command]'))b.onclick=()=>scriptEditor.command(b.dataset.scriptCommand);
 for(const key of ['grid','icons'])$(key).onclick=()=>{if(!gizmos)return;setPreferences({[key]:!gizmos[key]});};
 async function setViewPose(pose){
     if(previewCamera){
@@ -2027,10 +2071,20 @@ function drainDrag(job){
     return job.work;
 }
 async function finishDrag(cancel=false){
-    const job=dragJob;if(!job||job.finishing)return;job.finishing=true;
-    if(cancel){gizmos.cancel();job.pending=job.initial;}else{gizmos.end();job.pending=gestureEntries(job);}
+    const job = dragJob;
+    if (!job || job.finishing) return;
+    job.finishing = true;
+    if (cancel) {
+        gizmos.cancel();
+        job.pending = job.initial;
+    } else {
+        gizmos.end();
+        job.pending = gestureEntries(job);
+    }
     try{
-        await drainDrag(job);while(job.work)await job.work;if(job.error)throw job.error;
+        await drainDrag(job);
+        while (job.work) await job.work;
+        if (job.error) throw job.error;
         if(!cancel&&job.accepted){
             for(const actor of job.accepted){
                 if(actor.guid===cursorId)(authored.metadata??={}).editorCursor=actor.transform.position;else for(const key of transformKeys)authored.entities[actor.guid][key]=actor.transform[key];
@@ -2186,7 +2240,7 @@ $('profiler').onclick=()=>run(showProfiler);$('refreshProfiler').onclick=()=>run
         $('cpuProfileCapture').textContent='Iniciar registro CPU';
     }else{profiler.configure(true);$('profilerDialog').close();}
 });$('downloadProfiler').onclick=()=>{
-    if(profileReport)download(JSON.stringify(profileReport,null,2),'xactora-editor-performance.json');
+    if(profileReport)download(JSON.stringify(profileReport,null,2),'xacteryx-editor-performance.json');
 };
 // Install once per engine at creation, before its scene opens.
 function resumePendingViewport(){
@@ -2203,7 +2257,7 @@ document.addEventListener('visibilitychange',()=>{
     viewportResumePending=true;resumePendingViewport();if(viewportPending)scheduleViewportSave();
 });
 window.addEventListener('pagehide',()=>{void effectsEditor.hide();void game?.dispose();});
-window.addEventListener('beforeunload',e=>{if(dirty||viewportPending||project.pendingWrites||project.unsaved||scriptEditor.dirty){e.preventDefault();e.returnValue='';}});
+window.addEventListener('beforeunload',e=>{if(dirty||viewportPending||project.pendingWrites||project.unsaved||scriptEditor.dirty||graphEditor.dirty){e.preventDefault();e.returnValue='';}});
 for(const e of document.querySelectorAll('header button,header summary, .panel-head button,.panel-head h2, footer button')){
     const text=[...e.childNodes].find(n=>n.nodeType===3&&n.textContent.trim());
     if(text)e.dataset.i18n=text.textContent.trim();

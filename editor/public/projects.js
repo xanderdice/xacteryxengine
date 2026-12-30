@@ -79,7 +79,7 @@ export async function openKTXWriter(handle,signal,size,publish,cleanup=async()=>
     };
 }
 export async function openProjectKTXWriter(signal,size,publish){
-    const root=await navigator.storage.getDirectory(),name='xactora-bc7-'+crypto.randomUUID();
+    const root=await navigator.storage.getDirectory(),name='xacteryx-bc7-'+crypto.randomUUID();
     const dir=await root.getDirectoryHandle(name,{create:true}),cleanup=()=>root.removeEntry(name,{recursive:true}).catch(error=>{if(error.name!=='NotFoundError')throw error;});
     try{return await openKTXWriter(await dir.getFileHandle('texture.ktx2',{create:true}),signal,size,publish,cleanup);}catch(error){await cleanup();throw error;}
 }

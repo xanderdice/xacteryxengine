@@ -39,7 +39,7 @@ La comparación de la rama 0.10 con 0.9.259 debe conservar escenas, resoluciones
 
 ## Entrada pública única (0.10.17)
 
-`src/index.js` reúne la API existente de `src/engine.js` y las funciones compartidas de autoría, recursos y runtime. No contiene lógica nueva ni depende del editor. `src/engine.js` conserva su contrato y evita un ciclo con `project-game.js`. El único import del motor en la aplicación del editor reside en `editor/public/engine-api.js`: `import * as engineAPI from '../../build/xactora-engine.min.js'`. Los demás módulos usan esa referencia inmutable. El build sustituye únicamente ese enlace por la importación del namespace de `xactora-engine.min.js`; rechaza enlaces adicionales desde el editor hacia `src/`. Los audits históricos de bajo nivel no forman parte del editor distribuido.
+`src/index.js` reúne la API existente de `src/engine.js` y las funciones compartidas de autoría, recursos y runtime. No contiene lógica nueva ni depende del editor. `src/engine.js` conserva su contrato y evita un ciclo con `project-game.js`. El único import del motor en la aplicación del editor reside en `editor/public/engine-api.js`: `import * as engineAPI from '../../build/xacteryx-engine.min.js'`. Los demás módulos usan esa referencia inmutable. El build sustituye únicamente ese enlace por la importación del namespace de `xacteryx-engine.min.js`; rechaza enlaces adicionales desde el editor hacia `src/`. Los audits históricos de bajo nivel no forman parte del editor distribuido.
 
 ### Presentation contracts (0.10.24)
 

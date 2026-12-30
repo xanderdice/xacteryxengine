@@ -92,7 +92,7 @@ test('lightmapping owns a detached, one-to-one WGLM to GLB map and both resource
 });
 
 test('editor derives both assets and rejects a stale WGLM digest when packaging', async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'xactora-lightmap-'));
+    const dir = await mkdtemp(join(tmpdir(), 'xacteryx-lightmap-'));
     t.after(() => rm(dir, {recursive: true, force: true}));
     const service = new EditorProjects(dir);
     const bytes = floorGLB();

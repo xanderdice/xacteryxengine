@@ -12,7 +12,7 @@ import {generateLODs} from '../src/assets/simplify.js';
 import {validateGameManifest} from '../src/assets/project-game.js';
 
 async function setup(t){
-    const base=await mkdtemp(join(tmpdir(),'xactora-lod-disk-'));
+    const base=await mkdtemp(join(tmpdir(),'xacteryx-lod-disk-'));
     t.after(()=>rm(base,{recursive:true,force:true}));
     const world=new World(),root=world.createActant('Main'),camera=world.createActant('Camera');
     root.addChild(camera);camera.addComponent('camera');
@@ -41,7 +41,7 @@ test('LOD disk cache writes atomically, reuses bytes, invalidates by source and 
     assert.equal((await call('lodCacheRead',key)).bytes,null);
     assert.equal((await call('lodCacheStatus',key)).status,'Not baked');
     assert.equal((await call('lodCacheWrite',key,upload())).stored,true);
-    const directory=join(p.path,'assets','.xactora-lod',model.id);
+    const directory=join(p.path,'assets','.xacteryx-lod',model.id);
     const recipes=await readdir(directory);
     assert.equal(recipes.length,1,'one recipe directory');
     const files=await readdir(join(directory,recipes[0]));
@@ -77,11 +77,11 @@ test('published build includes only validated LODs and declares missing bakes',a
     const derivatives=result.files.filter(file=>/-lod[123]\.xlod$/.test(file.path));
     assert.equal(derivatives.length,3);
     const html=await readFile(join(result.path,'index.html'),'utf8');
-    const manifest=JSON.parse(html.match(/window\.__XACTORA_CONFIG__=(\{[^;]+\});/)[1]);
+    const manifest=JSON.parse(html.match(/window\.__XACTORYX_CONFIG__=(\{[^;]+\});/)[1]);
     assert.deepEqual(manifest.lodDerivatives,derivatives.map(file=>file.path).sort());
     assert.doesNotThrow(()=>validateGameManifest(manifest));
     for(const derivative of derivatives)await stat(join(result.path,derivative.path));
-    assert.match(await readFile(join(result.path,'xactora-engine.min.js'),'utf8'),/baked-only/);
+    assert.match(await readFile(join(result.path,'xacteryx-engine.min.js'),'utf8'),/baked-only/);
 });
 
 test('Play session reads and writes LOD cache only through scoped HTTP session',async t=>{

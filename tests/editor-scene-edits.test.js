@@ -5,7 +5,7 @@ import {newDocument,viewportDocument,cursorPosition,cursorSpawnPosition,viewport
 import {planSceneEdit,hierarchyChanged} from '../editor/public/scene-edits.js';
 import {backgroundModeChange,backgroundAssetSelection,backgroundFieldVisible,environmentAssetEligible} from "../editor/public/scenes.js";
 import {sceneSettings} from "../src/core/scene-settings.js";
-import {xactoraengine} from '../src/engine.js';
+import {xacteryxengine} from '../src/engine.js';
 import {compose} from '../src/core/math.js';
 const edit=(doc,fn)=>{const next=structuredClone(doc);fn(next);return next;};
 test('no-op, ordinary transforms and undo/redo do not request scene reload',()=>{
@@ -28,7 +28,7 @@ test('graphics edit reuses scene codec, requires disabled simulation and rolls b
  const fields=['ao','bloom','streak','flare','vignette','autoExposure','grading','lut','aa','sharpen'];const post=Object.fromEntries(fields.map(k=>[k,{}]));
  const environment={proceduralSource:()=>{},setSources(){},configureLightingQuality(){},ambient:{},weather:{configureQuality(){},disable(){}},wind:{configure(){}}};environment.source=environment.proceduralSource;
  const renderer={environment,postprocessing:post,shadows:{configureQuality(){}},set exposure(value){applied.push(value);if(value===2&&this.fail)throw Error('gpu settings');}};
- const session={systems:{scripts:false,physics:false},settingsAssets:new Map()},game={engine:{renderer,_workerScene:session,applySceneGraphics:xactoraengine.prototype.applySceneGraphics}};
+ const session={systems:{scripts:false,physics:false},settingsAssets:new Map()},game={engine:{renderer,_workerScene:session,applySceneGraphics:xacteryxengine.prototype.applySceneGraphics}};
  game.engine.applySceneGraphics(plan.before,plan.after);assert.deepEqual(applied,[2]);assert.equal(game.engine._workerScene,session);renderer.fail=true;assert.throws(()=>game.engine.applySceneGraphics(plan.before,plan.after),/gpu settings/);assert.deepEqual(applied,[2,2,1]);
  session.systems.scripts=true;assert.throws(()=>game.engine.applySceneGraphics(plan.before,plan.after),/autoría/);
 });
@@ -74,7 +74,7 @@ test('scene AA persists without changing project scale; old scene scales are acc
  const post=Object.fromEntries(['ao','bloom','streak','flare','vignette','autoExposure','grading','lut','aa','sharpen'].map(k=>[k,{}]));
  const environment={proceduralSource:()=>{},setSources(){},configureLightingQuality(){},ambient:{},weather:{configureQuality(){},disable(){}},wind:{configure(){}}};environment.source=environment.proceduralSource;
  const renderer={environment,postprocessing:post,shadows:{configureQuality(){}},resolutionScale:.85};
- const session={systems:{scripts:false,physics:false},settingsAssets:new Map()},game={engine:{renderer,_workerScene:session,applySceneGraphics:xactoraengine.prototype.applySceneGraphics}};
+ const session={systems:{scripts:false,physics:false},settingsAssets:new Map()},game={engine:{renderer,_workerScene:session,applySceneGraphics:xacteryxengine.prototype.applySceneGraphics}};
  game.engine.applySceneGraphics(plan.before,plan.after);assert.equal(renderer.sceneResolutionScale,undefined);assert.equal(renderer.resolutionScale,.85);assert.equal(post.aa.mode,'temporal');assert.equal(post.aa.enabled,true);
  game.engine.applySceneGraphics(next.settings,doc.settings);assert.equal(renderer.sceneResolutionScale,undefined);assert.equal(post.aa.enabled,false);assert.equal(renderer.resolutionScale,.85);assert.equal(game.engine._workerScene,session);
  assert.equal(sceneSettings({rendering:{resolutionScale:.5}}).rendering.resolutionScale,undefined);

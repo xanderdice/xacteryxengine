@@ -5,7 +5,7 @@ import {sceneSettings} from '../core/scene-settings.js';
 import {resolveGeometryLODProfile} from '../renderer/lod-quality.js';
 import {cameraViewTarget} from '../core/camera.js';
 import {readTextureBytes} from './texture-transfer.js';
-import { xactoraengine } from '../engine.js';
+import { xacteryxengine } from '../engine.js';
 import { ProjectResources, createBuiltinAssets, hudImage } from './project-resources.js';
 import { readAssetBytes, ASSET_LIMIT } from './asset-input.js';
 import {gameSettings,runtimeFieldValue,applyPresentationQuality} from './project-settings.js';
@@ -38,9 +38,9 @@ export function validateGameManifest(manifest){
     }
     const derivatives=manifest.textureDerivatives??[];
     if(!unique(derivatives))throw Error('Invalid packaged texture derivatives');
-    for(const path of derivatives){safePath(path);if(!path.startsWith('assets/.xactora-textures/')||!/\.ktx2$/i.test(path))throw Error('Invalid packaged texture derivative');}
+    for(const path of derivatives){safePath(path);if(!path.startsWith('assets/.xacteryx-textures/')||!/\.ktx2$/i.test(path))throw Error('Invalid packaged texture derivative');}
     const lodDerivatives=manifest.lodDerivatives??[];
-    if(!unique(lodDerivatives)||lodDerivatives.some(path=>typeof path!=='string'||!/^assets\/\.xactora-lod\/asset-[0-9a-f-]{36}\/[0-9]+-[a-f0-9]{64}-(?:performance|balanced|quality)\/[a-zA-Z0-9_-]+-lod[123]\.xlod$/.test(path)))throw Error('Invalid packaged LOD derivative');
+    if(!unique(lodDerivatives)||lodDerivatives.some(path=>typeof path!=='string'||!/^assets\/\.xacteryx-lod\/asset-[0-9a-f-]{36}\/[0-9]+-[a-f0-9]{64}-(?:performance|balanced|quality)\/[a-zA-Z0-9_-]+-lod[123]\.xlod$/.test(path)))throw Error('Invalid packaged LOD derivative');
     const prefabIds=runtimePrefabSelection(manifest.prefabs);
     if(prefabIds.some(id=>!Object.hasOwn(manifest.assets,id)||!isPrefabAsset(manifest.assets[id])))throw Error('Invalid packaged prefab');
     const scripts=manifest.scripts??[];
@@ -52,7 +52,7 @@ export function validateGameManifest(manifest){
 
 // One runtime owner for a packaged project's resources. SceneManager remains
 // responsible for reconstruction, GUIDs, script preparation and scene lifetime.
-export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraengine.create,allowProjectScripts=false,systems:systemOptions,source=null,publication=null,lodProvider=null,onError=console.error}={}){
+export async function openProjectGame(canvas,manifestURL,{createEngine=xacteryxengine.create,allowProjectScripts=false,systems:systemOptions,source=null,publication=null,lodProvider=null,onError=console.error}={}){
     const systems=simulationSystems(systemOptions);
     if(source&&(allowProjectScripts||systems.scripts))throw Error('Custom project sources require disabled project scripts');
     const url=source?null:new URL(publication?.baseURL??manifestURL,globalThis.location?.href),base=url?new URL('./',url):null;
@@ -211,7 +211,7 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
             const result=[];for(const key of links)result.push(decode((await readAsset(key,2*1024*1024,signal)).bytes));return result;
         }),{lodProvider:source?.lodProvider??lodProvider??(!source?{
             read:async({id,meshIndex,identity,signal})=>{
-                const paths=lodLevelPaths(manifest.assets[id],meshIndex,identity).map(path=>`assets/.xactora-lod/${id}/${path}`);
+                const paths=lodLevelPaths(manifest.assets[id],meshIndex,identity).map(path=>`assets/.xacteryx-lod/${id}/${path}`);
                 const parts=[];
                 for(const path of paths){
                     if(!manifest.lodDerivatives?.includes(path))break;
@@ -221,7 +221,7 @@ export async function openProjectGame(canvas,manifestURL,{createEngine=xactoraen
                 return new Uint8Array(serializeLODArtifact(deserializeLODLevels(parts,identity),identity));
             }
         }:null),lodMode:source?.lodMode??(publication||!source?'baked-only':'auto'),lodProfile:source?.lodProfile??'balanced',textureCache:source?.textureCache??((id,slot)=>{
-            const derivative=key=>'assets/.xactora-textures/'+id+'/'+slot+'-'+key+'.ktx2';
+            const derivative=key=>'assets/.xacteryx-textures/'+id+'/'+slot+'-'+key+'.ktx2';
             const derivativeURL=path=>safePath(publication?path.slice('assets/'.length):path);
             const available=path=>manifest.textureDerivatives?.includes(path);
             return {read:async(key,signal,maxBytes)=>{const path=derivative(key);return available(path)?read(publication?path.slice(7):path,maxBytes,signal):null;},
