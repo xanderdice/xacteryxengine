@@ -1,3 +1,9 @@
+## 0.10.196 — Complete README and developer onboarding
+
+- Replace the outdated 0.10.160 landing page with a release-aligned, professional overview of the engine, editor, architecture, runtime and tooling.
+- Document implemented capabilities, source-grounded usage examples, publication, regression fixtures, performance evidence and explicit limitations.
+- Keep engine and editor implementation unchanged; preserve AGENTS.md byte-for-byte.
+
 ## 0.10.195 — Editor logo update
 
 - Replace `editor/public/xacteryxengine.webp` with the new operator-provided Xacteryx Engine logo.
